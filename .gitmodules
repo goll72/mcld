@@ -1,0 +1,3 @@
+[submodule "submodules/monocurl"]
+	path = submodules/monocurl
+	url = https://github.com/monocurl/monocurl

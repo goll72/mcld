@@ -1,0 +1,734 @@
+//! Scoped semantic analysis over the AST.
+//!
+//! A single traversal builds a scope tree (file -> slide -> body ->
+//! lambda) recording ordered definitions and uses annotated with their
+//! enclosing scope. Name resolution walks from a use's scope outward,
+//! considering only definitions visible at that point: in the same scope,
+//! definitions appearing before the use; in enclosing scopes, any
+//! definition in their region. A use may also resolve to a definition in
+//! an enclosing scope regardless of relative order (captures).
+//!
+//! The same traversal emits the frame-aware diagnostics historically
+//! produced by a second, duplicate walk: parameter shadowing (both
+//! directions), required-before-default lambda arguments, and lambda
+//! capture of mutable variables.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::ast::*;
+use crate::stdlib::StdlibIndex;
+
+/// Observability hook: counts `analyze` invocations so tests (and
+/// diagnostics) can assert the document analysis cache prevents
+/// recomputation.
+pub static ANALYZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Kind of a binding definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefKind {
+    Let,
+    Var,
+    Mesh,
+    Param,
+    Arg,
+}
+
+/// A definition: a bound name, its span, enclosing scope, and order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    pub name: String,
+    pub kind: DefKind,
+    pub span: Span,
+    pub scope_id: usize,
+    pub seq: usize,
+    /// True for lambda parameters declared as `&ref` arguments.
+    pub is_reference: bool,
+}
+
+/// An identifier use and its enclosing scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Use {
+    pub name: String,
+    pub span: Span,
+    pub scope_id: usize,
+    pub seq: usize,
+}
+
+/// Diagnostic produced during analysis (span + message; severity is
+/// decided by the lints layer, which owns LSP types).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalysisDiag {
+    pub span: Span,
+    pub message: String,
+    pub code: &'static str,
+}
+
+/// One node of the scope tree.
+#[derive(Debug, Clone)]
+pub struct Scope {
+    pub parent: Option<usize>,
+    pub span: Span,
+    /// Definition indices into `Analysis::definitions`, in order.
+    pub defs: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Analysis {
+    scopes: Vec<Scope>,
+    definitions: Vec<Definition>,
+    uses: Vec<Use>,
+    stdlib_names: HashSet<String>,
+    /// Modules the document imports (from the AST's `import` statements).
+    imported_modules: Vec<String>,
+    ref_args: HashSet<String>,
+    diags: Vec<AnalysisDiag>,
+    /// Lambda params keyed by lambda span start, for call-site checks.
+    lambda_params: HashMap<usize, Vec<(String, bool)>>,
+}
+
+impl Analysis {
+    pub fn definitions(&self) -> &[Definition] {
+        &self.definitions
+    }
+
+    pub fn uses(&self) -> &[Use] {
+        &self.uses
+    }
+
+    pub fn diagnostics(&self) -> &[AnalysisDiag] {
+        &self.diags
+    }
+
+    pub fn scopes(&self) -> &[Scope] {
+        &self.scopes
+    }
+
+    /// Deepest scope whose region contains `byte`.
+    pub fn scope_at(&self, byte: usize) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut best_len: Option<usize> = None;
+        for (i, s) in self.scopes.iter().enumerate() {
+            if s.span.start <= byte && byte <= s.span.end {
+                let len = s.span.end.saturating_sub(s.span.start);
+                if best_len.is_none_or(|bl| len < bl) {
+                    best_len = Some(len);
+                    best = Some(i);
+                }
+            }
+        }
+        best
+    }
+
+    /// Resolve `name` used at byte `byte` (scope by containment).
+    pub fn resolve(&self, name: &str, byte: usize) -> Option<&Definition> {
+        self.scope_at(byte)
+            .and_then(|sid| self.resolve_in(name, sid, byte))
+    }
+
+    /// Resolve `name` in scope `sid` at byte `byte`.
+    pub fn resolve_in(&self, name: &str, sid: usize, byte: usize) -> Option<&Definition> {
+        self.resolve_in_idx(name, sid, byte)
+            .map(|i| &self.definitions[i])
+    }
+
+    /// Index-returning core of `resolve_in`.
+    pub fn resolve_in_idx(&self, name: &str, sid: usize, byte: usize) -> Option<usize> {
+        let mut cur = Some(sid);
+        let mut first = true;
+        while let Some(id) = cur {
+            let scope = &self.scopes[id];
+            let mut best: Option<usize> = None;
+            for &didx in &scope.defs {
+                let d = &self.definitions[didx];
+                if d.name != name {
+                    continue;
+                }
+                let visible_here = if first { d.span.start <= byte } else { true };
+                if visible_here {
+                    best = Some(didx);
+                }
+            }
+            if let Some(i) = best {
+                return Some(i);
+            }
+            first = false;
+            cur = scope.parent;
+        }
+        None
+    }
+
+    pub fn resolve_use(&self, u: &Use) -> Option<&Definition> {
+        self.resolve_use_idx(u).map(|i| &self.definitions[i])
+    }
+
+    /// Index-returning resolution for lint bookkeeping.
+    pub fn resolve_use_idx(&self, u: &Use) -> Option<usize> {
+        self.resolve_in_idx(&u.name, u.scope_id, u.span.start)
+    }
+
+    /// Indices of definitions that at least one use resolves to.
+    pub fn used_def_indices(&self) -> std::collections::HashSet<usize> {
+        self.uses
+            .iter()
+            .filter_map(|u| self.resolve_use_idx(u))
+            .collect()
+    }
+
+    pub fn is_ref_arg(&self, name: &str) -> bool {
+        self.ref_args.contains(name)
+    }
+
+    /// Scope-aware `&ref` check: the name resolved at `byte` must be a
+    /// reference argument of the lambda that binds it.
+    pub fn is_ref_arg_at(&self, name: &str, byte: usize) -> bool {
+        self.resolve(name, byte).is_some_and(|d| d.is_reference)
+    }
+
+    /// Modules the document explicitly imports (strict resolution basis for
+    /// hover/goto/completion; diagnostics may auto-import more).
+    pub fn imported_modules(&self) -> &[String] {
+        &self.imported_modules
+    }
+
+    pub fn is_known(&self, name: &str) -> bool {
+        self.definitions.iter().any(|d| d.name == name) || self.stdlib_names.contains(name)
+    }
+
+    /// Is `name` resolvable at this specific use (scope + order)?
+    /// Stricter than `is_known`: a later definition does not count.
+    pub fn use_is_known(&self, u: &Use) -> bool {
+        self.resolve_use(u).is_some() || self.stdlib_names.contains(&u.name)
+    }
+
+    pub fn lambda_params_at(&self, span_start: usize) -> Option<&[(String, bool)]> {
+        self.lambda_params.get(&span_start).map(|v| v.as_slice())
+    }
+
+    /// Debug helper: snapshot of lambda param keys.
+    pub fn lambda_params_dump(&self) -> Vec<(usize, Vec<(String, bool)>)> {
+        self.lambda_params
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect()
+    }
+
+    pub fn use_at(&self, byte: usize) -> Option<&Use> {
+        self.uses
+            .iter()
+            .find(|u| u.span.start <= byte && byte < u.span.end)
+    }
+
+    /// The definition whose name token is exactly `span` (for goto/hover on
+    /// a binding name located by the cursor pass).
+    pub fn definition_at(&self, span: Span) -> Option<&Definition> {
+        self.definitions.iter().find(|d| d.span == span)
+    }
+
+    /// The definition whose name token contains `byte` (innermost).
+    pub fn definition_at_byte(&self, byte: usize) -> Option<&Definition> {
+        self.definitions
+            .iter()
+            .filter(|d| d.span.start <= byte && byte < d.span.end)
+            .min_by_key(|d| d.span.end - d.span.start)
+    }
+
+    /// Definitions visible at `byte`: enclosing scopes plus earlier
+    /// definitions in the current scope — the same visibility rule as
+    /// `resolve_in_idx`. Innermost bindings shadow outer ones.
+    pub fn definitions_visible_at(&self, byte: usize) -> Vec<&Definition> {
+        let Some(sid) = self.scope_at(byte) else {
+            return Vec::new();
+        };
+        let mut out: Vec<&Definition> = Vec::new();
+        let mut cur = Some(sid);
+        let mut first = true;
+        while let Some(id) = cur {
+            let scope = &self.scopes[id];
+            for &didx in &scope.defs {
+                let d = &self.definitions[didx];
+                if !first || d.span.start <= byte {
+                    out.push(d);
+                }
+            }
+            first = false;
+            cur = scope.parent;
+        }
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        out.retain(|d| seen.insert(d.name.as_str()));
+        out
+    }
+
+    /// Uses that resolve to definition `def_idx` (scope-correct and shadow-aware, unlike name-only matching.
+    pub fn uses_of_def(&self, def_idx: usize) -> Vec<&Use> {
+        let def = &self.definitions[def_idx];
+        self.uses
+            .iter()
+            .filter(|u| {
+                u.name == def.name
+                    && self.resolve_in_idx(&u.name, u.scope_id, u.span.start) == Some(def_idx)
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Traversal
+// ---------------------------------------------------------------------------
+
+struct Builder<'a> {
+    analysis: Analysis,
+    scope_stack: Vec<usize>,
+    seq: usize,
+    /// One frame per lambda currently being walked, innermost last. Each
+    /// use is recorded on the innermost frame only, so capture
+    /// diagnostics fire exactly once.
+    lambda_stack: Vec<LambdaFrame>,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+/// Uses recorded inside one lambda body.
+struct LambdaFrame {
+    span: Span,
+    uses: Vec<Use>,
+}
+
+pub fn analyze(
+    ast: &Ast,
+    _stdlib: &StdlibIndex,
+    imported: &[crate::imports::ImportInfo],
+) -> Analysis {
+    ANALYZE_CALLS.fetch_add(1, Ordering::SeqCst);
+    let mut names = HashSet::new();
+    for m in imported {
+        for s in &m.symbols {
+            names.insert(s.clone());
+        }
+    }
+    let module_names: Vec<String> = imported.iter().map(|i| i.module.clone()).collect();
+    let mut b = Builder {
+        analysis: Analysis {
+            stdlib_names: names,
+            imported_modules: module_names,
+            ..Analysis::default()
+        },
+        scope_stack: Vec::new(),
+        seq: 0,
+        lambda_stack: Vec::new(),
+        _marker: std::marker::PhantomData,
+    };
+    // Whole-document extent: not all statements carry spans (e.g.
+    // expression statements), so derive from zero to infinity; inner
+    // scopes still win by containment size in `scope_at`.
+    let file_span = Span::new(0, usize::MAX);
+    b.push_scope(file_span);
+    b.walk_items(&ast.items);
+    b.pop_scope();
+    b.analysis
+}
+
+fn stmt_span(s: &Statement) -> Span {
+    match s {
+        Statement::Import(i) => i.span,
+        Statement::Let(l) => l.span,
+        Statement::Var(v) => v.span,
+        Statement::Mesh(m) => m.span,
+        Statement::Param(p) => p.span,
+        Statement::Print(p) => p.span,
+        Statement::Play(p) => p.span,
+        Statement::Return(r) => r.span,
+        Statement::Dot(d) => d.span,
+        Statement::If(i) => i.span,
+        Statement::For(f) => f.span,
+        Statement::While(w) => w.span,
+        Statement::Break(s) | Statement::Continue(s) => *s,
+        Statement::Expression(_) => Span::new(0, 0),
+    }
+}
+
+impl Builder<'_> {
+    fn next_seq(&mut self) -> usize {
+        let s = self.seq;
+        self.seq += 1;
+        s
+    }
+
+    fn push_scope(&mut self, span: Span) -> usize {
+        let parent = self.scope_stack.last().copied();
+        let id = self.analysis.scopes.len();
+        self.analysis.scopes.push(Scope {
+            parent,
+            span,
+            defs: Vec::new(),
+        });
+        self.scope_stack.push(id);
+        id
+    }
+
+    fn pop_scope(&mut self) {
+        self.scope_stack.pop();
+    }
+
+    fn cur_scope(&self) -> usize {
+        *self.scope_stack.last().expect("scope stack non-empty")
+    }
+
+    fn define(&mut self, name: &str, kind: DefKind, span: Span) {
+        self.define_ref(name, kind, span, false);
+    }
+
+    fn define_ref(&mut self, name: &str, kind: DefKind, span: Span, is_reference: bool) {
+        let sid = self.cur_scope();
+        let seq = self.next_seq();
+        let idx = self.analysis.definitions.len();
+        self.analysis.definitions.push(Definition {
+            name: name.to_string(),
+            kind,
+            span,
+            scope_id: sid,
+            seq,
+            is_reference,
+        });
+        self.analysis.scopes[sid].defs.push(idx);
+    }
+
+    fn record_use(&mut self, name: &str, span: Span) {
+        let sid = self.cur_scope();
+        let seq = self.next_seq();
+        let u = Use {
+            name: name.to_string(),
+            span,
+            scope_id: sid,
+            seq,
+        };
+        if let Some(frame) = self.lambda_stack.last_mut() {
+            frame.uses.push(u.clone());
+        }
+        self.analysis.uses.push(u);
+    }
+
+    fn diag_code(&mut self, span: Span, message: String, code: &'static str) {
+        self.analysis.diags.push(AnalysisDiag {
+            span,
+            message,
+            code,
+        });
+    }
+
+    fn check_shadow(&mut self, name: &str, kind: DefKind, span: Span) {
+        let mut cur = Some(self.cur_scope());
+        let mut has_param = false;
+        let mut has_any = false;
+        while let Some(id) = cur {
+            let defs = self.analysis.scopes[id].defs.clone();
+            for didx in defs {
+                let d = &self.analysis.definitions[didx];
+                if d.name == name {
+                    has_any = true;
+                    if d.kind == DefKind::Param {
+                        has_param = true;
+                    }
+                }
+            }
+            cur = self.analysis.scopes[id].parent;
+        }
+        if has_param && kind != DefKind::Param {
+            self.diag_code(
+                span,
+                format!("cannot shadow 'param' variable '{name}'"),
+                "mcld/shadow-param",
+            );
+        } else if kind == DefKind::Param && has_any {
+            self.diag_code(
+                span,
+                format!("'param' variable '{name}' cannot shadow an existing variable"),
+                "mcld/shadow-param",
+            );
+        }
+    }
+
+    fn define_pattern(&mut self, pattern: &Pattern, kind: DefKind) {
+        match pattern {
+            Pattern::Identifier { span, name } => {
+                self.check_shadow(name, kind, *span);
+                self.define(name, kind, *span);
+            }
+            Pattern::List { items, .. } => {
+                for item in items {
+                    self.define_pattern(item, kind);
+                }
+            }
+        }
+    }
+
+    fn walk_items(&mut self, items: &[AstItem]) {
+        for item in items {
+            match item {
+                AstItem::Import(_) => {}
+                AstItem::Statement(st) => self.walk_stmt(st),
+                AstItem::Slide(s) => {
+                    self.push_scope(s.span);
+                    self.walk_stmts(&s.statements);
+                    self.pop_scope();
+                }
+            }
+        }
+    }
+
+    fn walk_stmts(&mut self, stmts: &[Statement]) {
+        for st in stmts {
+            self.walk_stmt(st);
+        }
+    }
+
+    fn walk_stmt(&mut self, st: &Statement) {
+        match st {
+            Statement::Import(_) => {}
+            Statement::Let(l) => {
+                self.define_pattern(&l.name, DefKind::Let);
+                self.walk_expr(&l.value);
+                self.alias_lambda_params(&l.name, &l.value);
+            }
+            Statement::Var(v) => {
+                self.define_pattern(&v.name, DefKind::Var);
+                self.walk_expr(&v.value);
+                self.alias_lambda_params(&v.name, &v.value);
+            }
+            Statement::Mesh(m) => {
+                let def_span = m.name_span.unwrap_or(m.span);
+                self.check_shadow(&m.name, DefKind::Mesh, def_span);
+                self.define(&m.name, DefKind::Mesh, def_span);
+                self.walk_expr(&m.value);
+            }
+            Statement::Param(p) => {
+                let def_span = p.name_span.unwrap_or(p.span);
+                self.check_shadow(&p.name, DefKind::Param, def_span);
+                self.define(&p.name, DefKind::Param, def_span);
+                self.walk_expr(&p.value);
+            }
+            Statement::Print(p) => self.walk_expr(&p.value),
+            Statement::Play(p) => self.walk_expr(&p.value),
+            Statement::Return(r) => self.walk_expr(&r.value),
+            Statement::Dot(d) => self.walk_expr(&d.value),
+            Statement::Expression(e) => self.walk_expr(e),
+            Statement::If(i) => {
+                self.walk_expr(&i.condition);
+                self.push_scope(span_or_stmt_span(&i.then, i.span));
+                self.walk_stmts(&i.then);
+                self.pop_scope();
+                if let Some(es) = &i.else_branch {
+                    self.push_scope(span_or_stmt_span(es, i.span));
+                    self.walk_stmts(es);
+                    self.pop_scope();
+                }
+            }
+            Statement::For(f) => {
+                // The iterable is evaluated in the *enclosing* scope:
+                // `for (q in q)` must not resolve the iterable to the loop
+                // variable itself.
+                self.walk_expr(&f.iterable);
+                self.push_scope(f.span);
+                self.define_pattern(&f.pattern, DefKind::Let);
+                self.walk_stmts(&f.body);
+                self.pop_scope();
+            }
+            Statement::While(w) => {
+                self.walk_expr(&w.condition);
+                self.push_scope(w.span);
+                self.walk_stmts(&w.body);
+                self.pop_scope();
+            }
+            Statement::Break(_) | Statement::Continue(_) => {}
+        }
+    }
+
+    fn walk_expr(&mut self, e: &Expression) {
+        match e {
+            Expression::Literal(l) => self.walk_literal(l),
+            Expression::Identifier(id) => {
+                let name = match &id.name {
+                    IdentifierRef::Value(n)
+                    | IdentifierRef::Reference(n)
+                    | IdentifierRef::Stateful(n) => n,
+                };
+                self.record_use(name, id.span);
+            }
+            Expression::Lambda(l) => self.walk_lambda(l),
+            Expression::Operator(inner) => self.walk_expr(inner),
+            Expression::Block(b) => {
+                self.push_scope(b.span);
+                self.walk_stmts(&b.body);
+                self.pop_scope();
+            }
+            Expression::Anim(a) => {
+                self.push_scope(a.span);
+                self.walk_stmts(&a.body);
+                self.pop_scope();
+            }
+            Expression::Binary { lhs, rhs, .. } => {
+                self.walk_expr(lhs);
+                self.walk_expr(rhs);
+            }
+            Expression::Assignment { lhs, rhs, .. } => {
+                self.walk_expr(lhs);
+                self.walk_expr(rhs);
+            }
+            Expression::Unary { operand, .. } => self.walk_expr(operand),
+            Expression::Call {
+                function,
+                arguments,
+                native,
+                ..
+            } => {
+                // `__monocurl__native__ f(…)`: the callee is a runtime
+                // binding — record its arguments but never the name.
+                if !native {
+                    self.walk_expr(function);
+                }
+                for a in arguments {
+                    self.walk_expr(&a.value);
+                }
+            }
+            Expression::OperatorCall {
+                operator,
+                arguments,
+                target,
+                ..
+            } => {
+                self.walk_expr(operator);
+                for a in arguments {
+                    self.walk_expr(&a.value);
+                }
+                self.walk_expr(target);
+            }
+            Expression::Subscript { base, index, .. } => {
+                self.walk_expr(base);
+                self.walk_expr(index);
+            }
+            Expression::Access { base, .. } => self.walk_expr(base),
+            Expression::Parenthesized { inner, .. } => self.walk_expr(inner),
+        }
+    }
+
+    fn walk_literal(&mut self, l: &Literal) {
+        match l {
+            Literal::List { items, .. } => {
+                for i in items {
+                    self.walk_expr(i);
+                }
+            }
+            Literal::Map { entries, .. } => {
+                for (k, v) in entries {
+                    self.walk_expr(k);
+                    self.walk_expr(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// If `value` is a lambda, also key its params by the binding's
+    /// span start so identifier calls can be checked (`let f = |&x| ..`).
+    fn alias_lambda_params(&mut self, pattern: &Pattern, value: &Expression) {
+        if let Expression::Lambda(l) = value {
+            if let Pattern::Identifier { span, .. } = pattern {
+                if let Some(p) = self.analysis.lambda_params.get(&l.id).cloned() {
+                    self.analysis.lambda_params.insert(span.start, p);
+                }
+            }
+        }
+    }
+
+    fn walk_lambda(&mut self, l: &Lambda) {
+        let mut saw_default = false;
+        for arg in &l.args {
+            if arg.default.is_some() {
+                saw_default = true;
+            } else if saw_default {
+                self.diag_code(
+                    arg.span,
+                    "required arguments must come before default arguments".to_string(),
+                    "mcld/arg-order",
+                );
+                break;
+            }
+        }
+        self.analysis.lambda_params.insert(
+            l.id,
+            l.args
+                .iter()
+                .map(|a| (a.name.clone(), a.is_reference))
+                .collect(),
+        );
+        self.push_scope(l.span);
+        for arg in l.args.clone() {
+            let arg_span = arg.name_span.unwrap_or(arg.span);
+            self.check_shadow(&arg.name, DefKind::Arg, arg_span);
+            self.define_ref(&arg.name, DefKind::Arg, arg_span, arg.is_reference);
+            if arg.is_reference {
+                self.analysis.ref_args.insert(arg.name.clone());
+            }
+            if let Some(d) = &arg.default {
+                self.walk_expr(d);
+            }
+        }
+        // Record uses per lambda: each use belongs to exactly one
+        // (innermost) lambda frame, so nested captures are reported once
+        // and the whole-file scan disappears.
+        self.lambda_stack.push(LambdaFrame {
+            span: l.span,
+            uses: Vec::new(),
+        });
+        match &l.body {
+            LambdaBody::Inline(inner) => self.walk_expr(inner),
+            LambdaBody::Block(stmts) => self.walk_stmts(stmts),
+        }
+        let frame = self.lambda_stack.pop().expect("lambda frame pushed above");
+        self.check_captures(&frame);
+        self.pop_scope();
+    }
+
+    /// Capture check for one lambda frame: every recorded use that resolves
+    /// to a mutable binding outside the lambda is an error.
+    fn check_captures(&mut self, frame: &LambdaFrame) {
+        let lambda_span = frame.span;
+        for u in &frame.uses {
+            let bound_inside = self.analysis.definitions.iter().any(|d| {
+                d.name == u.name
+                    && d.span.start >= lambda_span.start
+                    && d.span.end <= lambda_span.end
+            });
+            if bound_inside {
+                continue;
+            }
+            let Some(d) = self
+                .analysis
+                .resolve_in(&u.name, u.scope_id, u.span.start)
+                .cloned()
+            else {
+                continue;
+            };
+            let mutable = matches!(d.kind, DefKind::Var | DefKind::Param | DefKind::Mesh)
+                || (d.kind == DefKind::Arg && d.is_reference);
+            if mutable {
+                self.diag_code(
+                    u.span,
+                    format!(
+                        "cannot capture variable '{}' as it is mutable but lambdas must be pure functions. Please change the variable type to 'let'",
+                        u.name
+                    ),
+                    "mcld/lambda-capture",
+                );
+            }
+        }
+    }
+}
+
+fn span_or_stmt_span(stmts: &[Statement], fallback: Span) -> Span {
+    stmts
+        .iter()
+        .map(stmt_span)
+        .filter(|s| s.end > s.start)
+        .reduce(|a, b| Span::new(a.start.min(b.start), a.end.max(b.end)))
+        .unwrap_or(fallback)
+}

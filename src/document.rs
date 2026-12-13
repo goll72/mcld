@@ -1,0 +1,245 @@
+//! Document model: ropey `Rope` (source of truth), tree-sitter `Tree`,
+//! AST, comments, version, resolved file path.
+//!
+//! Incremental edits arrive as LSP ranges via [`Document::apply_change`].
+//! Each records a tree-sitter `InputEdit`, so `reparse` (a) hands the
+//! *edited* tree back to tree-sitter as `old_tree` — untouched subtrees
+//! are reused, not re-parsed — and (b) rebases the cached AST
+//! spans (top-level items *and* nested statements, across the edit.
+//! The analysis cache holds one entry per (version, import set) so a
+//! keystroke computes the scoped analysis at most once.
+
+use arc_swap::ArcSwap;
+use async_lsp::lsp_types::{Range, Url};
+use ropey::Rope;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tree_sitter::{InputEdit, Tree};
+
+use crate::analysis;
+use crate::ast_build;
+use crate::parse::MonocurlParser;
+use crate::positions::position_to_byte;
+use crate::stdlib::StdlibIndex;
+
+pub struct Document {
+    pub url: Url,
+    pub path: PathBuf,
+    pub rope: Rope,
+    pub tree: Tree,
+    pub ast: crate::ast::Ast,
+    /// Comments of the current tree, cached next to the AST so doc
+    /// extraction and doc-comment completion never scan raw text.
+    pub comments: Vec<crate::parse::Comment>,
+    pub version: i32,
+    parser: MonocurlParser,
+    /// AST reuse cache (top-level items *and* nested statements,,
+    /// keyed by `(kind_id, byte_range)`: a hit requires the entry's
+    /// pre-edit range (mapped through the pending edits) to equal the
+    /// node's current range *and* its stored source-text hash to match,
+    /// so a content change can never be served stale. Unconsumed entries
+    /// are pruned each build. See `ast_build::build_with_cache`.
+    ast_cache: HashMap<(u16, std::ops::Range<usize>), ast_build::CachedItem>,
+    /// The tree superseded by the most recent reparse. Retained until the
+    /// next reparse (cache entries reference its nodes' ranges).
+    prev_tree: Option<Tree>,
+    /// Pending InputEdits (one per applied change), consumed by the next
+    /// `reparse`: they drive tree-sitter's incremental parse *and* the
+    /// span rebasing of cached AST nodes.
+    pending_edits: Vec<InputEdit>,
+    /// `map_cached_offset(s, &pending_edits)`, not a flat delta, because
+    /// edits before/after/within an item affect it differently.
+    cache_stats: ast_build::BuildStats,
+    /// Analysis entries for recent versions: a tiny LRU of two —
+    /// one for the AST-derived import set (request handlers), one for the
+    /// auto-imported set (diagnostics). Lock-free reads via ArcSwap.
+    analysis_cache: ArcSwap<Vec<Arc<AnalysisEntry>>>,
+}
+
+/// One cached analysis, keyed by version and import set.
+#[derive(Debug)]
+struct AnalysisEntry {
+    version: i32,
+    /// `None` = derived from the AST's own imports.
+    imports: Option<Vec<String>>,
+    analysis: analysis::Analysis,
+}
+
+impl Document {
+    pub fn new(url: Url, path: PathBuf, text: &str) -> Self {
+        let mut parser = MonocurlParser::new().expect("failed to create parser");
+        let rope = Rope::from_str(text);
+        let tree = parser.parse_rope(&rope, None);
+        let mut ast_cache = HashMap::new();
+        let mut stats = ast_build::BuildStats::default();
+        let ast = ast_build::build_with_cache(&tree, text, &mut ast_cache, &[], &mut stats);
+        let comments = crate::parse::comments(&tree, text);
+        Self {
+            url,
+            path,
+            rope,
+            tree,
+            ast,
+            comments,
+            version: 1,
+            parser,
+            ast_cache,
+            prev_tree: None,
+            pending_edits: Vec::new(),
+            cache_stats: stats,
+            analysis_cache: ArcSwap::from_pointee(Vec::new()),
+        }
+    }
+
+    /// Stats from the most recent AST build (cache hits/misses).
+    pub fn cache_stats(&self) -> ast_build::BuildStats {
+        self.cache_stats
+    }
+
+    /// Scoped analysis for the current version, derived from the AST's
+    /// own imports. Computed once per version and cached behind an
+    /// ArcSwap for lock-free reads.
+    pub fn analysis(&self, stdlib: &StdlibIndex) -> analysis::Analysis {
+        let imports = self.imports(stdlib);
+        self.analysis_with_modules(stdlib, imports)
+    }
+
+    /// The document's resolvable imports (stdlib + user modules,.
+    pub fn imports(&self, stdlib: &StdlibIndex) -> Vec<crate::imports::ImportInfo> {
+        crate::imports::resolve_imports(&self.path, &self.ast, stdlib)
+    }
+
+    /// Scoped analysis for a specific import set. The cache holds
+    /// up to two entries — the AST-derived set (request handlers) and the
+    /// auto-imported set (diagnostics) — so one keystroke triggers at most
+    /// one analysis per import set.
+    pub fn analysis_with_modules(
+        &self,
+        stdlib: &StdlibIndex,
+        imported: Vec<crate::imports::ImportInfo>,
+    ) -> analysis::Analysis {
+        let key: Vec<String> = imported.iter().map(|i| i.module.clone()).collect();
+        let cached = self.analysis_cache.load();
+        if let Some(entry) = cached
+            .iter()
+            .find(|e| e.version == self.version && e.imports.as_deref() == Some(key.as_slice()))
+        {
+            return entry.analysis.clone();
+        }
+        let a = analysis::analyze(&self.ast, stdlib, &imported);
+        let entry = Arc::new(AnalysisEntry {
+            version: self.version,
+            imports: Some(key),
+            analysis: a.clone(),
+        });
+        let mut next = Vec::with_capacity(2);
+        next.push(entry);
+        next.extend(cached.iter().take(1).cloned()); // keep at most 2
+        self.analysis_cache.store(Arc::new(next));
+        a
+    }
+
+    /// Store a freshly computed analysis for the current version (used by
+    /// the auto-import pass in `lints` so request handlers reuse it).
+    pub fn set_analysis(&self, imported: Vec<crate::imports::ImportInfo>, a: analysis::Analysis) {
+        let key: Vec<String> = imported.iter().map(|i| i.module.clone()).collect();
+        let entry = Arc::new(AnalysisEntry {
+            version: self.version,
+            imports: Some(key),
+            analysis: a,
+        });
+        let cached = self.analysis_cache.load();
+        let mut next = vec![entry];
+        for e in cached.iter() {
+            if e.version != self.version && next.len() < 2 {
+                next.push(e.clone());
+            }
+        }
+        self.analysis_cache.store(Arc::new(next));
+    }
+
+    /// Apply one LSP change event (range + replacement text) to the rope
+    /// and record its `InputEdit` + delta for the next `reparse`.
+    /// Ranges are interpreted against the document *as of this call*
+    /// (sequential semantics, per LSP `didChange`).
+    pub fn apply_change(&mut self, range: Range, text: &str) {
+        let start_byte = position_to_byte(&self.rope, range.start);
+        let end_byte = position_to_byte(&self.rope, range.end);
+        let start_char = self.rope.byte_to_char(start_byte);
+        let end_char = self.rope.byte_to_char(end_byte);
+        let start_position = crate::positions::position_to_point(&self.rope, range.start);
+        let old_end_position = crate::positions::position_to_point(&self.rope, range.end);
+
+        self.rope.remove(start_char..end_char);
+        self.rope.insert(start_char, text);
+
+        // New end position: start of the range advanced by the inserted
+        // text (count newlines; last line's byte length is the column).
+        let new_end_position = {
+            let mut row = start_position.row;
+            let mut col = start_position.column;
+            for ch in text.chars() {
+                if ch == '\n' {
+                    row += 1;
+                    col = 0;
+                } else {
+                    col += ch.len_utf8();
+                }
+            }
+            tree_sitter::Point { row, column: col }
+        };
+
+        self.pending_edits.push(InputEdit {
+            start_byte,
+            old_end_byte: end_byte,
+            new_end_byte: start_byte + text.len(),
+            start_position,
+            old_end_position,
+            new_end_position,
+        });
+    }
+
+    /// Replace the whole document (full-sync change / no-range event).
+    pub fn replace_all(&mut self, text: &str) {
+        self.rope = Rope::from_str(text);
+        self.ast_cache.clear();
+        self.pending_edits.clear();
+    }
+
+    pub fn reparse(&mut self) {
+        // nothing applied and nothing missing — a no-op must not bump
+        // the version (which would invalidate the analysis cache and
+        // re-emit diagnostics for unchanged content).
+        if self.pending_edits.is_empty() {
+            return;
+        }
+
+        // Use parse_rope to avoid allocating a full String for the parser.
+        // We still need the text as a String for AST building (build_with_cache).
+        let text = self.rope.to_string();
+
+        let edits = std::mem::take(&mut self.pending_edits);
+        for e in &edits {
+            self.tree.edit(e);
+        }
+        // hand the edited tree as `old_tree` so tree-sitter reuses
+        // untouched subtrees instead of re-parsing the whole document.
+        let new_tree = self.parser.parse_rope(&self.rope, Some(&self.tree));
+        let old_tree = std::mem::replace(&mut self.tree, new_tree);
+        // The old tree stays alive until the next reparse; the cache entries
+        // reference its nodes' pre-edit ranges.
+        let tree = &self.tree;
+        let mut stats = ast_build::BuildStats::default();
+        let ast = ast_build::build_with_cache(tree, &text, &mut self.ast_cache, &edits, &mut stats);
+        self.prev_tree = Some(old_tree);
+        self.comments = crate::parse::comments(tree, &text);
+        self.ast = ast;
+        self.cache_stats = stats;
+        self.version += 1;
+    }
+
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+}

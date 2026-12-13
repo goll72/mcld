@@ -1,0 +1,12 @@
+// A user module imported by tests/multi_file_tests.rs.
+
+## [overview]
+## Small library of shapes.
+let unit = 1
+
+let circle = |r| Circle(r)
+let square = |w| Square(w)
+
+mesh dot_mesh = Dot([0, 0, 0])
+
+let helper = |x| x + unit

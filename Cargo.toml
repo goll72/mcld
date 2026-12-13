@@ -1,0 +1,23 @@
+[package]
+name = "mcld"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# LSP framework (oxalica/async-lsp 0.2.x). Default features give stdio,
+# omni-trait (LanguageServer trait), client-monitor, tracing; add "tokio".
+async-lsp = { version = "0.2", features = ["tokio"] }
+# Use async_lsp::lsp_types re-export so the lsp-types version always matches.
+tree-sitter = "0.26"
+ropey = "1"
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+tower = "0.5"
+arc-swap = "1"
+
+tree-sitter-monocurl = { git = "https://github.com/goll72/tree-sitter-monocurl", branch = "main" }

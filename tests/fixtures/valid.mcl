@@ -1,0 +1,6 @@
+import std.math
+
+mesh circle = Circle(1.4)
+let pi = PI
+let f = |x| sin(x * TAU)
+print f(1)

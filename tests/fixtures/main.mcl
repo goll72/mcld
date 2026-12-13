@@ -1,0 +1,8 @@
+import lib
+
+let local = 1
+let c = circle(2)
+let h = helper(1)
+print h
+let u = unit + local
+print u
