@@ -13,7 +13,7 @@
 //!    kind → function/operator/constant, defaultLibrary modifier) — never
 //!    through hardcoded name lists.
 
-use crate::analysis::{Analysis, DefKind};
+use crate::analysis::{self, Analysis, DefKind};
 use crate::ast::{
     Ast, AstItem, CallArg, Expression, IdentifierExpr, IdentifierRef, Lambda, LambdaBody, Literal,
     Pattern, Span, Statement,
@@ -319,7 +319,16 @@ impl SemanticTokenBuilder<'_> {
     fn visit_pattern(&mut self, pattern: &Pattern) {
         match pattern {
             Pattern::Identifier { span, .. } => {
-                self.add(*span, Tok::Variable, modifiers::DECL | modifiers::READONLY);
+                // A lambda-bound name is a function, not a plain variable.
+                let is_fn = self
+                    .analysis
+                    .definition_at(*span)
+                    .is_some_and(|d| d.signature.is_some());
+                if is_fn {
+                    self.add(*span, Tok::Function, modifiers::DECL);
+                } else {
+                    self.add(*span, Tok::Variable, modifiers::DECL | modifiers::READONLY);
+                }
             }
             Pattern::List { items, .. } => {
                 for item in items {
@@ -420,14 +429,14 @@ impl SemanticTokenBuilder<'_> {
         };
         let (tok, mods) = if let Some(d) = self.analysis.definition_at(id.span) {
             // The name in a binding definition.
-            let (base, readonly) = def_kind_token(d.kind, d.is_reference);
+            let (base, readonly) = local_token(d);
             (
                 base,
                 modifiers::DECL | if readonly { modifiers::READONLY } else { 0 },
             )
         } else if let Some(d) = self.analysis.resolve(name, id.span.start) {
             // A use that resolves to a local binding.
-            let (base, readonly) = def_kind_token(d.kind, d.is_reference);
+            let (base, readonly) = local_token(d);
             let mutated = if matches!(d.kind, DefKind::Var) {
                 modifiers::MODIFICATION
             } else {
@@ -554,6 +563,16 @@ impl SemanticTokenBuilder<'_> {
             .map(|c| c.len_utf16() as u32)
             .sum();
         Some((line, char))
+    }
+}
+
+/// (token, readonly) for a local definition: lambda-bound names are
+/// functions, everything else follows the binding kind.
+fn local_token(d: &analysis::Definition) -> (Tok, bool) {
+    if d.signature.is_some() {
+        (Tok::Function, false)
+    } else {
+        def_kind_token(d.kind, d.is_reference)
     }
 }
 

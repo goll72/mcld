@@ -44,6 +44,9 @@ pub struct Definition {
     pub seq: usize,
     /// True for lambda parameters declared as `&ref` arguments.
     pub is_reference: bool,
+    /// Lambda signature (`|a, b = 1|`) when the binding's value is a
+    /// lambda — i.e. the binding is a function, not a plain value.
+    pub signature: Option<String>,
 }
 
 /// An identifier use and its enclosing scope.
@@ -378,6 +381,24 @@ impl Builder<'_> {
     }
 
     fn define_ref(&mut self, name: &str, kind: DefKind, span: Span, is_reference: bool) {
+        self.push_definition(name, kind, span, is_reference, None);
+    }
+
+    /// Define a function binding: a `let`/`var` whose value is a lambda.
+    /// The signature is recorded so hover/completion can present it like a
+    /// stdlib function.
+    fn define_fn(&mut self, name: &str, kind: DefKind, span: Span, signature: String) {
+        self.push_definition(name, kind, span, false, Some(signature));
+    }
+
+    fn push_definition(
+        &mut self,
+        name: &str,
+        kind: DefKind,
+        span: Span,
+        is_reference: bool,
+        signature: Option<String>,
+    ) {
         let sid = self.cur_scope();
         let seq = self.next_seq();
         let idx = self.analysis.definitions.len();
@@ -388,6 +409,7 @@ impl Builder<'_> {
             scope_id: sid,
             seq,
             is_reference,
+            signature,
         });
         self.analysis.scopes[sid].defs.push(idx);
     }
@@ -461,6 +483,20 @@ impl Builder<'_> {
         }
     }
 
+    /// Define a `let`/`var` binding, recording function-ness when the value
+    /// is a lambda (`let f = |a| …` behaves like a function everywhere:
+    /// hover, completion, semantic tokens).
+    fn define_binding(&mut self, pattern: &Pattern, value: &Expression, kind: DefKind) {
+        if let Pattern::Identifier { span, name } = pattern {
+            if let Some(lambda) = crate::ast::value_lambda(value) {
+                self.check_shadow(name, kind, *span);
+                self.define_fn(name, kind, *span, crate::ast::lambda_signature(lambda));
+                return;
+            }
+        }
+        self.define_pattern(pattern, kind);
+    }
+
     fn walk_items(&mut self, items: &[AstItem]) {
         for item in items {
             match item {
@@ -485,12 +521,12 @@ impl Builder<'_> {
         match st {
             Statement::Import(_) => {}
             Statement::Let(l) => {
-                self.define_pattern(&l.name, DefKind::Let);
+                self.define_binding(&l.name, &l.value, DefKind::Let);
                 self.walk_expr(&l.value);
                 self.alias_lambda_params(&l.name, &l.value);
             }
             Statement::Var(v) => {
-                self.define_pattern(&v.name, DefKind::Var);
+                self.define_binding(&v.name, &v.value, DefKind::Var);
                 self.walk_expr(&v.value);
                 self.alias_lambda_params(&v.name, &v.value);
             }

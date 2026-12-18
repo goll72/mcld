@@ -186,11 +186,16 @@ impl LanguageServer for Backend {
         let state = self.state.clone();
         let url = params.text_document.uri;
         let text = params.text_document.text;
+        // Echo the client's own document version. Strict clients (Helix)
+        // discard a publishDiagnostics whose `version` does not equal the
+        // version they track for the document; mcld's internal reparse
+        // counter is unrelated to the client's, so publishing it makes such
+        // clients drop every notification.
+        let client_version = params.text_document.version;
         let client = self.client.clone();
         tokio::spawn(async move {
             let path = crate::parse::document_path(&url);
             let document = Document::new(url.clone(), path, &text);
-            let version = document.version;
             state.write().await.docs.insert(url.clone(), document);
             let st = state.read().await;
             let doc = st.docs.get(&url).expect("doc just inserted");
@@ -198,7 +203,7 @@ impl LanguageServer for Backend {
             let params = lsp_types::PublishDiagnosticsParams {
                 uri: url,
                 diagnostics,
-                version: Some(version),
+                version: Some(client_version),
             };
             let _ = client.notify::<notification::PublishDiagnostics>(params);
         });
@@ -208,6 +213,9 @@ impl LanguageServer for Backend {
     fn did_change(&mut self, params: lsp_types::DidChangeTextDocumentParams) -> Self::NotifyResult {
         let state = self.state.clone();
         let url = params.text_document.uri;
+        // Echo the client's document version (see did_open): the version in
+        // the notification is the one the client will compare against.
+        let client_version = params.text_document.version;
         let changes = params.content_changes;
         let client = self.client.clone();
         tokio::spawn(async move {
@@ -244,7 +252,7 @@ impl LanguageServer for Backend {
             let params = lsp_types::PublishDiagnosticsParams {
                 uri: url,
                 diagnostics,
-                version: Some(version),
+                version: Some(client_version),
             };
             let _ = client.notify::<notification::PublishDiagnostics>(params);
         });

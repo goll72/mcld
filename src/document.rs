@@ -48,6 +48,9 @@ pub struct Document {
     /// `reparse`: they drive tree-sitter's incremental parse *and* the
     /// span rebasing of cached AST nodes.
     pending_edits: Vec<InputEdit>,
+    /// Set by `replace_all` (full-sync change): the next `reparse` must do
+    /// a full rebuild, not the no-op early return.
+    full_rebuild: bool,
     /// `map_cached_offset(s, &pending_edits)`, not a flat delta, because
     /// edits before/after/within an item affect it differently.
     cache_stats: ast_build::BuildStats,
@@ -87,6 +90,7 @@ impl Document {
             ast_cache,
             prev_tree: None,
             pending_edits: Vec::new(),
+            full_rebuild: false,
             cache_stats: stats,
             analysis_cache: ArcSwap::from_pointee(Vec::new()),
         }
@@ -201,17 +205,36 @@ impl Document {
     }
 
     /// Replace the whole document (full-sync change / no-range event).
+    /// Marks the document for a full rebuild on the next `reparse` — the
+    /// incremental machinery does not apply to a wholesale replacement.
     pub fn replace_all(&mut self, text: &str) {
         self.rope = Rope::from_str(text);
         self.ast_cache.clear();
         self.pending_edits.clear();
+        self.full_rebuild = true;
     }
 
     pub fn reparse(&mut self) {
         // nothing applied and nothing missing — a no-op must not bump
         // the version (which would invalidate the analysis cache and
-        // re-emit diagnostics for unchanged content).
-        if self.pending_edits.is_empty() {
+        // re-emit diagnostics for unchanged content). A pending full
+        // replacement (`replace_all`) still needs its rebuild.
+        if self.pending_edits.is_empty() && !self.full_rebuild {
+            return;
+        }
+        if self.full_rebuild {
+            self.full_rebuild = false;
+            let text = self.rope.to_string();
+            let tree = self.parser.parse_rope(&self.rope, None);
+            let mut cache = HashMap::new();
+            let mut stats = ast_build::BuildStats::default();
+            let ast = ast_build::build_with_cache(&tree, &text, &mut cache, &[], &mut stats);
+            self.comments = crate::parse::comments(&tree, &text);
+            self.prev_tree = Some(std::mem::replace(&mut self.tree, tree));
+            self.ast = ast;
+            self.ast_cache = cache;
+            self.cache_stats = stats;
+            self.version += 1;
             return;
         }
 

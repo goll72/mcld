@@ -428,17 +428,25 @@ impl<'a> CompletionContext<'a> {
         let mut out = Vec::new();
         for d in analysis.definitions_visible_at(byte) {
             if seen.insert(d.name.clone()) {
-                let kind = match d.kind {
-                    crate::analysis::DefKind::Let => CompletionItemKind::VARIABLE,
-                    crate::analysis::DefKind::Var => CompletionItemKind::VARIABLE,
-                    crate::analysis::DefKind::Mesh => CompletionItemKind::CLASS,
-                    crate::analysis::DefKind::Param => CompletionItemKind::PROPERTY,
-                    crate::analysis::DefKind::Arg => CompletionItemKind::VARIABLE,
+                // Lambda-bound names are functions: offer them as such with
+                // their signature as detail, like stdlib functions.
+                let (kind, detail) = match &d.signature {
+                    Some(sig) => (CompletionItemKind::FUNCTION, sig.clone()),
+                    None => (
+                        match d.kind {
+                            crate::analysis::DefKind::Let => CompletionItemKind::VARIABLE,
+                            crate::analysis::DefKind::Var => CompletionItemKind::VARIABLE,
+                            crate::analysis::DefKind::Mesh => CompletionItemKind::CLASS,
+                            crate::analysis::DefKind::Param => CompletionItemKind::PROPERTY,
+                            crate::analysis::DefKind::Arg => CompletionItemKind::VARIABLE,
+                        },
+                        format!("{:?}", d.kind),
+                    ),
                 };
                 out.push(CompletionItem {
                     label: d.name.clone(),
                     kind: Some(kind),
-                    detail: Some(format!("{:?}", d.kind)),
+                    detail: Some(detail),
                     sort_text: Some(format!("0{:0>4}", out.len())),
                     filter_text: Some(d.name.clone()),
                     ..Default::default()
@@ -507,9 +515,11 @@ impl<'a> CompletionContext<'a> {
                         | Statement::Continue(_)
                         | Statement::Import(_) => usize::MAX,
                     };
-                    if start != usize::MAX && start > insert {
-                        // First non-import statement: insert before it, but
-                        // only when no leading imports were seen.
+                    if start != usize::MAX {
+                        // First non-import statement: the import goes right
+                        // before it (imports must precede all statements in
+                        // the grammar). When leading imports were seen,
+                        // `insert` already holds their end — keep it.
                         if insert == 0 {
                             insert = start;
                         }
@@ -523,6 +533,13 @@ impl<'a> CompletionContext<'a> {
                     break;
                 }
             }
+        }
+        // When `insert` is the end of the last import, it sits just before
+        // that import's terminating newline: step over the blank space so
+        // the new import lands on its own line.
+        let bytes = self.doc.text();
+        while insert < bytes.len() && (bytes.as_bytes()[insert] as char).is_whitespace() {
+            insert += 1;
         }
         insert
     }

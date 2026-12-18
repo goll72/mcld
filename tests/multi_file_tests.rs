@@ -17,9 +17,13 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// Write a scratch copy of the fixtures into a temp dir so the importer's
-/// directory-relative import resolves.
+/// directory-relative import resolves. The dir name is unique per call:
+/// tests run in parallel threads of one process, and a shared name would
+/// race remove_dir_all/create_dir_all between them.
 fn scratch_pair() -> (PathBuf, PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!("mcld-multifile-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("mcld-multifile-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let lib = dir.join("lib.mcl");

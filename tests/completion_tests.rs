@@ -298,3 +298,76 @@ fn completion_doc_parameters_from_ast() {
     assert!(labels.contains(&"[overview]"), "headers: {labels:?}");
     assert!(labels.contains(&"## skeleton"), "skeleton: {labels:?}");
 }
+
+/// Auto-import must insert at the top of the file (before the first
+/// statement), not after it — imports must precede all statements.
+#[test]
+fn auto_import_inserts_at_top_of_file() {
+    // No leading imports: the import belongs at byte 0.
+    let src = "let x = 1\nlet c = Cir\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    let byte = src.find("Cir").unwrap() + 3;
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let state = make_state(stdlib);
+    let ctx = complete::CompletionContext::new(&state, &doc, pos);
+    let items = ctx.provide();
+    let circle = items.iter().find(|i| i.label == "Circle").unwrap();
+    let edits = circle
+        .additional_text_edits
+        .as_ref()
+        .expect("auto-import edit");
+    assert_eq!(edits[0].new_text, "import std.mesh\n");
+    assert_eq!(
+        (edits[0].range.start.line, edits[0].range.start.character),
+        (0, 0),
+        "import inserted at the file start, got {:?}",
+        edits[0].range.start
+    );
+}
+
+/// With leading imports, the new import goes after the last one.
+#[test]
+fn auto_import_appends_to_leading_import_block() {
+    let src = "import std.math\nlet x = 1\nlet c = Cir\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    let byte = src.find("Cir").unwrap() + 3;
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let state = make_state(stdlib);
+    let ctx = complete::CompletionContext::new(&state, &doc, pos);
+    let items = ctx.provide();
+    let circle = items.iter().find(|i| i.label == "Circle").unwrap();
+    let edits = circle
+        .additional_text_edits
+        .as_ref()
+        .expect("auto-import edit");
+    assert_eq!(
+        (edits[0].range.start.line, edits[0].range.start.character),
+        (1, 0),
+        "import inserted after the leading import block"
+    );
+}
+
+/// A lambda-bound local is offered as a function with its signature as
+/// detail, like stdlib functions.
+#[test]
+fn completion_lambda_local_is_a_function() {
+    let src = "let f = |a| a\nprint f\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    let byte = src.find("print f").unwrap() + "print ".len();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let state = make_state(stdlib);
+    let ctx = complete::CompletionContext::new(&state, &doc, pos);
+    let items = ctx.provide();
+    let f = items.iter().find(|i| i.label == "f").expect("local f");
+    assert_eq!(
+        f.kind,
+        Some(async_lsp::lsp_types::CompletionItemKind::FUNCTION)
+    );
+    assert_eq!(f.detail.as_deref(), Some("|a|"));
+}

@@ -7,7 +7,7 @@
 //! modules the document imports (strict), and their hover includes docs.
 
 use crate::analysis;
-use crate::ast::{CallArg, Expression, IdentifierExpr};
+use crate::ast::{CallArg, Expression, IdentifierExpr, Lambda};
 use crate::cursor::{self, HitKind};
 use crate::document::Document;
 use crate::positions::{byte_range_to_lsp, position_to_byte};
@@ -24,7 +24,7 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
         match hit.kind {
             HitKind::Use | HitKind::OperatorName => {
                 if let Some(d) = analysis.resolve(&hit.name, byte) {
-                    return Some(with_range(hover_for_definition(d), range));
+                    return Some(with_range(hover_for_definition(d, doc), range));
                 }
                 if let Some(sym) = imported_stdlib_symbol(&analysis, stdlib, &hit.name) {
                     // Call-aware hover when the token is a callee: show the
@@ -52,10 +52,10 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
             }
             HitKind::Def => {
                 if let Some(d) = analysis.definition_at(hit.span) {
-                    return Some(with_range(hover_for_definition(d), range));
+                    return Some(with_range(hover_for_definition(d, doc), range));
                 }
                 if let Some(d) = analysis.definition_at_byte(byte) {
-                    return Some(with_range(hover_for_definition(d), range));
+                    return Some(with_range(hover_for_definition(d, doc), range));
                 }
                 return None;
             }
@@ -242,7 +242,12 @@ fn hover_for_stdlib_call(
     }
 }
 
-fn hover_for_definition(d: &analysis::Definition) -> Hover {
+fn hover_for_definition(d: &analysis::Definition, doc: &Document) -> Hover {
+    // A `let f = |…|` binding is a function: present it like a stdlib
+    // function (kind + signature + parameters) instead of a plain binding.
+    if let Some(lambda) = crate::cursor::lambda_at_span(&doc.ast, d.span) {
+        return hover_for_lambda(d, lambda);
+    }
     let kind = match d.kind {
         analysis::DefKind::Let => "let binding",
         analysis::DefKind::Var => "var binding",
@@ -254,6 +259,32 @@ fn hover_for_definition(d: &analysis::Definition) -> Hover {
         contents: HoverContents::Markup(MarkupContent {
             kind: MarkupKind::Markdown,
             value: format!("**{}**\nkind: {kind}", d.name),
+        }),
+        range: None,
+    }
+}
+
+fn hover_for_lambda(d: &analysis::Definition, lambda: &Lambda) -> Hover {
+    let mut md = format!("**{}**\n", d.name);
+    md.push_str("kind: function\n");
+    let sig = crate::ast::lambda_signature(lambda);
+    md.push_str(&format!("\nsignature: `{sig}`\n"));
+    if !lambda.args.is_empty() {
+        md.push_str("\n**Parameters:**\n");
+        for a in &lambda.args {
+            let ref_mark = if a.is_reference { "&" } else { "" };
+            let default = a
+                .default
+                .as_ref()
+                .map(|d| format!(" = {}", crate::ast::literal_default_text(d)))
+                .unwrap_or_default();
+            md.push_str(&format!("  `{ref_mark}{}{default}`\n", a.name));
+        }
+    }
+    Hover {
+        contents: HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: md,
         }),
         range: None,
     }

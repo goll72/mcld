@@ -154,3 +154,50 @@ fn hover_inside_anim_block() {
     // Should at least show something
     assert!(!text.is_empty());
 }
+
+/// A `let f = |…|` binding is a function: hover shows the function kind
+/// and its signature instead of a plain "let binding".
+#[test]
+fn hover_lambda_binding_is_a_function() {
+    let src = "let f = |a| {\n  return a\n}\nprint f(1)\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    // Hover on the use of `f` …
+    let byte = src.find("f(1)").unwrap();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let h = hover::hover(&stdlib, &doc, pos).expect("hover expected");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("kind: function"), "{text}");
+    assert!(text.contains("signature: `|a|`"), "{text}");
+    // … and on the definition name itself.
+    let byte = src.find("let f").unwrap() + "let ".len();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let h = hover::hover(&stdlib, &doc, pos).expect("hover expected");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("kind: function"), "{text}");
+    assert!(text.contains("**Parameters:**"), "{text}");
+}
+
+/// A plain `let` binding keeps the old "let binding" hover.
+#[test]
+fn hover_plain_let_stays_a_binding() {
+    let src = "let x = 1\nprint x\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    let byte = src.find("print x").unwrap() + "print ".len();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let h = hover::hover(&stdlib, &doc, pos).expect("hover expected");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("let binding"), "{text}");
+}

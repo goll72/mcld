@@ -600,3 +600,57 @@ pub fn unparen_owned(e: Expression) -> Expression {
         other => other,
     }
 }
+
+/// Text of a literal default value, when it has one (for signatures and
+/// parameter hovers).
+pub fn literal_default_text(e: &Expression) -> String {
+    match e {
+        Expression::Literal(Literal::Int { value, .. }) => value.to_string(),
+        Expression::Literal(Literal::Float { value, .. }) => value.to_string(),
+        Expression::Literal(Literal::String { value, .. }) => format!("{value:?}"),
+        Expression::Literal(Literal::MultilineString { value, .. }) => format!("{value:?}"),
+        Expression::Literal(Literal::Nil { .. }) => "nil".to_string(),
+        Expression::Literal(Literal::Direction {
+            magnitude,
+            direction,
+            ..
+        }) => {
+            format!("{magnitude}{direction}")
+        }
+        _ => "…".to_string(),
+    }
+}
+
+/// Render a lambda's parameter list the way stdlib signatures do:
+/// `|a, &b = 2|`.
+pub fn lambda_signature(l: &Lambda) -> String {
+    let parts: Vec<String> = l
+        .args
+        .iter()
+        .map(|a| {
+            let mut s = if a.is_reference {
+                format!("&{}", a.name)
+            } else {
+                a.name.clone()
+            };
+            if let Some(d) = &a.default {
+                s.push_str(" = ");
+                s.push_str(&literal_default_text(d));
+            }
+            s
+        })
+        .collect();
+    format!("|{}|", parts.join(", "))
+}
+
+/// The lambda behind a binding value, through the `operator` wrapper.
+pub fn value_lambda(value: &Expression) -> Option<&Lambda> {
+    match value {
+        Expression::Lambda(l) => Some(l),
+        Expression::Operator(inner) => match inner.as_ref() {
+            Expression::Lambda(l) => Some(l),
+            _ => None,
+        },
+        _ => None,
+    }
+}

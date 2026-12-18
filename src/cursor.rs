@@ -11,8 +11,8 @@
 //! zero-arg calls and literals).
 
 use crate::ast::{
-    Ast, AstItem, CallArg, Expression, IdentifierExpr, IdentifierRef, LambdaArg, LambdaBody,
-    Literal, Pattern, Span, Statement,
+    value_lambda, Ast, AstItem, CallArg, Expression, IdentifierExpr, IdentifierRef, Lambda,
+    LambdaArg, LambdaBody, Literal, Pattern, Span, Statement,
 };
 
 /// What kind of token the cursor is on.
@@ -806,4 +806,40 @@ fn op_sites_expr<'a>(e: &'a Expression, name: &str, out: &mut Vec<Span>) {
         Expression::Access { base, .. } => op_sites_expr(base, name, out),
         Expression::Parenthesized { inner, .. } => op_sites_expr(inner, name, out),
     }
+}
+
+/// The lambda behind the binding whose *name token* is `span`
+/// (`let f = |a| …`), for function-aware hover.
+pub fn lambda_at_span<'a>(ast: &'a Ast, span: Span) -> Option<&'a Lambda> {
+    fn stmt_lambda<'a>(st: &'a Statement, span: Span) -> Option<&'a Lambda> {
+        match st {
+            Statement::Let(l) => match &l.name {
+                Pattern::Identifier { span: ns, .. } if *ns == span => value_lambda(&l.value),
+                _ => None,
+            },
+            Statement::Var(v) => match &v.name {
+                Pattern::Identifier { span: ns, .. } if *ns == span => value_lambda(&v.value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    for item in &ast.items {
+        match item {
+            AstItem::Statement(st) => {
+                if let Some(l) = stmt_lambda(st, span) {
+                    return Some(l);
+                }
+            }
+            AstItem::Slide(s) => {
+                for st in &s.statements {
+                    if let Some(l) = stmt_lambda(st, span) {
+                        return Some(l);
+                    }
+                }
+            }
+            AstItem::Import(_) => {}
+        }
+    }
+    None
 }
