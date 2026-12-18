@@ -243,6 +243,10 @@ impl SemanticTokenBuilder<'_> {
             }
             AstItem::Statement(stmt) => self.visit_statement(stmt),
             AstItem::Slide(slide) => {
+                // Slide name as a string literal (keyword comes from the CST pass).
+                if let Some(ns) = slide.name_span {
+                    self.add(ns, Tok::String, 0);
+                }
                 for stmt in &slide.statements {
                     self.visit_statement(stmt);
                 }

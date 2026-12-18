@@ -880,15 +880,18 @@ fn build_while(node: Node, source: &str) -> While {
 }
 
 fn build_slide(node: Node, source: &str) -> Slide {
-    let name = field(node, "name")
+    let name_node = field(node, "name");
+    let name = name_node
         .map(|n| node_text(n, source))
         .unwrap_or_default();
+    let name_span = name_node.map(node_span);
     let statements = field(node, "body")
         .map(|n| statements_from_group(n, source))
         .unwrap_or_default();
     Slide {
         span: node_span(node),
         name,
+        name_span,
         statements,
     }
 }
@@ -1227,6 +1230,9 @@ pub fn shift_item(item: &mut AstItem, edits: &[tree_sitter::InputEdit]) {
         AstItem::Statement(s) => shift_stmt(s, edits),
         AstItem::Slide(s) => {
             shift_span(&mut s.span, edits);
+            if let Some(ns) = &mut s.name_span {
+                shift_span(ns, edits);
+            }
             for st in &mut s.statements {
                 shift_stmt(st, edits);
             }

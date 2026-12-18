@@ -37,7 +37,7 @@ fn block_of_dots_to_list_literal() {
     let acts = actions_for(src);
     assert!(
         acts.iter()
-            .any(|(t, nt)| t.contains("convert block expression") && nt == "[a, b]"),
+            .any(|(t, nt)| t == "convert to list literal" && nt == "[a, b]"),
         "{acts:?}"
     );
 }
@@ -48,7 +48,7 @@ fn lambda_single_return() {
     let acts = actions_for(src);
     assert!(
         acts.iter()
-            .any(|(t, _nt)| t.contains("convert lambda with a single return statement")),
+            .any(|(t, _nt)| t == "convert to expression lambda"),
         "{acts:?}"
     );
 }
@@ -59,7 +59,7 @@ fn empty_block_to_empty_list() {
     let acts = actions_for(src);
     assert!(
         acts.iter()
-            .any(|(t, nt)| t.contains("convert block expression") && nt == "[]"),
+            .any(|(t, nt)| t == "convert to list literal" && nt == "[]"),
         "{acts:?}"
     );
 }

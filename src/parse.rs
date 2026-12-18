@@ -59,8 +59,10 @@ pub fn syntax_errors(rope: &Rope, tree: &Tree) -> Vec<Diagnostic> {
 
 fn collect_errors(node: tree_sitter::Node, rope: &Rope, out: &mut Vec<Diagnostic>) {
     if node.is_error() || node.is_missing() {
-        let range = crate::positions::node_range_to_lsp(rope, node);
-        let snippet = snippet(rope, node.byte_range());
+        let byte_range = node.byte_range();
+        let adjusted_range = adjust_range_for_newlines(rope, byte_range.clone());
+        let range = crate::positions::byte_range_to_lsp(rope, adjusted_range);
+        let snippet = snippet(rope, byte_range);
         out.push(Diagnostic {
             range,
             severity: Some(DiagnosticSeverity::ERROR),
@@ -77,6 +79,26 @@ fn collect_errors(node: tree_sitter::Node, rope: &Rope, out: &mut Vec<Diagnostic
     for child in node.children(&mut cursor) {
         collect_errors(child, rope, out);
     }
+}
+
+/// Adjust a diagnostic's range to skip leading newlines (but not the character
+/// position within the line). This reduces noise when syntax errors start at
+/// the beginning of a line due to missing tokens.
+fn adjust_range_for_newlines(rope: &Rope, mut range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let text = rope.to_string();
+    // Skip leading newlines while keeping the original end position.
+    while range.start < range.end {
+        if let Some(c) = text.chars().nth(range.start) {
+            if c == '\n' {
+                range.start += c.len_utf8();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    range
 }
 
 fn snippet(rope: &Rope, range: std::ops::Range<usize>) -> String {

@@ -96,7 +96,7 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
                             let args = src[l.span.start..brace].trim_end().to_string();
                             let new_text = format!("{args} {text}");
                             out.push(Action {
-                                title: "convert lambda with a single return statement into a lambda + expression".to_string(),
+                                title: "convert to expression lambda".to_string(),
                                 start: l.span.start,
                                 end: l.span.end,
                                 new_text,
@@ -131,9 +131,7 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
                 if ok {
                     let new_text = format!("[{}]", texts.join(", "));
                     out.push(Action {
-                        title:
-                            "convert block expression with only dot statements into a list literal"
-                                .to_string(),
+                        title: "convert to list literal".to_string(),
                         start: b.span.start,
                         end: b.span.end,
                         new_text,

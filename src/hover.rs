@@ -231,7 +231,13 @@ fn hover_for_stdlib_call(
         }
     }
     if let Some(desc) = &sym.docs.description {
-        md.push_str(&format!("\n{}\n", desc));
+        md.push_str(&format!("\n{desc}\n"));
+    }
+    if let Some(o) = &sym.docs.overview {
+        md.push_str(&format!("\n{o}\n"));
+    }
+    for ex in &sym.docs.examples {
+        md.push_str(&format!("\n```\n{ex}\n```"));
     }
     Hover {
         contents: HoverContents::Markup(MarkupContent {
@@ -343,6 +349,9 @@ fn hover_for_stdlib_operator(sym: &Symbol) -> Hover {
     }
     if let Some(d) = &sym.docs.description {
         md.push_str(&format!("\n{d}\n"));
+    }
+    for ex in &sym.docs.examples {
+        md.push_str(&format!("\n```\n{ex}\n```"));
     }
     Hover {
         contents: HoverContents::Markup(MarkupContent {

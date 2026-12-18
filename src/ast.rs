@@ -436,6 +436,8 @@ pub enum Statement {
 pub struct Slide {
     pub span: Span,
     pub name: String,
+    /// Span of just the name string literal, for navigation/highlighting.
+    pub name_span: Option<Span>,
     pub statements: Vec<Statement>,
 }
 
