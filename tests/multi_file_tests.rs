@@ -217,9 +217,10 @@ fn workspace_symbols_cover_indexed_files() {
     index.scan();
 
     let stdlib = StdlibIndex::build();
-    let docs = std::collections::HashMap::new();
+    let _docs: Vec<(Url, Document)> = Vec::new();
+    let open: Vec<(&Url, &Document)> = Vec::new();
     let symbols =
-        mcld::workspace_symbols::build_workspace_symbols("circle", &docs, &stdlib, &index);
+        mcld::workspace_symbols::build_workspace_symbols("circle", &open, &stdlib, &index);
     assert!(
         symbols
             .iter()
@@ -235,10 +236,10 @@ fn workspace_symbols_cover_indexed_files() {
     let url = Url::from_file_path(dir.join("lib.mcl")).unwrap();
     let src = std::fs::read_to_string(dir.join("lib.mcl")).unwrap();
     let doc = doc_for_path(&dir.join("lib.mcl"), &src);
-    let mut docs = std::collections::HashMap::new();
-    docs.insert(url.clone(), doc);
+    let owned = vec![(url.clone(), doc)];
+    let open: Vec<(&Url, &Document)> = owned.iter().map(|(u, d)| (u, d)).collect();
     let symbols =
-        mcld::workspace_symbols::build_workspace_symbols("circle", &docs, &stdlib, &index);
+        mcld::workspace_symbols::build_workspace_symbols("circle", &open, &stdlib, &index);
     assert_eq!(
         symbols.iter().filter(|s| s.name.contains("circle")).count(),
         1,

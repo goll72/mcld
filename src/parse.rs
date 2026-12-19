@@ -62,14 +62,13 @@ fn collect_errors(node: tree_sitter::Node, rope: &Rope, out: &mut Vec<Diagnostic
         let byte_range = node.byte_range();
         let adjusted_range = adjust_range_for_newlines(rope, byte_range.clone());
         let range = crate::positions::byte_range_to_lsp(rope, adjusted_range);
-        let snippet = snippet(rope, byte_range);
         out.push(Diagnostic {
             range,
             severity: Some(DiagnosticSeverity::ERROR),
             code: None,
             code_description: None,
             source: Some("mcld-syntax".to_string()),
-            message: format!("syntax error: {snippet}"),
+            message: "syntax error".to_string(),
             related_information: None,
             tags: None,
             data: None,
@@ -81,15 +80,18 @@ fn collect_errors(node: tree_sitter::Node, rope: &Rope, out: &mut Vec<Diagnostic
     }
 }
 
-/// Adjust a diagnostic's range to skip leading newlines (but not the character
-/// position within the line). This reduces noise when syntax errors start at
-/// the beginning of a line due to missing tokens.
-fn adjust_range_for_newlines(rope: &Rope, mut range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+/// Adjust a diagnostic's range to skip leading and trailing whitespace.
+/// This reduces noise when syntax errors include whitespace that doesn't
+/// help identify the actual error location.
+fn adjust_range_for_newlines(
+    rope: &Rope,
+    mut range: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
     let text = rope.to_string();
-    // Skip leading newlines while keeping the original end position.
+    // Skip leading whitespace
     while range.start < range.end {
         if let Some(c) = text.chars().nth(range.start) {
-            if c == '\n' {
+            if c.is_whitespace() {
                 range.start += c.len_utf8();
             } else {
                 break;
@@ -98,21 +100,19 @@ fn adjust_range_for_newlines(rope: &Rope, mut range: std::ops::Range<usize>) -> 
             break;
         }
     }
-    range
-}
-
-fn snippet(rope: &Rope, range: std::ops::Range<usize>) -> String {
-    let text = rope.byte_slice(range.start..range.end).to_string();
-    let text = text.replace('\n', "\\n").replace('\r', "\\r");
-    if text.len() > 40 {
-        let mut end = 40;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
+    // Skip trailing whitespace
+    while range.end > range.start {
+        if let Some(c) = text.chars().nth(range.end - 1) {
+            if c.is_whitespace() {
+                range.end -= c.len_utf8();
+            } else {
+                break;
+            }
+        } else {
+            break;
         }
-        format!("{:?}...", &text[..end])
-    } else {
-        format!("{text:?}")
     }
+    range
 }
 
 /// Resolved file path for a document (import resolution base).

@@ -29,6 +29,15 @@ enum Target {
         path: std::path::PathBuf,
         span: crate::ast::Span,
     },
+    /// The file of an imported user module (`import lib.foo`).
+    ModuleFile { path: std::path::PathBuf },
+    /// The file of a stdlib module (`import std.math`).
+    StdlibModuleFile {
+        path: std::path::PathBuf,
+        module: String,
+    },
+    /// A slide section (`slide "..."`).
+    Slide { span: crate::ast::Span },
 }
 
 pub fn goto_definition(
@@ -52,6 +61,12 @@ pub fn goto_definition(
                 crate::positions::byte_range_to_lsp_text(&module.source, span.start..span.end);
             Some(Location { uri, range })
         }
+        Target::ModuleFile { path } => module_file_location(&path),
+        Target::StdlibModuleFile { path, .. } => module_file_location(&path),
+        Target::Slide { span } => Some(Location {
+            uri: doc.url.clone(),
+            range: byte_range_to_lsp(&doc.rope, span.start..span.end),
+        }),
     }
 }
 
@@ -70,13 +85,9 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
             });
             // Scope-correct uses only: uses that resolve to *this*
             // definition, not every same-named use in the file.
-            let def_idx = analysis
-                .definitions()
-                .iter()
-                .position(|d| *d == def)
-                .unwrap_or(usize::MAX);
-            if def_idx != usize::MAX {
-                for u in analysis.uses_of_def(def_idx) {
+            let def_idx = analysis.def_index_of(&def);
+            if let Some(idx) = def_idx {
+                for u in analysis.uses_of_def(idx) {
                     locs.push(Location {
                         uri: doc.url.clone(),
                         range: byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
@@ -85,12 +96,11 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
             }
             // Cross-file references: a top-level (exported) binding
             // also reports same-named uses inside imported user modules.
-            let is_exported = analysis
-                .definitions()
-                .get(def_idx)
+            let is_exported = def_idx
+                .and_then(|i| analysis.definitions().get(i))
                 .map(|d| d.scope_id == 0)
                 .unwrap_or(false);
-            if is_exported && def_idx != usize::MAX {
+            if is_exported {
                 for info in doc.imports(stdlib) {
                     let Some(path) = info.path.as_ref() else {
                         continue;
@@ -170,6 +180,35 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
                 });
             }
         }
+        Target::ModuleFile { path } => {
+            // The module file itself — the import statement is the only
+            // "reference" there is.
+            if let Some(loc) = module_file_location(&path) {
+                locs.push(loc);
+            }
+        }
+        Target::StdlibModuleFile { path, module } => {
+            // The stdlib module file itself.
+            if let Some(loc) = module_file_location(&path) {
+                locs.push(loc);
+            }
+            // Also include the import statement(s) in this document.
+            for u in analysis.uses() {
+                if u.name == module {
+                    locs.push(Location {
+                        uri: doc.url.clone(),
+                        range: byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
+                    });
+                }
+            }
+        }
+        Target::Slide { span } => {
+            // Reference to the slide definition.
+            locs.push(Location {
+                uri: doc.url.clone(),
+                range: byte_range_to_lsp(&doc.rope, span.start..span.end),
+            });
+        }
     }
     dedup_and_sort(&mut locs);
     locs
@@ -193,6 +232,15 @@ fn dedup_and_sort(locs: &mut Vec<Location>) {
 }
 
 /// Resolve the token under `byte` to a goto target.
+fn module_file_location(path: &std::path::Path) -> Option<Location> {
+    let uri = async_lsp::lsp_types::Url::from_file_path(path).ok()?;
+    // Point at the top of the module file (the document opens on its first line).
+    Some(Location {
+        uri,
+        range: async_lsp::lsp_types::Range::default(),
+    })
+}
+
 fn target_at(stdlib: &StdlibIndex, doc: &Document, byte: usize) -> Option<Target> {
     let analysis = doc.analysis(stdlib);
     let hit = cursor::resolve(&doc.ast, byte)?;
@@ -227,6 +275,35 @@ fn target_at(stdlib: &StdlibIndex, doc: &Document, byte: usize) -> Option<Target
                 .definition_at(hit.span)
                 .or_else(|| analysis.definition_at_byte(byte))?;
             Some(Target::Local { def: d.clone() })
+        }
+        HitKind::Module => {
+            // `import std.math` / `import lib.foo`: jump to the module file.
+            let imports = doc.imports(stdlib);
+            if let Some(mi) = stdlib.module_symbols(hit.name.as_str()) {
+                // Stdlib module: use its embedded file path.
+                let path = std::path::PathBuf::from(&mi.path);
+                return Some(Target::StdlibModuleFile {
+                    path,
+                    module: hit.name.clone(),
+                });
+            }
+            let info = imports.iter().find(|i| i.module == hit.name)?;
+            let path = info.path.clone()?;
+            Some(Target::ModuleFile { path })
+        }
+        HitKind::Slide => {
+            // Go to the slide definition.
+            let slides: Vec<&crate::ast::Slide> = doc
+                .ast
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    crate::ast::AstItem::Slide(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            let slide = slides.iter().find(|s| s.name == hit.name)?;
+            Some(Target::Slide { span: slide.span })
         }
         HitKind::Attribute => None,
     }
@@ -276,17 +353,28 @@ pub fn occurrences(
     let byte = position_to_byte(&doc.rope, position);
     let analysis = doc.analysis(stdlib);
     let hit = cursor::resolve(&doc.ast, byte)?;
+
+    // Find the use in the analysis that matches the hit's span to get its def_idx
+    let hit_use = analysis
+        .uses()
+        .iter()
+        .find(|u| u.span.start == hit.span.start && u.span.end == hit.span.end);
+    let def_idx = hit_use.and_then(|u| u.def_idx);
+
     let mut spans: Vec<crate::ast::Span> = Vec::new();
     let (name, def_span, renameable) = match hit.kind {
         HitKind::Use | HitKind::OperatorName => {
-            if let Some(d) = analysis.resolve(&hit.name, byte) {
-                let def_idx = analysis
-                    .definitions()
-                    .iter()
-                    .position(|x| x == d)
-                    .unwrap_or(usize::MAX);
+            if let Some(def_idx) = def_idx {
+                // Found the use, use its recorded def_idx
+                let d = &analysis.definitions()[def_idx];
                 spans.push(d.span);
-                if def_idx != usize::MAX {
+                spans.extend(analysis.uses_of_def(def_idx).into_iter().map(|u| u.span));
+                (hit.name.clone(), Some(d.span), true)
+            } else if let Some(d) = analysis.resolve(&hit.name, byte) {
+                // Fallback: resolve at current position (for cases where use wasn't recorded)
+                let def_idx = analysis.def_index_of(d);
+                spans.push(d.span);
+                if let Some(def_idx) = def_idx {
                     spans.extend(analysis.uses_of_def(def_idx).into_iter().map(|u| u.span));
                 }
                 (hit.name.clone(), Some(d.span), true)
@@ -311,18 +399,30 @@ pub fn occurrences(
             let d = analysis
                 .definition_at(hit.span)
                 .or_else(|| analysis.definition_at_byte(byte))?;
-            let def_idx = analysis
-                .definitions()
-                .iter()
-                .position(|x| x == d)
-                .unwrap_or(usize::MAX);
+            let def_idx = analysis.def_index_of(d);
             spans.push(d.span);
-            if def_idx != usize::MAX {
+            if let Some(def_idx) = def_idx {
                 spans.extend(analysis.uses_of_def(def_idx).into_iter().map(|u| u.span));
             }
             (hit.name.clone(), Some(d.span), true)
         }
-        HitKind::Attribute => return None,
+        HitKind::Slide => {
+            // Find all references to this slide (just the definition for now).
+            let slides: Vec<&crate::ast::Slide> = doc
+                .ast
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    crate::ast::AstItem::Slide(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            let slide = slides.iter().find(|s| s.name == hit.name)?;
+            let name_span = slide.name_span.unwrap_or(slide.span);
+            spans.push(name_span);
+            (hit.name.clone(), Some(name_span), false)
+        }
+        HitKind::Attribute | HitKind::Module => return None,
     };
     spans.sort_by_key(|s| (s.start, s.end));
     spans.dedup();

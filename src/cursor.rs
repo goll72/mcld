@@ -27,6 +27,10 @@ pub enum HitKind {
     OperatorName,
     /// The attribute identifier of an `a.b` access.
     Attribute,
+    /// The module path of an `import std.math` statement.
+    Module,
+    /// The name of a `slide "..."` section.
+    Slide,
 }
 
 /// The innermost resolvable token under the cursor.
@@ -107,9 +111,15 @@ fn ident_ref_name(id: &IdentifierExpr) -> String {
 
 fn walk_item(item: &AstItem, byte: usize, best: &mut Option<Hit>) {
     match item {
-        AstItem::Import(_) => {}
+        AstItem::Import(i) => walk_import(i, byte, best),
         AstItem::Statement(st) => walk_stmt(st, byte, best),
         AstItem::Slide(s) => {
+            // Check if cursor is on the slide name
+            if let Some(ns) = s.name_span {
+                if ns.start <= byte && byte < ns.end {
+                    offer(best, s.name.clone(), ns, HitKind::Slide, None);
+                }
+            }
             for st in &s.statements {
                 walk_stmt(st, byte, best);
             }
@@ -117,9 +127,24 @@ fn walk_item(item: &AstItem, byte: usize, best: &mut Option<Hit>) {
     }
 }
 
+/// The module path of an import statement, as its own token: the span of
+/// the dotted name after the `import` keyword.
+pub fn import_module_span(import: &crate::ast::Import) -> Span {
+    let source = import.span;
+    let start = source.start + "import".len();
+    Span::new(start, source.end)
+}
+
+fn walk_import(i: &crate::ast::Import, byte: usize, best: &mut Option<Hit>) {
+    let span = import_module_span(i);
+    if span.start <= byte && byte < span.end {
+        offer(best, i.module.clone(), span, HitKind::Module, None);
+    }
+}
+
 fn walk_stmt(st: &Statement, byte: usize, best: &mut Option<Hit>) {
     match st {
-        Statement::Import(_) => {}
+        Statement::Import(i) => walk_import(i, byte, best),
         Statement::Let(l) => {
             walk_pattern(&l.name, byte, best);
             walk_expr(&l.value, byte, best);

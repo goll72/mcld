@@ -58,7 +58,7 @@ fn consider(span: Span, byte: usize, out: &mut Vec<Span>) {
 }
 
 fn enclosing_stmt(st: &Statement, byte: usize, out: &mut Vec<Span>) {
-    let span = stmt_span(st);
+    let span = st.span();
     if !(span.start <= byte && byte <= span.end) {
         return;
     }
@@ -198,24 +198,5 @@ fn enclosing_expr(e: &Expression, byte: usize, out: &mut Vec<Span>) {
         Expression::Access { base, .. } => enclosing_expr(base, byte, out),
         Expression::Parenthesized { inner, .. } => enclosing_expr(inner, byte, out),
         Expression::Literal(_) => {}
-    }
-}
-
-fn stmt_span(s: &Statement) -> Span {
-    match s {
-        Statement::Import(i) => i.span,
-        Statement::Let(l) => l.span,
-        Statement::Var(v) => v.span,
-        Statement::Mesh(m) => m.span,
-        Statement::Param(p) => p.span,
-        Statement::Print(p) => p.span,
-        Statement::Play(p) => p.span,
-        Statement::Return(r) => r.span,
-        Statement::Dot(d) => d.span,
-        Statement::If(i) => i.span,
-        Statement::For(f) => f.span,
-        Statement::While(w) => w.span,
-        Statement::Break(s) | Statement::Continue(s) => *s,
-        Statement::Expression(_) => Span::new(0, 0),
     }
 }

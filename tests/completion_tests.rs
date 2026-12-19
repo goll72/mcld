@@ -1,6 +1,6 @@
 //! Tests for completion provider.
 
-use async_lsp::lsp_types::Url;
+use async_lsp::lsp_types::{CompletionItemKind, Url};
 use mcld::complete;
 use mcld::document::Document;
 use mcld::positions::byte_offset_to_position;
@@ -8,8 +8,9 @@ use mcld::state::State;
 use mcld::stdlib::StdlibIndex;
 
 fn doc_for(src: &str) -> Document {
-    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
-    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    // Use a path in a clean directory to avoid picking up test artifacts.
+    let url = Url::from_file_path(std::path::Path::new("/tmp/clean/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/clean/x.mcl");
     Document::new(url, path, src)
 }
 
@@ -370,4 +371,62 @@ fn completion_lambda_local_is_a_function() {
         Some(async_lsp::lsp_types::CompletionItemKind::FUNCTION)
     );
     assert_eq!(f.detail.as_deref(), Some("|a|"));
+}
+
+#[test]
+fn import_module_completion_enters_module_context() {
+    // Cursor right after `import ` on a fresh line: the completion should
+    // enter import-context mode (only modules offered, no symbols like Circle/PI).
+    let src = "import \n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let byte = src.find("import ").unwrap() + "import ".len();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let items = mcld::complete::CompletionContext::new(&mcld::state::State::new(stdlib), &doc, pos)
+        .provide();
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    // Import context: no expression symbols at all.
+    assert!(
+        !labels.iter().any(|l| *l == "Circle"),
+        "no Circle in import: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| *l == "shift"),
+        "no shift in import: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| *l == "PI"),
+        "no PI in import: {labels:?}"
+    );
+    // All items that ARE offered should be MODULE kind.
+    for i in &items {
+        assert_eq!(
+            i.kind,
+            Some(CompletionItemKind::MODULE),
+            "{:?} was not MODULE",
+            i.label
+        );
+    }
+}
+
+#[test]
+fn import_module_completion_filters_by_prefix() {
+    // Cursor inside `std.ma` (a prefix that matches `std.math` but not `std.mesh`).
+    let src = "import std.ma\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let byte = src.find("std.ma").unwrap() + "std.ma".len();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let items = mcld::complete::CompletionContext::new(&mcld::state::State::new(stdlib), &doc, pos)
+        .provide();
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    // The prefix "std.ma" should keep std.math but drop std.mesh.
+    assert!(
+        labels.iter().any(|l| *l == "std.math"),
+        "std.math: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| *l == "std.mesh"),
+        "std.mesh must be filtered: {labels:?}"
+    );
 }

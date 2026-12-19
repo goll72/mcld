@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Directories never scanned.
-const SKIP_DIRS: &[&str] = &["target", ".git", "node_modules", "submodules"];
+pub const SKIP_DIRS: &[&str] = &["target", ".git", "node_modules", "submodules"];
 /// Files larger than this are skipped (stdlib copies can be large).
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Hard cap on indexed files.
-const MAX_FILES: usize = 2_000;
+pub const MAX_FILES: usize = 2_000;
 
 /// An indexed file: its AST and source text.
 pub struct IndexedFile {

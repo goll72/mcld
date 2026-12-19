@@ -17,7 +17,8 @@ pub fn compute(ast: &Ast, doc: &Document, analysis: &Analysis) -> Vec<Diagnostic
         Expression::Identifier(id) => {
             if let IdentifierRef::Reference(n) = &id.name {
                 if let Some(d) = analysis.resolve(n, id.span.start) {
-                    if !matches!(d.kind, DefKind::Param | DefKind::Mesh) && !analysis.is_ref_arg(n)
+                    if !matches!(d.kind, DefKind::Param | DefKind::Mesh)
+                        && !analysis.is_ref_arg_at(n, id.span.start)
                     {
                         out.push(diag(
                             doc,
@@ -72,7 +73,7 @@ fn check_call_alignment(
             };
             analysis
                 .resolve(name, id.span.start)
-                .and_then(|d| analysis.lambda_params_at(d.span.start).map(|p| p.to_vec()))
+                .and_then(|d| d.params.clone())
         }
         _ => None,
     };

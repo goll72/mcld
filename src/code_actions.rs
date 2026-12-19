@@ -255,7 +255,8 @@ fn expr_source_text(e: &Expression, src: &str) -> Option<String> {
     src.get(span.start..span.end).map(|s| s.trim().to_string())
 }
 
-fn mutated_names(ast: &Ast) -> HashSet<String> {
+/// Get the set of mutated variable names in the AST.
+pub fn mutated_names(ast: &Ast) -> HashSet<String> {
     let mut out = HashSet::new();
     collect_mutated(ast, &mut out);
     out
@@ -327,14 +328,22 @@ fn collect_mutated_stmt(st: &Statement, out: &mut HashSet<String>) {
     }
 }
 
-fn collect_mutated_expr(e: &Expression, out: &mut HashSet<String>) {
+/// Collect mutated variable names from an expression.
+pub fn collect_mutated_expr(e: &Expression, out: &mut HashSet<String>) {
     match e {
-        Expression::Assignment { lhs, .. } => collect_mutated_ident(lhs, out),
+        Expression::Assignment { lhs, .. } => {
+            // Unwrap parentheses to find the actual target identifier
+            let unwrapped_lhs = unparen(lhs);
+            collect_mutated_ident(&unwrapped_lhs, out);
+            // Also handle indirect assignment via subscript/access
+            collect_mutated_base_of_access(&unwrapped_lhs, out);
+        }
         Expression::Binary { lhs, rhs, .. } => {
             collect_mutated_expr(lhs, out);
             collect_mutated_expr(rhs, out);
         }
         Expression::Unary { operand, .. } => collect_mutated_expr(operand, out),
+        Expression::Parenthesized { inner, .. } => collect_mutated_expr(inner, out),
         Expression::Call {
             function,
             arguments,
@@ -366,7 +375,19 @@ fn collect_mutated_expr(e: &Expression, out: &mut HashSet<String>) {
     }
 }
 
+/// Extract the base identifier from access/subscript expressions for mutation tracking.
+/// e.g., `arr[i] = 5` -> `arr` is mutated; `obj.field = 5` -> `obj` is mutated.
+fn collect_mutated_base_of_access(e: &Expression, out: &mut HashSet<String>) {
+    match e {
+        Expression::Subscript { base, .. } => collect_mutated_ident(base, out),
+        Expression::Access { base, .. } => collect_mutated_ident(base, out),
+        _ => {}
+    }
+}
+
 fn collect_mutated_ident(e: &Expression, out: &mut HashSet<String>) {
+    // Unwrap parentheses to find the actual identifier
+    let e = unparen(e);
     if let Expression::Identifier(id) = e {
         if let crate::ast::IdentifierRef::Value(n) = &id.name {
             out.insert(n.clone());

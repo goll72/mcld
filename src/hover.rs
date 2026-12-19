@@ -14,6 +14,31 @@ use crate::positions::{byte_range_to_lsp, position_to_byte};
 use crate::stdlib::{StdlibIndex, Symbol};
 use async_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 
+/// Format a doc-comment example for hover display.
+/// Examples from the stdlib include ``` fences (possibly with language hints like `mcl image`).
+/// The `mcl image` language identifier is used because the editor's tree-sitter
+/// injection regex matches `mcl` but not `mcl image`. Using `mcl image` bypasses
+/// the tree-sitter injection (which fails for snippets like `play` outside anim blocks)
+/// and falls back to LSP semantic tokens, which correctly highlight `play` and other
+/// keywords via the wrapped-slide context.
+fn format_example(ex: &str) -> String {
+    if ex.trim_start().starts_with("```") {
+        let first_line_end = ex.find('\n').unwrap_or(ex.len());
+        let first_line = &ex[..first_line_end];
+        if first_line.trim() == "```" {
+            // Plain fence, add mcl image hint (bypasses tree-sitter injection)
+            let rest = &ex[first_line_end..];
+            format!("\n```mcl image{rest}\n")
+        } else {
+            // Already has a hint
+            format!("\n{ex}\n")
+        }
+    } else {
+        // No fence, wrap in mcl image fence
+        format!("\n```mcl image\n{ex}\n```\n")
+    }
+}
+
 pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option<Hover> {
     let byte = position_to_byte(&doc.rope, position);
     let analysis = doc.analysis(stdlib);
@@ -67,6 +92,76 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
                         contents: HoverContents::Markup(MarkupContent {
                             kind: MarkupKind::PlainText,
                             value: format!("property '{}'", hit.name),
+                        }),
+                        range: None,
+                    },
+                    range,
+                ));
+            }
+            HitKind::Module => {
+                // `import std.math` / `import lib.foo`: where the module
+                // lives and what it documents.
+                let module = doc.imports(stdlib);
+                let resolved = module.iter().find(|i| i.module == hit.name);
+                let mut md = format!("**module {}**\n", hit.name);
+                if let Some(info) = resolved {
+                    if let Some(path) = &info.path {
+                        md.push_str(&format!("\n{}\n", path.display()));
+                        if let Some(docs) = crate::imports::module_docs_hover(
+                            &std::fs::read_to_string(path).unwrap_or_default(),
+                        ) {
+                            md.push_str(&format!("\n{docs}\n"));
+                        }
+                    } else {
+                        md.push_str("\nstdlib module\n");
+                        if let Some(mi) = stdlib.module_symbols(&hit.name) {
+                            // The module's own doc block at the top of the file.
+                            if let Some(docs) = crate::imports::module_docs_hover(mi.source) {
+                                md.push_str(&format!("\n{docs}\n"));
+                            }
+                            md.push_str(&format!("\n{} symbols exported\n", mi.symbols.len()));
+                        }
+                    }
+                } else {
+                    md.push_str("\n*unresolved module*\n");
+                }
+                return Some(with_range(
+                    Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: md,
+                        }),
+                        range: None,
+                    },
+                    range,
+                ));
+            }
+            HitKind::Slide => {
+                // Slide name hover: show the slide name and its position among all slides.
+                let slides: Vec<&crate::ast::Slide> = doc
+                    .ast
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        crate::ast::AstItem::Slide(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                let total = slides.len();
+                // Slide names include the quotes from the source (e.g., "\"first\"").
+                // Strip them for display.
+                let display_name = hit.name.trim_matches('"');
+                let index = slides
+                    .iter()
+                    .position(|s| s.name == hit.name)
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let md = format!("**slide \"{}\"**\n\n{}/{}", display_name, index, total);
+                return Some(with_range(
+                    Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: md,
                         }),
                         range: None,
                     },
@@ -233,12 +328,10 @@ fn hover_for_stdlib_call(
     if let Some(desc) = &sym.docs.description {
         md.push_str(&format!("\n{desc}\n"));
     }
-    if let Some(o) = &sym.docs.overview {
-        md.push_str(&format!("\n{o}\n"));
-    }
     for ex in &sym.docs.examples {
-        md.push_str(&format!("\n```\n{ex}\n```"));
+        md.push_str(&format_example(ex));
     }
+
     Hover {
         contents: HoverContents::Markup(MarkupContent {
             kind: MarkupKind::Markdown,
@@ -313,7 +406,7 @@ fn hover_for_stdlib_symbol(sym: &Symbol) -> Hover {
         md.push_str(&format!("\n\n{d}"));
     }
     for ex in &sym.docs.examples {
-        md.push_str(&format!("\n\n```\n{ex}\n```"));
+        md.push_str(&format_example(ex));
     }
     Hover {
         contents: HoverContents::Markup(MarkupContent {
@@ -351,7 +444,7 @@ fn hover_for_stdlib_operator(sym: &Symbol) -> Hover {
         md.push_str(&format!("\n{d}\n"));
     }
     for ex in &sym.docs.examples {
-        md.push_str(&format!("\n```\n{ex}\n```"));
+        md.push_str(&format_example(ex));
     }
     Hover {
         contents: HoverContents::Markup(MarkupContent {

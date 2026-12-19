@@ -385,3 +385,66 @@ async fn fixtures_produce_expected_diagnostics() {
     assert!(shutdown.get("result").is_some());
     notify(&mut stdin, "exit", json!(null)).await;
 }
+
+/// Regression: a request sent immediately after `didOpen` must not lose to
+/// the document registration. Mitos asks for semantic tokens ~60µs after
+/// `didOpen`; when `didOpen` deferred the insert to a spawned task, that
+/// request found no document and answered with no tokens — no highlighting
+/// until the first edit.
+#[tokio::test]
+async fn semantic_tokens_survive_an_immediate_request_after_did_open() {
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let _ = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        serde_json::to_value(InitializeParams {
+            capabilities: ClientCapabilities::default(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .await;
+    notify(
+        &mut stdin,
+        "initialized",
+        serde_json::to_value(InitializedParams {}).unwrap(),
+    )
+    .await;
+
+    let uri = Url::parse("file:///tmp/mcld-race.mcl").unwrap();
+    let text = "import std.math\nlet a = 1\nlet f = |x| Circle(x)\nprint a\n";
+    notify(
+        &mut stdin,
+        "textDocument/didOpen",
+        serde_json::to_value(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: uri.clone(),
+                language_id: "monocurl".into(),
+                version: 1,
+                text: text.to_string(),
+            },
+        })
+        .unwrap(),
+    )
+    .await;
+    // Both messages are written before anything is read, so the request is
+    // dispatched right behind the notification — the exact ordering that
+    // used to race.
+    let resp = request(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": uri.to_string()}}),
+    )
+    .await;
+    let data = resp["result"]["data"].as_array().expect("token data");
+    assert!(
+        !data.is_empty(),
+        "semantic tokens must be available immediately after didOpen"
+    );
+    // publishDiagnostics still arrives (the handler ran).
+    let _ = wait_for_diagnostics(&mut stdout, &uri).await;
+}

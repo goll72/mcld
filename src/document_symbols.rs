@@ -87,7 +87,7 @@ impl<'a> DocumentSymbolBuilder<'a> {
                 detail: Some(format!("import {}", i.module)),
             }),
             Statement::Let(l) => {
-                let name = pattern_name(&l.name)?;
+                let name = l.name.label()?;
                 Some(DocumentSymbol {
                     name: name.clone(),
                     kind: SymbolKind::VARIABLE,
@@ -101,7 +101,7 @@ impl<'a> DocumentSymbolBuilder<'a> {
                 })
             }
             Statement::Var(v) => {
-                let name = pattern_name(&v.name)?;
+                let name = v.name.label()?;
                 Some(DocumentSymbol {
                     name: name.clone(),
                     kind: SymbolKind::VARIABLE,
@@ -170,7 +170,7 @@ impl<'a> DocumentSymbolBuilder<'a> {
             }
             Statement::For(f) => {
                 let mut children = Vec::new();
-                if let Some(name) = pattern_name(&f.pattern) {
+                if let Some(name) = f.pattern.label() {
                     children.push(DocumentSymbol {
                         name,
                         kind: SymbolKind::VARIABLE,
@@ -370,25 +370,6 @@ impl<'a> DocumentSymbolBuilder<'a> {
         match p {
             Pattern::Identifier { span, .. } => self.span_to_range(*span),
             Pattern::List { span, .. } => self.span_to_range(*span),
-        }
-    }
-}
-
-fn pattern_name(p: &Pattern) -> Option<String> {
-    match p {
-        Pattern::Identifier { name, .. } => Some(name.clone()),
-        Pattern::List { items, .. } => {
-            let mut parts = Vec::new();
-            for i in items {
-                if let Pattern::Identifier { name, .. } = i {
-                    parts.push(name.clone());
-                }
-            }
-            if parts.is_empty() {
-                None
-            } else {
-                Some(format!("[{}]", parts.join(", ")))
-            }
         }
     }
 }

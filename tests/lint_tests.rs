@@ -520,3 +520,34 @@ fn severities_come_from_the_table() {
         Some(async_lsp::lsp_types::DiagnosticSeverity::WARNING)
     );
 }
+
+#[test]
+fn statement_condition_parens_not_flagged() {
+    // The grammar requires `if (cond)` / `while (cond)`: those parens are
+    // statement syntax, not a user-written parenthesized expression.
+    assert_eq!(
+        paren_msgs("if (1 < 2) {\n print 1\n}\n").len(),
+        0,
+        "if condition parens are required by the grammar"
+    );
+    assert_eq!(
+        paren_msgs("while (1 < 2) {\n break\n}\n").len(),
+        0,
+        "while condition parens are required by the grammar"
+    );
+    // Nested if statements (else-if) too.
+    assert_eq!(
+        paren_msgs("if (1 < 2) {\n print 1\n} else if (2 < 3) {\n print 2\n}\n").len(),
+        0
+    );
+}
+
+#[test]
+fn extra_parens_inside_a_condition_are_flagged() {
+    // Only the *inner* parens are the user's.
+    assert_eq!(
+        paren_msgs("if ((1 < 2)) {\n print 1\n}\n").len(),
+        1,
+        "the doubled parens around a condition are redundant"
+    );
+}

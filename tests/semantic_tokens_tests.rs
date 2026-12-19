@@ -218,12 +218,20 @@ fn semantic_tokens_golden_stream() {
         stream.contains(&(0, 7, 8, string)),
         "module path: {stream:?}"
     );
-    // `##` comment line and doc-comment line (with DOCUMENTATION modifier).
+    // `##` comment line: the `##` prefix stays a comment (with DOCUMENTATION)
+    // and the `[overview]` section title is its own DECORATOR token.
     assert!(
         stream
             .iter()
-            .any(|(line, char, len, ty)| *line == 1 && *char == 0 && *len >= 12 && *ty == comment),
+            .any(|(line, char, _, ty)| *line == 1 && *char == 0 && *ty == comment),
         "doc comment: {stream:?}"
+    );
+    let decorator = mcld::semantic_tokens_legend::token_type_index(
+        &async_lsp::lsp_types::SemanticTokenType::DECORATOR,
+    );
+    assert!(
+        stream.contains(&(1, 3, 10, decorator)),
+        "[overview] section title: {stream:?}"
     );
     let has_doc_modifier = tokens
         .iter()
@@ -351,4 +359,148 @@ fn semantic_tokens_local_named_b_not_number() {
         1,
         "exactly one number token (the literal)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Doc comments: section titles and fenced Monocurl example code
+// ---------------------------------------------------------------------------
+
+/// (token type index, modifiers, absolute position, length) of every token,
+/// sorted — the shape the tests below assert on.
+fn detailed(tokens: &[SemanticToken]) -> Vec<(u32, u32, u32, u32, u32)> {
+    semantic_tokens::token_positions(tokens)
+        .into_iter()
+        .zip(tokens.iter())
+        .map(|((line, char, length), t)| {
+            (t.token_type, t.token_modifiers_bitset, line, char, length)
+        })
+        .collect()
+}
+
+/// Text at an absolute token position (used to identify tokens by content).
+fn text_at(src: &str, line: u32, char: u32, length: u32) -> String {
+    let mut l = 0u32;
+    let mut c = 0u32;
+    let mut out = String::new();
+    for ch in src.chars() {
+        if l == line && c >= char && (c - char) < length {
+            out.push(ch);
+        }
+        if ch == '\n' {
+            if l == line {
+                break;
+            }
+            l += 1;
+            c = 0;
+        } else {
+            c += ch.len_utf16() as u32;
+        }
+    }
+    out
+}
+
+fn token_texts(tokens: &[SemanticToken], src: &str) -> Vec<(u32, String)> {
+    detailed(tokens)
+        .into_iter()
+        .map(|(ty, _m, line, char, len)| (ty, text_at(src, line, char, len)))
+        .collect()
+}
+
+const DECORATOR: u32 = 22; // legend index of SemanticTokenType::DECORATOR
+const COMMENT: u32 = 17;
+const FUNCTION: u32 = 12;
+const KEYWORD: u32 = 15;
+
+#[test]
+fn doc_comment_section_titles_are_decorators() {
+    let src = "## [overview]\n## Euler's number.\n## [description]\n## The base.\nlet E = 2.7\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let tokens = build(&doc, &stdlib);
+    sorted_non_overlapping(&tokens, src);
+    let with_text = token_texts(&tokens, src);
+    let titles: Vec<&String> = with_text
+        .iter()
+        .filter(|(ty, _)| *ty == DECORATOR)
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(titles, vec!["[overview]", "[description]"], "{with_text:?}");
+    // The tool documents that the titles carry the documentation modifier
+    // and that plain doc text stays a comment.
+    assert_eq!(
+        with_text.iter().filter(|(ty, _)| *ty == DECORATOR).count(),
+        2
+    );
+    assert!(with_text
+        .iter()
+        .any(|(ty, t)| *ty == COMMENT && t.contains("Euler's number")));
+}
+
+#[test]
+fn fenced_example_code_is_highlighted_as_monocurl() {
+    let src = "## [example]\n## ```\n## let wave = |x| sin(x * TAU)\n## print wave(1)\n## ```\nlet E = 2.7\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let tokens = build(&doc, &stdlib);
+    sorted_non_overlapping(&tokens, src);
+    let with_text = token_texts(&tokens, src);
+    // The code lines inside the fences are parsed as Monocurl: `let` is a
+    // keyword, `wave` a function (lambda-bound), `sin`/`TAU` stdlib symbols.
+    assert!(
+        with_text.iter().any(|(ty, t)| *ty == KEYWORD && t == "let"),
+        "no keyword token for the example code: {with_text:?}"
+    );
+    assert!(
+        with_text
+            .iter()
+            .any(|(ty, t)| *ty == FUNCTION && t == "wave"),
+        "lambda-bound name in the example is a function: {with_text:?}"
+    );
+    assert!(
+        with_text
+            .iter()
+            .any(|(ty, t)| *ty == FUNCTION && t == "sin"),
+        "stdlib symbol inside the example: {with_text:?}"
+    );
+    // The fence lines themselves stay comments.
+    assert_eq!(
+        with_text
+            .iter()
+            .filter(|(ty, t)| *ty == COMMENT && t.contains("```"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn doc_comment_code_fences_outside_example_stay_comments() {
+    // Fences are only code inside `[example]`.
+    let src = "## [overview]\n## ```\n## let wave = |x| sin(x)\n## ```\nlet E = 2.7\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let tokens = build(&doc, &stdlib);
+    sorted_non_overlapping(&tokens, src);
+    let with_text = token_texts(&tokens, src);
+    assert!(
+        !with_text.iter().any(|(ty, t)| *ty == KEYWORD && t == "sin"),
+        "no code parsing outside [example]: {with_text:?}"
+    );
+}
+
+#[test]
+fn plain_comments_stay_plain() {
+    let src = "# a plain comment\nlet a = 1\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let tokens = build(&doc, &stdlib);
+    let with_text = token_texts(&tokens, src);
+    let comment = with_text.iter().find(|(_, t)| t.contains("plain comment"));
+    assert!(comment.is_some());
+    assert_eq!(comment.unwrap().0, COMMENT);
+    // No DOCUMENTATION modifier on `#` comments.
+    let (_, mods, _, _, _) = detailed(&tokens)
+        .into_iter()
+        .find(|(_, _, line, _, _)| *line == 0)
+        .unwrap();
+    assert_eq!(mods, 0, "plain comment has no documentation modifier");
 }

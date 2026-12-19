@@ -97,7 +97,7 @@ fn fold_stmt(st: &Statement, doc: &Document, out: &mut Vec<FoldingRange>) {
 fn fold_body(stmts: &[Statement], fallback: Span, doc: &Document, out: &mut Vec<FoldingRange>) {
     let span = stmts
         .iter()
-        .map(stmt_span)
+        .map(|s| s.span())
         .filter(|s| s.end > s.start)
         .reduce(|a, b| Span::new(a.start.min(b.start), a.end.max(b.end)))
         .unwrap_or(fallback);
@@ -164,24 +164,5 @@ fn fold_expr(e: &Expression, doc: &Document, out: &mut Vec<FoldingRange>) {
         Expression::Parenthesized { inner, .. } => fold_expr(inner, doc, out),
         Expression::Operator(inner) => fold_expr(inner, doc, out),
         Expression::Identifier(_) => {}
-    }
-}
-
-fn stmt_span(s: &Statement) -> Span {
-    match s {
-        Statement::Import(i) => i.span,
-        Statement::Let(l) => l.span,
-        Statement::Var(v) => v.span,
-        Statement::Mesh(m) => m.span,
-        Statement::Param(p) => p.span,
-        Statement::Print(p) => p.span,
-        Statement::Play(p) => p.span,
-        Statement::Return(r) => r.span,
-        Statement::Dot(d) => d.span,
-        Statement::If(i) => i.span,
-        Statement::For(f) => f.span,
-        Statement::While(w) => w.span,
-        Statement::Break(s) | Statement::Continue(s) => *s,
-        Statement::Expression(_) => Span::new(0, 0),
     }
 }

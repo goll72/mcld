@@ -26,9 +26,12 @@ fn span_to_location(rope: &ropey::Rope, uri: &Url, start: usize, end: usize) -> 
 }
 
 /// Build workspace symbols for a query: open documents + the workspace index + stdlib.
+///
+/// `docs` are the open buffers (URI + locked document); open buffers win over
+/// the workspace index because they hold the newest edits.
 pub fn build_workspace_symbols(
     query: &str,
-    docs: &std::collections::HashMap<Url, Document>,
+    docs: &[(&Url, &Document)],
     stdlib: &StdlibIndex,
     workspace: &crate::workspace::WorkspaceIndex,
 ) -> Vec<SymbolInformation> {
@@ -50,7 +53,7 @@ pub fn build_workspace_symbols(
             Ok(u) => u,
             Err(_) => continue,
         };
-        if docs.contains_key(&url) {
+        if docs.iter().any(|(uri, _)| **uri == url) {
             continue; // already covered by the open buffer
         }
         for item in &file.ast.items {
@@ -145,7 +148,7 @@ fn collect_from_statement(
 ) {
     match stmt {
         crate::ast::Statement::Let(l) => {
-            if let Some(name) = pattern_name(&l.name) {
+            if let Some(name) = l.name.label() {
                 if name.to_lowercase().contains(query) {
                     let location = span_to_location(rope, url, l.span.start, l.span.end);
                     symbols.push(SymbolInformation {
@@ -160,7 +163,7 @@ fn collect_from_statement(
             }
         }
         crate::ast::Statement::Var(v) => {
-            if let Some(name) = pattern_name(&v.name) {
+            if let Some(name) = v.name.label() {
                 if name.to_lowercase().contains(query) {
                     let location = span_to_location(rope, url, v.span.start, v.span.end);
                     symbols.push(SymbolInformation {
@@ -341,21 +344,6 @@ fn collect_from_expression(
         _ => {}
     }
 }
-
-fn pattern_name(pattern: &crate::ast::Pattern) -> Option<String> {
-    match pattern {
-        crate::ast::Pattern::Identifier { name, .. } => Some(name.clone()),
-        crate::ast::Pattern::List { items, .. } => {
-            let names: Vec<String> = items.iter().filter_map(pattern_name).collect();
-            if names.is_empty() {
-                None
-            } else {
-                Some(format!("[{}]", names.join(", ")))
-            }
-        }
-    }
-}
-
 fn symkind_to_lsp(kind: &crate::stdlib::SymKind) -> SymbolKind {
     match kind {
         crate::stdlib::SymKind::Function => SymbolKind::FUNCTION,

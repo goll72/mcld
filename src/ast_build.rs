@@ -52,15 +52,6 @@ fn child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     None
 }
 
-fn first_child(node: Node) -> Option<Node> {
-    for i in 0..node.child_count() {
-        if let Some(c) = node.child(i as u32) {
-            return Some(c);
-        }
-    }
-    None
-}
-
 /// The last child of `node` with the given kind (e.g. the closing `)`).
 fn last_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     for i in (0..node.child_count()).rev() {
@@ -76,8 +67,26 @@ fn last_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
 /// A boxed expression, defaulting to a nil literal.
 /// Detects parens owned by `node` around the field child, e.g. the `(`
 /// and `)` that are children of `binary` in `(a + b) * c`.
+///
+/// `statement_parens` marks fields whose surrounding parens belong to the
+/// *statement* grammar (`if (cond)`, `while (cond)`), not to the user:
+/// those must never become an `Expression::Parenthesized`, or the
+/// redundant-parens lint flags required syntax.
 fn boxed_expr<'a>(node: Node<'a>, name: &str, source: &str) -> Box<Expression> {
-    match field_value_and_parens(node, name) {
+    boxed_expr_inner(node, name, source, false)
+}
+
+fn boxed_expr_condition<'a>(node: Node<'a>, name: &str, source: &str) -> Box<Expression> {
+    boxed_expr_inner(node, name, source, true)
+}
+
+fn boxed_expr_inner<'a>(
+    node: Node<'a>,
+    name: &str,
+    source: &str,
+    statement_parens: bool,
+) -> Box<Expression> {
+    match field_value_and_parens(node, name, statement_parens) {
         Some((v, paren)) => {
             let inner = build_expression(v, source);
             match paren {
@@ -97,17 +106,20 @@ fn boxed_expr<'a>(node: Node<'a>, name: &str, source: &str) -> Box<Expression> {
 /// The (single) non-paren child of a field node may itself be wrapped
 /// in parens as siblings of the field value. Returns (value_node,
 /// Some(paren_span)) when parens surround it.
-fn field_value_and_parens<'a>(parent: Node<'a>, name: &str) -> Option<(Node<'a>, Option<Span>)> {
+///
+/// With `statement_parens`, the sibling parens around the field are the
+/// statement's own delimiters (Case B) and are skipped; only parens *inside*
+/// the field node (Case A — `if ((a > b))`) count as user parens.
+fn field_value_and_parens<'a>(
+    parent: Node<'a>,
+    name: &str,
+    statement_parens: bool,
+) -> Option<(Node<'a>, Option<Span>)> {
     let f = field(parent, name)?;
-    // Case A: field node IS the parenthesized expression (`(', expr, `)' children).
-    if f.kind() == "expression" {
-        let kids = node_children(f);
-        let named: Vec<Node> = kids.iter().copied().filter(|c| c.is_named()).collect();
-        let has_parens = kids.iter().any(|c| !c.is_named() && c.kind() == "(")
-            && kids.iter().any(|c| !c.is_named() && c.kind() == ")");
-        if has_parens && named.len() == 1 {
-            return Some((named[0], Some(node_span(f))));
-        }
+    if statement_parens {
+        // `if (a > b)` / `while (a < b)`: the parens are the statement's,
+        // so the condition is a plain expression.
+        return Some((f, None));
     }
     // Case B: parens are siblings of a stripped field value inside `parent`
     // (binary/unary/call owned parens). The field node may be `(` itself.
@@ -270,6 +282,7 @@ fn is_concrete_expr_kind(node: Node) -> bool {
             | "stateful_reference"
             | "int_literal"
             | "float_literal"
+            | "imaginary_literal"
             | "string_literal"
             | "multiline_string_literal"
             | "nil_literal"
@@ -282,6 +295,12 @@ fn is_concrete_expr_kind(node: Node) -> bool {
             | "operator_call"
             | "subscript"
             | "access"
+            | "binary"
+            | "unary"
+            | "assignment"
+            | "list"
+            | "map"
+            | "parenthesized"
     )
 }
 
@@ -290,34 +309,21 @@ fn is_concrete_expr_kind(node: Node) -> bool {
 // ---------------------------------------------------------------------------
 
 fn build_expression<'a>(node: Node<'a>, source: &str) -> Expression {
-    // `expression` nodes are transparent wrappers: descend to the concrete
-    // node they contain. Exception: a parenthesized expression is
-    // `expression` with children `(`, inner `expression`, `)` — keep it.
-    let node = match node.kind() {
-        "expression" => {
-            let kids = node_children(node);
-            // Find named children (skip newline fillers).
-            let named: Vec<Node> = kids.iter().copied().filter(|c| c.is_named()).collect();
-            let has_parens = kids.iter().any(|c| !c.is_named() && c.kind() == "(")
-                && kids.iter().any(|c| !c.is_named() && c.kind() == ")");
-            if has_parens && named.len() == 1 {
-                let inner = build_expression(named[0], source);
-                return Expression::Parenthesized {
-                    span: node_span(node),
-                    inner: Box::new(inner),
-                };
-            }
-            match first_child(node) {
-                Some(c) => c,
-                None => {
-                    return Expression::Literal(Literal::Nil {
-                        span: Span::new(0, 0),
-                    })
-                }
-            }
+    // `parenthesized` nodes are `(`, inner expression, `)`.
+    if node.kind() == "parenthesized" {
+        let kids = node_children(node);
+        let named: Vec<Node> = kids.iter().copied().filter(|c| c.is_named()).collect();
+        if named.len() == 1 {
+            let inner = build_expression(named[0], source);
+            return Expression::Parenthesized {
+                span: node_span(node),
+                inner: Box::new(inner),
+            };
         }
-        _ => node,
-    };
+        return Expression::Literal(Literal::Nil {
+            span: node_span(node),
+        });
+    }
     match node.kind() {
         "identifier" => Expression::Identifier(IdentifierExpr {
             span: node_span(node),
@@ -353,6 +359,15 @@ fn build_expression<'a>(node: Node<'a>, source: &str) -> Expression {
             let t = t.trim_end_matches("dg");
             let v: f64 = t.parse().unwrap_or(0.0);
             Expression::Literal(Literal::Float {
+                span: node_span(node),
+                value: v,
+            })
+        }
+        "imaginary_literal" => {
+            let t = node_text(node, source);
+            let t = t.trim_end_matches('i');
+            let v: f64 = t.parse().unwrap_or(0.0);
+            Expression::Literal(Literal::Imaginary {
                 span: node_span(node),
                 value: v,
             })
@@ -393,7 +408,7 @@ fn build_expression<'a>(node: Node<'a>, source: &str) -> Expression {
         "list" => {
             let mut items = Vec::new();
             for c in node_children(node) {
-                if c.kind() == "expression" || is_concrete_expr_kind(c) {
+                if is_concrete_expr_kind(c) {
                     items.push(build_expression(c, source));
                 }
             }
@@ -573,10 +588,10 @@ fn build_lambda(lambda: Node, source: &str) -> Lambda {
     let args = lambda_args(lambda, source);
     let body = match field(lambda, "body") {
         Some(n) => {
-            if n.kind() == "expression" {
-                LambdaBody::Inline(Box::new(build_expression(n, source)))
-            } else {
+            if n.kind() == "statement_group" {
                 LambdaBody::Block(statements_from_group(n, source))
+            } else {
+                LambdaBody::Inline(Box::new(build_expression(n, source)))
             }
         }
         None => LambdaBody::Inline(Box::new(Expression::Literal(Literal::Nil {
@@ -713,6 +728,7 @@ fn statement_from_node(node: Node, source: &str) -> Option<Statement> {
         "mesh_binding" => Some(Statement::Mesh(build_mesh(node, source))),
         "param_binding" => Some(Statement::Param(build_param(node, source))),
         "print_statement" => Some(Statement::Print(build_print(node, source))),
+        "play_statement" => Some(Statement::Play(build_play(node, source))),
         "if_statement" => Some(Statement::If(build_if(node, source))),
         "for_statement" => Some(Statement::For(build_for(node, source))),
         "while_statement" => Some(Statement::While(build_while(node, source))),
@@ -720,7 +736,7 @@ fn statement_from_node(node: Node, source: &str) -> Option<Statement> {
         "dot_statement" => Some(Statement::Dot(build_dot(node, source))),
         "break_statement" => Some(Statement::Break(node_span(node))),
         "continue_statement" => Some(Statement::Continue(node_span(node))),
-        "expression" | "lambda" | "operator" | "block" | "anim" => {
+        _ if is_concrete_expr_kind(node) => {
             let expr = build_expression(node, source);
             Some(Statement::Expression(Box::new(expr)))
         }
@@ -812,6 +828,14 @@ fn build_print(node: Node, source: &str) -> Print {
     }
 }
 
+fn build_play(node: Node, source: &str) -> Play {
+    let value = boxed_expr(node, "value", source);
+    Play {
+        span: node_span(node),
+        value,
+    }
+}
+
 fn build_return(node: Node, source: &str) -> Return {
     let value = boxed_expr(node, "value", source);
     Return {
@@ -829,7 +853,7 @@ fn build_dot(node: Node, source: &str) -> Dot {
 }
 
 fn build_if(node: Node, source: &str) -> If {
-    let condition = boxed_expr(node, "condition", source);
+    let condition = boxed_expr_condition(node, "condition", source);
     let then = field(node, "consequence")
         .map(|n| statements_from_group(n, source))
         .unwrap_or_default();
@@ -868,7 +892,7 @@ fn build_for(node: Node, source: &str) -> For {
 }
 
 fn build_while(node: Node, source: &str) -> While {
-    let condition = boxed_expr(node, "condition", source);
+    let condition = boxed_expr_condition(node, "condition", source);
     let body = field(node, "body")
         .map(|n| statements_from_group(n, source))
         .unwrap_or_default();
@@ -881,9 +905,7 @@ fn build_while(node: Node, source: &str) -> While {
 
 fn build_slide(node: Node, source: &str) -> Slide {
     let name_node = field(node, "name");
-    let name = name_node
-        .map(|n| node_text(n, source))
-        .unwrap_or_default();
+    let name = name_node.map(|n| node_text(n, source)).unwrap_or_default();
     let name_span = name_node.map(node_span);
     let statements = field(node, "body")
         .map(|n| statements_from_group(n, source))
@@ -912,6 +934,9 @@ fn top_level_item(child: Node, source: &str) -> Option<AstItem> {
             child, source,
         )))),
         "print_statement" => Some(AstItem::Statement(Statement::Print(build_print(
+            child, source,
+        )))),
+        "play_statement" => Some(AstItem::Statement(Statement::Play(build_play(
             child, source,
         )))),
         "if_statement" => Some(AstItem::Statement(Statement::If(build_if(child, source)))),
@@ -999,6 +1024,7 @@ fn shift_literal(l: &mut Literal, edits: &[tree_sitter::InputEdit]) {
         Literal::Nil { span }
         | Literal::Int { span, .. }
         | Literal::Float { span, .. }
+        | Literal::Imaginary { span, .. }
         | Literal::String { span, .. }
         | Literal::MultilineString { span, .. }
         | Literal::Direction { span, .. }

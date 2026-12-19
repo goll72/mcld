@@ -264,6 +264,27 @@ fn identifier_name(id: &crate::ast::IdentifierExpr) -> String {
 // Assignment to immutable binding (visitor-based: covers every position)
 // ---------------------------------------------------------------------------
 
+/// Extract the base identifier from an assignment LHS (handles identifiers, subscripts, and access).
+fn assignment_lhs_base(e: &Expression) -> Option<&Expression> {
+    match crate::ast::unparen(e) {
+        Expression::Identifier(_) => Some(e),
+        Expression::Subscript { base, .. } => collect_subscript_base(base),
+        Expression::Access { base, .. } => Some(base.as_ref()),
+        _ => None,
+    }
+}
+
+/// Recursively find the base identifier of a subscript/access chain.
+/// e.g., `arr[i][j]` -> `arr`; `obj.field.subfield` -> `obj`
+/// Also unwraps parentheses.
+fn collect_subscript_base(e: &Expression) -> Option<&Expression> {
+    match crate::ast::unparen(e) {
+        Expression::Subscript { base, .. } => collect_subscript_base(base),
+        Expression::Access { base, .. } => Some(base.as_ref()),
+        _ => Some(e),
+    }
+}
+
 fn check_assignments(
     ast: &Ast,
     analysis: &analysis::Analysis,
@@ -272,19 +293,26 @@ fn check_assignments(
 ) {
     crate::ast::for_each_expr(ast, &mut |e| {
         if let Expression::Assignment { lhs, .. } = e {
-            let Expression::Identifier(id) = crate::ast::unparen(lhs) else {
-                return;
-            };
-            let name = identifier_name(id);
-            if let Some(d) = analysis.resolve(&name, id.span.start) {
-                if matches!(d.kind, crate::analysis::DefKind::Let) {
-                    out.push(make_diag_code(
-                        doc,
-                        id.span,
-                        DiagnosticSeverity::ERROR,
-                        format!("cannot assign to let-bound '{name}'"),
-                        "mcld/assign-let",
-                    ));
+            eprintln!("DEBUG: Found Assignment: {:?}", e);
+            let lhs = crate::ast::unparen(lhs);
+            eprintln!("DEBUG: unparen lhs = {:?}", lhs);
+            // Get the base identifier being assigned to (handles identifiers, subscripts, access)
+            let base = assignment_lhs_base(lhs);
+            eprintln!("DEBUG: base = {:?}", base);
+            if let Some(Expression::Identifier(id)) = base {
+                let name = identifier_name(id);
+                eprintln!("DEBUG: resolved name = {}", name);
+                if let Some(d) = analysis.resolve(&name, id.span.start) {
+                    eprintln!("DEBUG: resolved to {:?}", d);
+                    if matches!(d.kind, crate::analysis::DefKind::Let) {
+                        out.push(make_diag_code(
+                            doc,
+                            lhs.span(),
+                            DiagnosticSeverity::ERROR,
+                            format!("cannot assign to let-bound '{name}'"),
+                            "mcld/assign-let",
+                        ));
+                    }
                 }
             }
         }

@@ -303,3 +303,53 @@ fn position_conversion_clamps() {
         14
     );
 }
+
+#[test]
+fn nested_parens_rebuild_layers() {
+    let src = "let x = ((1))\n";
+    let ast = parse(src);
+    let v = let_value(&ast);
+    assert_eq_span(v, src, "((1))");
+    let Expression::Parenthesized { inner, span } = v else {
+        panic!("outer parens lost");
+    };
+    assert_eq!(*span, mcld::ast::Span::new(8, 13));
+    assert_eq_span(inner, src, "(1)");
+    let Expression::Parenthesized { inner: inner2, .. } = &**inner else {
+        panic!("inner parens lost");
+    };
+    assert_eq_span(inner2, src, "1");
+}
+
+#[test]
+fn parens_around_binding_value() {
+    let src = "let x = (1)\n";
+    let ast = parse(src);
+    let v = let_value(&ast);
+    assert_eq_span(v, src, "(1)");
+    let Expression::Parenthesized { inner, .. } = v else {
+        panic!("expected Parenthesized");
+    };
+    assert_eq_span(inner, src, "1");
+}
+
+#[test]
+fn imaginary_literal_builds() {
+    let src = "let x = 2i\nlet y = -2.5i\n";
+    let ast = parse(src);
+    let v = let_value(&ast);
+    assert_eq_span(v, src, "2i");
+    let Expression::Literal(Literal::Imaginary { value, .. }) = v else {
+        panic!("expected Imaginary");
+    };
+    assert_eq!(*value, 2.0);
+    let v2 = match &ast.items[1] {
+        mcld::ast::AstItem::Statement(Statement::Let(l)) => &l.value,
+        other => panic!("{other:?}"),
+    };
+    assert_eq_span(v2, src, "-2.5i");
+    let Expression::Literal(Literal::Imaginary { value: v2v, .. }) = &**v2 else {
+        panic!("expected Imaginary");
+    };
+    assert_eq!(*v2v, -2.5);
+}

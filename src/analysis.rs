@@ -13,7 +13,7 @@
 //! directions), required-before-default lambda arguments, and lambda
 //! capture of mutable variables.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::*;
@@ -47,6 +47,9 @@ pub struct Definition {
     /// Lambda signature (`|a, b = 1|`) when the binding's value is a
     /// lambda — i.e. the binding is a function, not a plain value.
     pub signature: Option<String>,
+    /// Lambda parameters `(name, is_reference)` when the binding's value
+    /// is a lambda, for call-site checks; `None` otherwise.
+    pub params: Option<Vec<(String, bool)>>,
 }
 
 /// An identifier use and its enclosing scope.
@@ -56,6 +59,8 @@ pub struct Use {
     pub span: Span,
     pub scope_id: usize,
     pub seq: usize,
+    /// Index of the definition this use resolves to, if any.
+    pub def_idx: Option<usize>,
 }
 
 /// Diagnostic produced during analysis (span + message; severity is
@@ -84,10 +89,7 @@ pub struct Analysis {
     stdlib_names: HashSet<String>,
     /// Modules the document imports (from the AST's `import` statements).
     imported_modules: Vec<String>,
-    ref_args: HashSet<String>,
     diags: Vec<AnalysisDiag>,
-    /// Lambda params keyed by lambda span start, for call-site checks.
-    lambda_params: HashMap<usize, Vec<(String, bool)>>,
 }
 
 impl Analysis {
@@ -131,29 +133,39 @@ impl Analysis {
 
     /// Resolve `name` in scope `sid` at byte `byte`.
     pub fn resolve_in(&self, name: &str, sid: usize, byte: usize) -> Option<&Definition> {
-        self.resolve_in_idx(name, sid, byte)
+        self.resolve_in_idx(name, sid, byte, None)
             .map(|i| &self.definitions[i])
     }
 
     /// Index-returning core of `resolve_in`.
-    pub fn resolve_in_idx(&self, name: &str, sid: usize, byte: usize) -> Option<usize> {
+    /// If `use_seq` is provided, only consider definitions with `seq <= use_seq`.
+    pub fn resolve_in_idx(
+        &self,
+        name: &str,
+        sid: usize,
+        byte: usize,
+        use_seq: Option<usize>,
+    ) -> Option<usize> {
         let mut cur = Some(sid);
         let mut first = true;
         while let Some(id) = cur {
             let scope = &self.scopes[id];
-            let mut best: Option<usize> = None;
-            for &didx in &scope.defs {
+            // Iterate in reverse to find the FIRST (outermost) matching definition
+            for &didx in scope.defs.iter().rev() {
                 let d = &self.definitions[didx];
                 if d.name != name {
                     continue;
                 }
+                // If use_seq is provided, only consider definitions added before the use
+                if let Some(use_seq) = use_seq {
+                    if d.seq > use_seq {
+                        continue;
+                    }
+                }
                 let visible_here = if first { d.span.start <= byte } else { true };
                 if visible_here {
-                    best = Some(didx);
+                    return Some(didx);
                 }
-            }
-            if let Some(i) = best {
-                return Some(i);
             }
             first = false;
             cur = scope.parent;
@@ -162,12 +174,12 @@ impl Analysis {
     }
 
     pub fn resolve_use(&self, u: &Use) -> Option<&Definition> {
-        self.resolve_use_idx(u).map(|i| &self.definitions[i])
+        u.def_idx.map(|i| &self.definitions[i])
     }
 
     /// Index-returning resolution for lint bookkeeping.
     pub fn resolve_use_idx(&self, u: &Use) -> Option<usize> {
-        self.resolve_in_idx(&u.name, u.scope_id, u.span.start)
+        u.def_idx
     }
 
     /// Indices of definitions that at least one use resolves to.
@@ -178,9 +190,7 @@ impl Analysis {
             .collect()
     }
 
-    pub fn is_ref_arg(&self, name: &str) -> bool {
-        self.ref_args.contains(name)
-    }
+    /// Scope-aware `&ref` check: the name resolved at `byte` must be a
 
     /// Scope-aware `&ref` check: the name resolved at `byte` must be a
     /// reference argument of the lambda that binds it.
@@ -202,18 +212,6 @@ impl Analysis {
     /// Stricter than `is_known`: a later definition does not count.
     pub fn use_is_known(&self, u: &Use) -> bool {
         self.resolve_use(u).is_some() || self.stdlib_names.contains(&u.name)
-    }
-
-    pub fn lambda_params_at(&self, span_start: usize) -> Option<&[(String, bool)]> {
-        self.lambda_params.get(&span_start).map(|v| v.as_slice())
-    }
-
-    /// Debug helper: snapshot of lambda param keys.
-    pub fn lambda_params_dump(&self) -> Vec<(usize, Vec<(String, bool)>)> {
-        self.lambda_params
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect()
     }
 
     pub fn use_at(&self, byte: usize) -> Option<&Use> {
@@ -262,16 +260,17 @@ impl Analysis {
         out
     }
 
-    /// Uses that resolve to definition `def_idx` (scope-correct and shadow-aware, unlike name-only matching.
+    /// Uses that resolve to definition `def_idx` (scope-correct and shadow-aware, unlike name-only matching).
     pub fn uses_of_def(&self, def_idx: usize) -> Vec<&Use> {
-        let def = &self.definitions[def_idx];
         self.uses
             .iter()
-            .filter(|u| {
-                u.name == def.name
-                    && self.resolve_in_idx(&u.name, u.scope_id, u.span.start) == Some(def_idx)
-            })
+            .filter(|u| u.def_idx == Some(def_idx))
             .collect()
+    }
+    /// Index of `def` in `definitions()` (value equality; callers may hold
+    /// either a borrow or an owned clone of the definition).
+    pub fn def_index_of(&self, def: &Definition) -> Option<usize> {
+        self.definitions.iter().position(|d| *d == *def)
     }
 }
 
@@ -329,26 +328,6 @@ pub fn analyze(
     b.pop_scope();
     b.analysis
 }
-
-fn stmt_span(s: &Statement) -> Span {
-    match s {
-        Statement::Import(i) => i.span,
-        Statement::Let(l) => l.span,
-        Statement::Var(v) => v.span,
-        Statement::Mesh(m) => m.span,
-        Statement::Param(p) => p.span,
-        Statement::Print(p) => p.span,
-        Statement::Play(p) => p.span,
-        Statement::Return(r) => r.span,
-        Statement::Dot(d) => d.span,
-        Statement::If(i) => i.span,
-        Statement::For(f) => f.span,
-        Statement::While(w) => w.span,
-        Statement::Break(s) | Statement::Continue(s) => *s,
-        Statement::Expression(_) => Span::new(0, 0),
-    }
-}
-
 impl Builder<'_> {
     fn next_seq(&mut self) -> usize {
         let s = self.seq;
@@ -381,14 +360,21 @@ impl Builder<'_> {
     }
 
     fn define_ref(&mut self, name: &str, kind: DefKind, span: Span, is_reference: bool) {
-        self.push_definition(name, kind, span, is_reference, None);
+        self.push_definition(name, kind, span, is_reference, None, None);
     }
 
     /// Define a function binding: a `let`/`var` whose value is a lambda.
     /// The signature is recorded so hover/completion can present it like a
     /// stdlib function.
-    fn define_fn(&mut self, name: &str, kind: DefKind, span: Span, signature: String) {
-        self.push_definition(name, kind, span, false, Some(signature));
+    fn define_fn(
+        &mut self,
+        name: &str,
+        kind: DefKind,
+        span: Span,
+        signature: String,
+        params: Vec<(String, bool)>,
+    ) {
+        self.push_definition(name, kind, span, false, Some(signature), Some(params));
     }
 
     fn push_definition(
@@ -398,6 +384,7 @@ impl Builder<'_> {
         span: Span,
         is_reference: bool,
         signature: Option<String>,
+        params: Option<Vec<(String, bool)>>,
     ) {
         let sid = self.cur_scope();
         let seq = self.next_seq();
@@ -410,6 +397,7 @@ impl Builder<'_> {
             seq,
             is_reference,
             signature,
+            params,
         });
         self.analysis.scopes[sid].defs.push(idx);
     }
@@ -417,11 +405,17 @@ impl Builder<'_> {
     fn record_use(&mut self, name: &str, span: Span) {
         let sid = self.cur_scope();
         let seq = self.next_seq();
+        // Resolve the use at this point to capture the correct binding.
+        // Pass the use's seq so we only consider definitions added before this use.
+        let def_idx = self
+            .analysis
+            .resolve_in_idx(name, sid, span.start, Some(seq));
         let u = Use {
             name: name.to_string(),
             span,
             scope_id: sid,
             seq,
+            def_idx,
         };
         if let Some(frame) = self.lambda_stack.last_mut() {
             frame.uses.push(u.clone());
@@ -490,7 +484,18 @@ impl Builder<'_> {
         if let Pattern::Identifier { span, name } = pattern {
             if let Some(lambda) = crate::ast::value_lambda(value) {
                 self.check_shadow(name, kind, *span);
-                self.define_fn(name, kind, *span, crate::ast::lambda_signature(lambda));
+                let params = lambda
+                    .args
+                    .iter()
+                    .map(|a| (a.name.clone(), a.is_reference))
+                    .collect();
+                self.define_fn(
+                    name,
+                    kind,
+                    *span,
+                    crate::ast::lambda_signature(lambda),
+                    params,
+                );
                 return;
             }
         }
@@ -521,26 +526,24 @@ impl Builder<'_> {
         match st {
             Statement::Import(_) => {}
             Statement::Let(l) => {
-                self.define_binding(&l.name, &l.value, DefKind::Let);
                 self.walk_expr(&l.value);
-                self.alias_lambda_params(&l.name, &l.value);
+                self.define_binding(&l.name, &l.value, DefKind::Let);
             }
             Statement::Var(v) => {
-                self.define_binding(&v.name, &v.value, DefKind::Var);
                 self.walk_expr(&v.value);
-                self.alias_lambda_params(&v.name, &v.value);
+                self.define_binding(&v.name, &v.value, DefKind::Var);
             }
             Statement::Mesh(m) => {
                 let def_span = m.name_span.unwrap_or(m.span);
                 self.check_shadow(&m.name, DefKind::Mesh, def_span);
-                self.define(&m.name, DefKind::Mesh, def_span);
                 self.walk_expr(&m.value);
+                self.define(&m.name, DefKind::Mesh, def_span);
             }
             Statement::Param(p) => {
                 let def_span = p.name_span.unwrap_or(p.span);
                 self.check_shadow(&p.name, DefKind::Param, def_span);
-                self.define(&p.name, DefKind::Param, def_span);
                 self.walk_expr(&p.value);
+                self.define(&p.name, DefKind::Param, def_span);
             }
             Statement::Print(p) => self.walk_expr(&p.value),
             Statement::Play(p) => self.walk_expr(&p.value),
@@ -663,18 +666,6 @@ impl Builder<'_> {
         }
     }
 
-    /// If `value` is a lambda, also key its params by the binding's
-    /// span start so identifier calls can be checked (`let f = |&x| ..`).
-    fn alias_lambda_params(&mut self, pattern: &Pattern, value: &Expression) {
-        if let Expression::Lambda(l) = value {
-            if let Pattern::Identifier { span, .. } = pattern {
-                if let Some(p) = self.analysis.lambda_params.get(&l.id).cloned() {
-                    self.analysis.lambda_params.insert(span.start, p);
-                }
-            }
-        }
-    }
-
     fn walk_lambda(&mut self, l: &Lambda) {
         let mut saw_default = false;
         for arg in &l.args {
@@ -689,21 +680,11 @@ impl Builder<'_> {
                 break;
             }
         }
-        self.analysis.lambda_params.insert(
-            l.id,
-            l.args
-                .iter()
-                .map(|a| (a.name.clone(), a.is_reference))
-                .collect(),
-        );
         self.push_scope(l.span);
         for arg in l.args.clone() {
             let arg_span = arg.name_span.unwrap_or(arg.span);
             self.check_shadow(&arg.name, DefKind::Arg, arg_span);
             self.define_ref(&arg.name, DefKind::Arg, arg_span, arg.is_reference);
-            if arg.is_reference {
-                self.analysis.ref_args.insert(arg.name.clone());
-            }
             if let Some(d) = &arg.default {
                 self.walk_expr(d);
             }
@@ -763,7 +744,7 @@ impl Builder<'_> {
 fn span_or_stmt_span(stmts: &[Statement], fallback: Span) -> Span {
     stmts
         .iter()
-        .map(stmt_span)
+        .map(|s| s.span())
         .filter(|s| s.end > s.start)
         .reduce(|a, b| Span::new(a.start.min(b.start), a.end.max(b.end)))
         .unwrap_or(fallback)

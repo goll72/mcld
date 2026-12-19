@@ -23,6 +23,24 @@ pub enum Pattern {
     List { span: Span, items: Vec<Pattern> },
 }
 
+impl Pattern {
+    /// A display label for symbols: the identifier, or `[a, b]` for list
+    /// patterns (nested lists included). `None` when nothing names a symbol.
+    pub fn label(&self) -> Option<String> {
+        match self {
+            Pattern::Identifier { name, .. } => Some(name.clone()),
+            Pattern::List { items, .. } => {
+                let names: Vec<String> = items.iter().filter_map(|i| i.label()).collect();
+                if names.is_empty() {
+                    None
+                } else {
+                    Some(format!("[{}]", names.join(", ")))
+                }
+            }
+        }
+    }
+}
+
 /// Literal values. Every variant carries the byte span of its literal
 /// text so span computations never have to guess or operand-derive.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +53,10 @@ pub enum Literal {
         value: i64,
     },
     Float {
+        span: Span,
+        value: f64,
+    },
+    Imaginary {
         span: Span,
         value: f64,
     },
@@ -67,6 +89,7 @@ impl Literal {
             Literal::Nil { span }
             | Literal::Int { span, .. }
             | Literal::Float { span, .. }
+            | Literal::Imaginary { span, .. }
             | Literal::String { span, .. }
             | Literal::MultilineString { span, .. }
             | Literal::Direction { span, .. }
@@ -429,6 +452,29 @@ pub enum Statement {
     For(For),
     While(While),
     Expression(Box<Expression>),
+}
+
+impl Statement {
+    /// The byte span covering this statement's whole text. Single total
+    /// function; features must not re-implement it.
+    pub fn span(&self) -> Span {
+        match self {
+            Statement::Import(i) => i.span,
+            Statement::Let(l) => l.span,
+            Statement::Var(v) => v.span,
+            Statement::Mesh(m) => m.span,
+            Statement::Param(p) => p.span,
+            Statement::Print(p) => p.span,
+            Statement::Play(p) => p.span,
+            Statement::Return(r) => r.span,
+            Statement::Dot(d) => d.span,
+            Statement::If(i) => i.span,
+            Statement::For(f) => f.span,
+            Statement::While(w) => w.span,
+            Statement::Break(s) | Statement::Continue(s) => *s,
+            Statement::Expression(e) => e.span(),
+        }
+    }
 }
 
 /// A slide section.

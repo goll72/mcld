@@ -396,6 +396,12 @@ impl<'a> CompletionContext<'a> {
             items.sort_by(|a, b| a.label.cmp(&b.label));
             return items;
         }
+        // Inside an import statement's module path: module names, not
+        // expressions. `import std.` completes stdlib modules and the
+        // `.mcl`/`.mcs` files under the workspace roots.
+        if let Some(range) = self.import_module_range(byte) {
+            return self.import_module_items(range);
+        }
         let prefix = prefix_before(self.doc, byte);
         let mut items = self.member_items();
         items.extend(self.local_items());
@@ -418,6 +424,158 @@ impl<'a> CompletionContext<'a> {
             .into_iter()
             .filter(|i| i.label.starts_with(&prefix))
             .collect()
+    }
+
+    /// The byte range of the module path being typed, when the cursor sits in
+    /// one — right after the `import` keyword of an import statement, on its
+    /// dotted path. `None` anywhere else.
+    /// The byte range of the module path being typed, when the cursor sits in
+    /// one — right after the `import` keyword of an import statement, on its
+    /// dotted path. `None` anywhere else.
+    pub fn import_module_range(&self, byte: usize) -> Option<std::ops::Range<usize>> {
+        // A parsed import statement the cursor is inside.
+        for item in &self.doc.ast.items {
+            let import = match item {
+                crate::ast::AstItem::Import(i) => Some(i),
+                crate::ast::AstItem::Statement(crate::ast::Statement::Import(i)) => Some(i),
+                _ => None,
+            };
+            if let Some(i) = import {
+                if i.span.start <= byte && byte <= i.span.end {
+                    let span = crate::cursor::import_module_span(i);
+                    if byte >= span.start {
+                        return Some(span.start..span.end);
+                    }
+                    return None;
+                }
+            }
+        }
+        // A half-written `import` the parser has not accepted yet: fall back to
+        // the text of the cursor's own line.
+        let (start, end) = self.import_line_range(byte)?;
+        Some(start..end)
+    }
+
+    /// `import` at the start of the cursor's line (text fallback for an
+    /// incomplete statement).
+    fn import_line_range(&self, byte: usize) -> Option<(usize, usize)> {
+        let text = self.doc.text();
+        let line_start = text
+            .get(..byte)
+            .and_then(|s| s.rfind('\n'))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let line_end = text[byte..]
+            .find('\n')
+            .map(|i| byte + i)
+            .unwrap_or(text.len());
+        let line = text.get(line_start..line_end)?;
+        let indent = line.len() - line.trim_start().len();
+        let body = line[indent..].trim_end();
+        let rest = body.strip_prefix("import")?;
+        // Accept empty rest (cursor right after "import") or rest starting with whitespace.
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some((
+            line_start + indent + "import".len(),
+            line_start + indent + body.len(),
+        ))
+    }
+
+    /// Module-name completion items: the stdlib modules plus every `.mcl`/`.mcs`
+    /// file under the workspace roots (or the document's directory when there is
+    /// no workspace), named the way a Monocurl import spells it.
+    pub fn import_module_items(&self, replace: std::ops::Range<usize>) -> Vec<CompletionItem> {
+        let prefix: String = self
+            .doc
+            .text()
+            .get(replace.start..position_to_byte(&self.doc.rope, self.position))
+            .unwrap_or("")
+            .trim_start()
+            .to_string();
+        let edit = |new_text: String| TextEdit {
+            range: byte_range_to_lsp(&self.doc.rope, replace.clone()),
+            new_text,
+        };
+        let stdlib = &self.state.stdlib;
+        let mut out: Vec<CompletionItem> = Vec::new();
+
+        // 1. Stdlib modules: `std.math`, `std.mesh`, …
+        for mi in stdlib.modules_sorted() {
+            out.push(CompletionItem {
+                label: mi.name.to_string(),
+                kind: Some(CompletionItemKind::MODULE),
+                detail: Some("stdlib module".to_string()),
+                documentation: crate::imports::module_docs_from_source(mi.source).map(|d| {
+                    Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: d,
+                    })
+                }),
+                sort_text: Some(format!("1{}", mi.name)),
+                text_edit: Some(CompletionTextEdit::Edit(edit(mi.name.to_string()))),
+                ..Default::default()
+            });
+        }
+
+        // 2. User modules: files under the roots, named relative to the
+        //    document's directory (the way an import spells a sibling module).
+        for (name, path) in self.user_modules() {
+            out.push(CompletionItem {
+                label: name.clone(),
+                kind: Some(CompletionItemKind::MODULE),
+                detail: Some("module".to_string()),
+                documentation: Some(Documentation::String(path.display().to_string())),
+                sort_text: Some(format!("2{name}")),
+                text_edit: Some(CompletionTextEdit::Edit(edit(name))),
+                ..Default::default()
+            });
+        }
+
+        out.sort_by(|a, b| a.label.cmp(&b.label));
+        out.dedup_by(|a, b| a.label == b.label);
+        // Filter by the typed prefix: exact or path-continuing only (`std.ma`
+        // keeps `std.math`, not `std.mesh`).
+        let matches: Vec<CompletionItem> = out
+            .iter()
+            .filter(|i| i.label == prefix || i.label.starts_with(&prefix))
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            out
+        } else {
+            matches
+        }
+    }
+
+    /// Every `.mcl`/`.mcs` module reachable from this document as
+    /// (module name, path): the workspace index when the workspace was scanned,
+    /// otherwise a bounded walk of the document's own directory.
+    fn user_modules(&self) -> Vec<(String, std::path::PathBuf)> {
+        let doc_dir = self.doc.path.parent().map(|p| p.to_path_buf());
+        let mut roots: Vec<std::path::PathBuf> = self.state.workspace.roots();
+        if roots.is_empty() {
+            roots.extend(doc_dir.clone());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let mut candidates: Vec<std::path::PathBuf> = self
+            .state
+            .workspace
+            .entries()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        for root in &roots {
+            candidates.extend(walk_modules(root));
+        }
+        for path in candidates {
+            push_module(&path, &doc_dir, &mut seen, &mut out);
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
+        out
     }
 
     fn local_items(&self) -> Vec<CompletionItem> {
@@ -499,21 +657,11 @@ impl<'a> CompletionContext<'a> {
                 }
                 crate::ast::AstItem::Statement(st) => {
                     let start = match st {
-                        Statement::Let(l) => l.span.start,
-                        Statement::Var(v) => v.span.start,
-                        Statement::Mesh(m) => m.span.start,
-                        Statement::Param(p) => p.span.start,
-                        Statement::Print(p) => p.span.start,
-                        Statement::Play(p) => p.span.start,
-                        Statement::Return(r) => r.span.start,
-                        Statement::Dot(d) => d.span.start,
-                        Statement::If(i) => i.span.start,
-                        Statement::For(f) => f.span.start,
-                        Statement::While(w) => w.span.start,
                         Statement::Expression(_)
                         | Statement::Break(_)
                         | Statement::Continue(_)
                         | Statement::Import(_) => usize::MAX,
+                        _ => st.span().start,
                     };
                     if start != usize::MAX {
                         // First non-import statement: the import goes right
@@ -773,4 +921,74 @@ fn prefix_before(doc: &Document, byte: usize) -> String {
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
     chars.into_iter().rev().collect()
+}
+
+/// A bounded walk of `root` for `.mcl`/`.mcs` files, skipping the same
+/// directories the workspace index skips (VCS dirs, build output, hidden
+/// directories). Used when the workspace scan has not run.
+fn walk_modules(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        if visited >= crate::workspace::MAX_FILES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if path.is_dir() {
+                let skip = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with('.') || crate::workspace::SKIP_DIRS.contains(&n))
+                    .unwrap_or(false);
+                if !skip {
+                    stack.push(path);
+                }
+            } else if visited < crate::workspace::MAX_FILES {
+                visited += 1;
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("mcl") || e.eq_ignore_ascii_case("mcs"))
+                    .unwrap_or(false);
+                if ext {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Name a module file the way a Monocurl import spells it: the path
+/// relative to the document's directory, with `.` separators (`lib/foo.mcl`
+/// → `lib.foo`).
+fn push_module(
+    path: &std::path::Path,
+    doc_dir: &Option<std::path::PathBuf>,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+) {
+    if !seen.insert(path.to_path_buf()) {
+        return;
+    }
+    let Some(dir) = doc_dir else { return };
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return;
+    };
+    let stem = rel.with_extension("");
+    let name = stem
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join(".");
+    if name.is_empty() {
+        return;
+    }
+    out.push((name, path.to_path_buf()));
 }

@@ -137,7 +137,10 @@ pub fn build_semantic_tokens(
         source,
         stdlib,
         analysis,
+        span_map: None,
         raw: Vec::new(),
+        doc_section: None,
+        doc_fence: None,
     };
     builder.visit_syntax(syntax);
     builder.visit_ast(ast);
@@ -156,11 +159,86 @@ pub fn build_semantic_tokens_for_tree(
     build_semantic_tokens(ast, source, stdlib, analysis, &syntax)
 }
 
+/// A fenced Monocurl code block inside a doc comment: the code text plus the
+/// mapping from code-text offsets to document offsets.
+///
+/// The stdlib writes examples as
+/// ```text
+/// ## [example]
+/// ## ```
+/// ## let wave = |x| sin(x * TAU)
+/// ## ```
+/// ```
+/// so the token spans live in the enclosing comment's text.
+#[derive(Default)]
+struct DocCode {
+    /// Concatenated code lines, newline-joined (line *content*, without the
+    /// `##` prefix).
+    text: String,
+    /// (code offset, document offset, byte length) per line.
+    lines: Vec<(usize, usize, usize)>,
+}
+
+impl DocCode {
+    /// One code line: its text plus the ranges that map code offsets back
+    /// to document offsets (the code text is the line's own content, which
+    /// the caller has already isolated from the `##` prefix).
+    fn push_line(&mut self, doc_start: usize, doc_end: usize, text: &str) {
+        if doc_end <= doc_start {
+            return;
+        }
+        let code_start = self.text.len();
+        self.lines
+            .push((code_start, doc_start, doc_end - doc_start));
+        self.text.push_str(text);
+        self.text.push('\n');
+    }
+
+    /// Document offset of a code-text offset.
+    fn map(&self, off: usize) -> Option<usize> {
+        for (code_start, doc_start, len) in &self.lines {
+            if *code_start <= off && off < code_start + len {
+                return Some(doc_start + (off - code_start));
+            }
+        }
+        None
+    }
+
+    /// Map a token span, clamped to the first line it touches: a token that
+    /// spans lines (a multi-line string) must still produce a single-line
+    /// LSP token.
+    fn map_span(&self, span: Span) -> Option<Span> {
+        let start = self.map(span.start)?;
+        let line = self.lines.iter().find(|(code_start, _, len)| {
+            *code_start <= span.start && span.start < code_start + len
+        })?;
+        let end = (start + (span.end - span.start).min(line.2)).min(line.1 + line.2);
+        Some(Span::new(start, end))
+    }
+}
+
+/// `[overview]` / `[description]` / any `[...]` line: the section name it
+/// declares, matching the reference doc format's section lines.
+fn section_title(content: &str) -> Option<String> {
+    let inner = content.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.contains('[') || inner.contains(']') {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
 struct SemanticTokenBuilder<'a> {
     source: &'a str,
     stdlib: &'a StdlibIndex,
     analysis: &'a Analysis,
+    /// Where a span in a *sub*-source (a fenced example block) lands in
+    /// `source`; `None` for the document itself.
+    span_map: Option<&'a dyn Fn(Span) -> Option<Span>>,
     raw: Vec<RawToken>,
+    /// Doc-comment state, carried across the token stream: the section a
+    /// `##` line belongs to, and the fenced example block being collected.
+    doc_section: Option<String>,
+    doc_fence: Option<DocCode>,
 }
 
 /// Token categories (Monocurl-specific), mapped to the shared legend.
@@ -169,6 +247,9 @@ enum Tok {
     Keyword,
     Punct,
     Comment,
+    /// A doc-comment section title (`[overview]`, `[example]`, …), the way
+    /// `@param`-style tags are highlighted in other languages.
+    Decorator,
     Number,
     String,
     Direction,
@@ -187,6 +268,7 @@ impl Tok {
             Tok::Keyword => SemanticTokenType::KEYWORD,
             Tok::Punct => SemanticTokenType::OPERATOR,
             Tok::Comment => SemanticTokenType::COMMENT,
+            Tok::Decorator => SemanticTokenType::DECORATOR,
             Tok::Number => SemanticTokenType::NUMBER,
             Tok::String => SemanticTokenType::STRING,
             Tok::Direction => SemanticTokenType::NUMBER,
@@ -212,16 +294,190 @@ impl SemanticTokenBuilder<'_> {
                 SyntaxTokenKind::Keyword => (Tok::Keyword, 0),
                 SyntaxTokenKind::Punct => (Tok::Punct, 0),
                 SyntaxTokenKind::Comment => {
-                    let mods = if t.text.trim_start().starts_with("##") {
-                        modifiers::DOCUMENTATION
+                    if t.text.trim_start().starts_with("##") {
+                        // A doc comment: highlight its structure (section
+                        // titles, fenced example code) on top of the
+                        // plain comment token.
+                        self.add_doc_comment(t.span, &t.text);
                     } else {
-                        0
-                    };
-                    (Tok::Comment, mods)
+                        self.add(t.span, Tok::Comment, 0);
+                    }
+                    continue;
                 }
             };
             self.add(t.span, tok, mods);
         }
+    }
+
+    /// Doc-comment lines (`## …`) carry structure the plain comment token
+    /// hides: `[section]` titles, and Monocurl code fenced with ``` inside
+    /// `[example]`. Emits the comment token for the parts that are *not*
+    /// structure (overlapping tokens are illegal, so a covered range is
+    /// emitted once, with its own type).
+    fn add_doc_comment(&mut self, span: Span, text: &str) {
+        // Body = everything after the leading run of `#`.
+        let hashes = text.len() - text.trim_start_matches('#').len();
+        let body_start = span.start + hashes;
+        let body = match text.get(hashes..) {
+            Some(b) => b,
+            None => return self.add(span, Tok::Comment, modifiers::DOCUMENTATION),
+        };
+        let ws = body.len() - body.trim_start().len();
+        let content_start = body_start + ws;
+        let content = body.trim_start();
+        let content = content.trim_end();
+        let content_end = content_start + content.len();
+
+        // Inside a fenced block: accumulate the code, emit nothing per line
+        // (the block's tokens come out when the fence closes).
+        if self.doc_fence.is_some() {
+            if let Some(rest) = content.strip_prefix("```") {
+                // The fence may carry a language hint (` ```monocurl `).
+                let _ = rest;
+                let block = self.doc_fence.take().expect("checked above");
+                self.add_comment_gaps(span, &[]);
+                self.add_doc_code_tokens(&block);
+            } else if let Some(code) = &mut self.doc_fence {
+                let line = self
+                    .source
+                    .get(content_start..content_end)
+                    .unwrap_or("")
+                    .to_string();
+                code.push_line(content_start, content_end, &line);
+            }
+            return;
+        }
+
+        // A section title: `[overview]`, `[example]`, any `[...]`.
+        if let Some(name) = section_title(content) {
+            self.doc_section = Some(name);
+            self.add_comment_gaps(span, &[(content_start, content_end)]);
+            self.add(
+                Span::new(content_start, content_end),
+                Tok::Decorator,
+                modifiers::DOCUMENTATION,
+            );
+            return;
+        }
+
+        // Opening a fenced code block (only inside `[example]`, mirroring
+        // the doc format where examples hold Monocurl snippets).
+        if self.doc_section.as_deref() == Some("example") && content.starts_with("```") {
+            self.doc_fence = Some(DocCode::default());
+            self.add_comment_gaps(span, &[]);
+            return;
+        }
+
+        self.add_comment_gaps(span, &[]);
+    }
+
+    /// The comment token for the parts of `span` not covered by
+    /// `covered` (sorted, clipped): overlapping tokens would be illegal.
+    fn add_comment_gaps(&mut self, span: Span, covered: &[(usize, usize)]) {
+        let mut cursor = span.start;
+        for &(start, end) in covered {
+            if end <= cursor || start >= span.end {
+                continue;
+            }
+            let start = start.max(cursor);
+            if start > cursor {
+                self.add(
+                    Span::new(cursor, start),
+                    Tok::Comment,
+                    modifiers::DOCUMENTATION,
+                );
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < span.end {
+            self.add(
+                Span::new(cursor, span.end),
+                Tok::Comment,
+                modifiers::DOCUMENTATION,
+            );
+        }
+    }
+
+    /// Highlight a fenced example block by parsing its contents as
+    /// Monocurl: the same syntax + AST passes the document itself gets,
+    /// with spans mapped back into the document.
+    ///
+    /// Heuristic: example code in doc comments is often a snippet (not a full
+    /// program). First try parsing directly; if that yields syntax errors,
+    /// wrap the code in a minimal slide section and try again — many
+    /// examples are slide bodies.
+    fn add_doc_code_tokens(&mut self, code: &DocCode) {
+        if code.text.trim().is_empty() {
+            return;
+        }
+        let Ok(mut parser) = crate::parse::MonocurlParser::new() else {
+            return;
+        };
+
+        // Try 1: parse the code directly.
+        let tree = parser.parse(&code.text, None);
+        let has_errors = crate::parse::syntax_errors(&ropey::Rope::from_str(&code.text), &tree)
+            .iter()
+            .any(|d| d.severity == Some(async_lsp::lsp_types::DiagnosticSeverity::ERROR));
+
+        // Try 2: if direct parse has errors, wrap in a slide section.
+        // Grammar: slide "name"\n statements (no braces at all)
+        let (final_tree, final_text, wrapped_prefix_len) = if has_errors {
+            let prefix = "slide \"example\"\n";
+            let wrapped = format!("{}{}", prefix, code.text);
+            let wrapped_tree = parser.parse(&wrapped, None);
+            let wrapped_errors =
+                crate::parse::syntax_errors(&ropey::Rope::from_str(&wrapped), &wrapped_tree)
+                    .iter()
+                    .any(|d| d.severity == Some(async_lsp::lsp_types::DiagnosticSeverity::ERROR));
+            if !wrapped_errors {
+                (wrapped_tree, wrapped, prefix.len())
+            } else {
+                (tree, code.text.clone(), 0)
+            }
+        } else {
+            (tree, code.text.clone(), 0)
+        };
+
+        let ast = crate::ast_build::build(&final_tree, &final_text);
+        let imports: Vec<crate::imports::ImportInfo> = Vec::new();
+        let analysis = crate::analysis::analyze(&ast, self.stdlib, &imports);
+        let syntax = crate::parse::syntax_tokens(&final_tree, &final_text);
+        // Borrow the shared parts out first (they are plain references), so
+        // the nested visitor can use the *document's* source for line/char
+        // while reading spans from the block.
+        // If the text was wrapped, we need to adjust the span map to account
+        // for the prefix added to the code.
+        let span_map: Option<&dyn Fn(crate::ast::Span) -> Option<crate::ast::Span>> =
+            if wrapped_prefix_len > 0 {
+                Some(&|s: crate::ast::Span| {
+                    // Map from wrapped coordinates to original code coordinates first
+                    if s.start >= wrapped_prefix_len && s.end >= wrapped_prefix_len {
+                        let adjusted = crate::ast::Span::new(
+                            s.start - wrapped_prefix_len,
+                            s.end - wrapped_prefix_len,
+                        );
+                        code.map_span(adjusted)
+                    } else {
+                        // Token is in the prefix - map to start of code
+                        code.map_span(crate::ast::Span::new(0, 0))
+                    }
+                })
+            } else {
+                Some(&|s| code.map_span(s))
+            };
+        let mut nested = SemanticTokenBuilder {
+            source: self.source,
+            stdlib: self.stdlib,
+            analysis: &analysis,
+            span_map,
+            raw: Vec::new(),
+            doc_section: None,
+            doc_fence: None,
+        };
+        nested.visit_syntax(&syntax);
+        nested.visit_ast(&ast);
+        self.raw.extend(nested.raw);
     }
 
     // -----------------------------------------------------------------------
@@ -405,7 +661,9 @@ impl SemanticTokenBuilder<'_> {
 
     fn visit_literal(&mut self, lit: &Literal) {
         match lit {
-            Literal::Int { .. } | Literal::Float { .. } => self.add(lit.span(), Tok::Number, 0),
+            Literal::Int { .. } | Literal::Float { .. } | Literal::Imaginary { .. } => {
+                self.add(lit.span(), Tok::Number, 0)
+            }
             Literal::String { .. } | Literal::MultilineString { .. } => {
                 self.add(lit.span(), Tok::String, 0)
             }
@@ -534,6 +792,15 @@ impl SemanticTokenBuilder<'_> {
     }
 
     fn add(&mut self, span: Span, tok: Tok, modifiers: u32) {
+        // A sub-source span (fenced example code) first lands in the
+        // document's own coordinates.
+        let span = match self.span_map {
+            Some(map) => match map(span) {
+                Some(mapped) => mapped,
+                None => return,
+            },
+            None => span,
+        };
         if span.end <= span.start || span.start > self.source.len() {
             return;
         }
