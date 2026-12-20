@@ -175,6 +175,7 @@ pub fn resolve(ast: &Ast, byte: usize) -> Option<Hit> {
                 );
             }
         }
+        WalkEvent::CallArg(_) => {}
     });
     best
 }

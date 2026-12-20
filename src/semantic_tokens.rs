@@ -15,8 +15,8 @@
 
 use crate::analysis::{self, Analysis, DefKind};
 use crate::ast::{
-    Ast, AstItem, CallArg, Expression, IdentifierExpr, IdentifierRef, Lambda, LambdaBody, Literal,
-    Pattern, Span, Statement,
+    Ast, AstItem, CallArg, Expression, IdentifierExpr, IdentifierRef, Literal, Pattern, Span,
+    Statement,
 };
 use crate::parse::{self, SyntaxToken, SyntaxTokenKind};
 use crate::semantic_tokens_legend::{self, modifiers};
@@ -485,8 +485,26 @@ impl SemanticTokenBuilder<'_> {
     // -----------------------------------------------------------------------
 
     fn visit_ast(&mut self, ast: &Ast) {
-        for item in &ast.items {
-            self.visit_ast_item(item);
+        crate::ast::walk_events(ast, &mut |ev| self.visit_event(ev));
+    }
+
+    fn visit_event(&mut self, ev: crate::ast::WalkEvent) {
+        match ev {
+            crate::ast::WalkEvent::Item(item) => self.visit_ast_item(item),
+            crate::ast::WalkEvent::Stmt(stmt) => self.visit_statement(stmt),
+            crate::ast::WalkEvent::Expr(expr) => self.visit_expression(expr),
+            crate::ast::WalkEvent::Pattern(pattern) => self.visit_pattern(pattern),
+            crate::ast::WalkEvent::LambdaArg(arg) => {
+                let span = arg.name_span.unwrap_or(arg.span);
+                let mods = if arg.is_reference {
+                    modifiers::READONLY
+                } else {
+                    0
+                };
+                self.add(span, Tok::Parameter, mods);
+            }
+            crate::ast::WalkEvent::CallArg(arg) => self.visit_call_arg(arg),
+            crate::ast::WalkEvent::OperatorName(id) => self.visit_identifier(id),
         }
     }
 
@@ -497,14 +515,11 @@ impl SemanticTokenBuilder<'_> {
                 let span = self.after_keyword(import.span, "import");
                 self.add(span, Tok::String, 0);
             }
-            AstItem::Statement(stmt) => self.visit_statement(stmt),
+            AstItem::Statement(_) => {}
             AstItem::Slide(slide) => {
                 // Slide name as a string literal (keyword comes from the CST pass).
                 if let Some(ns) = slide.name_span {
                     self.add(ns, Tok::String, 0);
-                }
-                for stmt in &slide.statements {
-                    self.visit_statement(stmt);
                 }
             }
         }
@@ -516,14 +531,8 @@ impl SemanticTokenBuilder<'_> {
                 let span = self.after_keyword(i.span, "import");
                 self.add(span, Tok::String, 0);
             }
-            Statement::Let(l) => {
-                self.visit_pattern(&l.name);
-                self.visit_expression(&l.value);
-            }
-            Statement::Var(v) => {
-                self.visit_pattern(&v.name);
-                self.visit_expression(&v.value);
-            }
+            Statement::Let(_) => {}
+            Statement::Var(_) => {}
             Statement::Mesh(m) => {
                 if let Some(ns) = m.name_span {
                     self.add(ns, Tok::Property, modifiers::DECL);
@@ -531,7 +540,6 @@ impl SemanticTokenBuilder<'_> {
                     let span = self.after_keyword(m.span, "mesh");
                     self.add(span, Tok::Property, modifiers::DECL);
                 }
-                self.visit_expression(&m.value);
             }
             Statement::Param(p) => {
                 if let Some(ns) = p.name_span {
@@ -540,39 +548,15 @@ impl SemanticTokenBuilder<'_> {
                     let span = self.after_keyword(p.span, "param");
                     self.add(span, Tok::Property, modifiers::DECL);
                 }
-                self.visit_expression(&p.value);
             }
-            Statement::Print(p) => self.visit_expression(&p.value),
-            Statement::Play(p) => self.visit_expression(&p.value),
-            Statement::Return(r) => self.visit_expression(&r.value),
-            Statement::Dot(d) => self.visit_expression(&d.value),
-            Statement::If(i) => {
-                self.visit_expression(&i.condition);
-                for stmt in &i.then {
-                    self.visit_statement(stmt);
-                }
-                if let Some(es) = &i.else_branch {
-                    for stmt in es {
-                        self.visit_statement(stmt);
-                    }
-                }
+            Statement::Print(_) | Statement::Play(_) | Statement::Return(_) | Statement::Dot(_) => {
             }
-            Statement::For(f) => {
-                self.visit_pattern(&f.pattern);
-                self.visit_expression(&f.iterable);
-                for stmt in &f.body {
-                    self.visit_statement(stmt);
-                }
-            }
-            Statement::While(w) => {
-                self.visit_expression(&w.condition);
-                for stmt in &w.body {
-                    self.visit_statement(stmt);
-                }
-            }
+            Statement::If(_) => {}
+            Statement::For(_) => {}
+            Statement::While(_) => {}
             // `break` / `continue` keywords come from the CST pass.
             Statement::Break(_) | Statement::Continue(_) => {}
-            Statement::Expression(e) => self.visit_expression(e),
+            Statement::Expression(_) => {}
         }
     }
 
@@ -590,11 +574,7 @@ impl SemanticTokenBuilder<'_> {
                     self.add(*span, Tok::Variable, modifiers::DECL | modifiers::READONLY);
                 }
             }
-            Pattern::List { items, .. } => {
-                for item in items {
-                    self.visit_pattern(item);
-                }
-            }
+            Pattern::List { .. } => {}
         }
     }
 
@@ -602,60 +582,21 @@ impl SemanticTokenBuilder<'_> {
         match expr {
             Expression::Literal(lit) => self.visit_literal(lit),
             Expression::Identifier(id) => self.visit_identifier(id),
-            Expression::Lambda(l) => self.visit_lambda(l),
-            Expression::Operator(op) => self.visit_expression(op),
-            Expression::Block(b) => {
-                for stmt in &b.body {
-                    self.visit_statement(stmt);
-                }
-            }
-            Expression::Anim(a) => {
-                for stmt in &a.body {
-                    self.visit_statement(stmt);
-                }
-            }
-            Expression::Binary { lhs, rhs, .. } | Expression::Assignment { lhs, rhs, .. } => {
-                self.visit_expression(lhs);
-                self.visit_expression(rhs);
-            }
-            Expression::Unary { operand, .. } => self.visit_expression(operand),
-            Expression::Call {
-                function,
-                arguments,
-                ..
-            } => {
-                self.visit_expression(function);
-                for arg in arguments {
-                    self.visit_call_arg(arg);
-                }
-            }
-            Expression::OperatorCall {
-                operator,
-                arguments,
-                target,
-            } => {
-                self.visit_expression(operator);
-                for arg in arguments {
-                    self.visit_call_arg(arg);
-                }
-                self.visit_expression(target);
-            }
-            Expression::Subscript { base, index, .. } => {
-                self.visit_expression(base);
-                self.visit_expression(index);
-            }
-            Expression::Access {
-                base,
-                attribute,
-                attribute_span,
-            } => {
-                self.visit_expression(base);
+            Expression::Lambda(_) => {}
+            Expression::Operator(_) => {}
+            Expression::Block(_) => {}
+            Expression::Anim(_) => {}
+            Expression::Binary { .. } | Expression::Assignment { .. } => {}
+            Expression::Unary { .. } => {}
+            Expression::Call { .. } => {}
+            Expression::OperatorCall { .. } => {}
+            Expression::Subscript { .. } => {}
+            Expression::Access { attribute_span, .. } => {
                 if let Some(span) = attribute_span {
-                    let _ = attribute;
                     self.add(*span, Tok::Property, 0);
                 }
             }
-            Expression::Parenthesized { inner, .. } => self.visit_expression(inner),
+            Expression::Parenthesized { .. } => {}
         }
     }
 
@@ -669,17 +610,8 @@ impl SemanticTokenBuilder<'_> {
             }
             Literal::Direction { .. } => self.add(lit.span(), Tok::Direction, 0),
             Literal::Nil { .. } => self.add(lit.span(), Tok::Keyword, 0),
-            Literal::List { items, .. } => {
-                for item in items {
-                    self.visit_expression(item);
-                }
-            }
-            Literal::Map { entries, .. } => {
-                for (k, v) in entries {
-                    self.visit_expression(k);
-                    self.visit_expression(v);
-                }
-            }
+            Literal::List { .. } => {}
+            Literal::Map { .. } => {}
         }
     }
 
@@ -734,29 +666,6 @@ impl SemanticTokenBuilder<'_> {
         self.add(id.span, tok, mods);
     }
 
-    fn visit_lambda(&mut self, l: &Lambda) {
-        for arg in &l.args {
-            let span = arg.name_span.unwrap_or(arg.span);
-            let mods = if arg.is_reference {
-                modifiers::READONLY
-            } else {
-                0
-            };
-            self.add(span, Tok::Parameter, mods);
-            if let Some(d) = &arg.default {
-                self.visit_expression(d);
-            }
-        }
-        match &l.body {
-            LambdaBody::Inline(e) => self.visit_expression(e),
-            LambdaBody::Block(stmts) => {
-                for stmt in stmts {
-                    self.visit_statement(stmt);
-                }
-            }
-        }
-    }
-
     fn visit_call_arg(&mut self, arg: &CallArg) {
         if let Some(label) = &arg.label {
             // Label (e.g. `radius:` in `Circle(radius: 0.5)`).
@@ -766,7 +675,6 @@ impl SemanticTokenBuilder<'_> {
             };
             self.add(label_span, Tok::Label, 0);
         }
-        self.visit_expression(&arg.value);
     }
 
     // -----------------------------------------------------------------------

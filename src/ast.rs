@@ -600,6 +600,7 @@ pub enum WalkEvent<'ast> {
     Expr(&'ast Expression),
     Pattern(&'ast Pattern),
     LambdaArg(&'ast LambdaArg),
+    CallArg(&'ast CallArg),
     /// The `operator` identifier of an `operator { … } target` call: a
     /// distinct token kind, never also a plain identifier use.
     OperatorName(&'ast IdentifierExpr),
@@ -751,6 +752,7 @@ fn walk_expr_children<'ast>(e: &'ast Expression, f: &mut impl FnMut(WalkEvent<'a
         } => {
             walk_expr_children(function, f);
             for a in arguments {
+                f(WalkEvent::CallArg(a));
                 walk_expr_children(&a.value, f);
             }
         }
@@ -765,6 +767,7 @@ fn walk_expr_children<'ast>(e: &'ast Expression, f: &mut impl FnMut(WalkEvent<'a
                 _ => walk_expr_children(operator, f),
             }
             for a in arguments {
+                f(WalkEvent::CallArg(a));
                 walk_expr_children(&a.value, f);
             }
             walk_expr_children(target, f);
