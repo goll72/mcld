@@ -507,130 +507,14 @@ pub struct Ast {
 
 /// Visit every expression in the AST (pre-order), including those nested
 /// in statements, slides, lambdas, blocks, and anims. Replaces the old
-/// allocating `collect_all_exprs`.
+/// allocating `collect_all_exprs`. Built on the generic walk, so the
+/// descent order (and any future fixes) live in one place.
 pub fn for_each_expr(ast: &Ast, f: &mut dyn FnMut(&Expression)) {
-    for item in &ast.items {
-        match item {
-            AstItem::Import(_) => {}
-            AstItem::Statement(st) => for_each_expr_stmt(st, f),
-            AstItem::Slide(s) => {
-                for st in &s.statements {
-                    for_each_expr_stmt(st, f);
-                }
-            }
+    walk_events(ast, &mut |ev| {
+        if let WalkEvent::Expr(e) = ev {
+            f(e);
         }
-    }
-}
-
-fn for_each_expr_stmt(st: &Statement, f: &mut dyn FnMut(&Expression)) {
-    match st {
-        Statement::Expression(e) => for_each_expr_of(e, f),
-        Statement::Let(l) => for_each_expr_of(&l.value, f),
-        Statement::Var(v) => for_each_expr_of(&v.value, f),
-        Statement::Mesh(m) => for_each_expr_of(&m.value, f),
-        Statement::Param(p) => for_each_expr_of(&p.value, f),
-        Statement::Print(p) => for_each_expr_of(&p.value, f),
-        Statement::Play(p) => for_each_expr_of(&p.value, f),
-        Statement::Return(r) => for_each_expr_of(&r.value, f),
-        Statement::Dot(d) => for_each_expr_of(&d.value, f),
-        Statement::If(i) => {
-            for_each_expr_of(&i.condition, f);
-            for s in &i.then {
-                for_each_expr_stmt(s, f);
-            }
-            if let Some(es) = &i.else_branch {
-                for s in es {
-                    for_each_expr_stmt(s, f);
-                }
-            }
-        }
-        Statement::For(fr) => {
-            for_each_expr_of(&fr.iterable, f);
-            for s in &fr.body {
-                for_each_expr_stmt(s, f);
-            }
-        }
-        Statement::While(w) => {
-            for_each_expr_of(&w.condition, f);
-            for s in &w.body {
-                for_each_expr_stmt(s, f);
-            }
-        }
-        Statement::Import(_) | Statement::Break(_) | Statement::Continue(_) => {}
-    }
-}
-
-fn for_each_expr_of(e: &Expression, f: &mut dyn FnMut(&Expression)) {
-    f(e);
-    match e {
-        Expression::Literal(l) => match l {
-            Literal::List { items, .. } => {
-                for i in items {
-                    for_each_expr_of(i, f);
-                }
-            }
-            Literal::Map { entries, .. } => {
-                for (k, v) in entries {
-                    for_each_expr_of(k, f);
-                    for_each_expr_of(v, f);
-                }
-            }
-            _ => {}
-        },
-        Expression::Identifier(_) => {}
-        Expression::Lambda(l) => match &l.body {
-            LambdaBody::Inline(inner) => for_each_expr_of(inner, f),
-            LambdaBody::Block(stmts) => {
-                for s in stmts {
-                    for_each_expr_stmt(s, f);
-                }
-            }
-        },
-        Expression::Operator(b) => for_each_expr_of(b, f),
-        Expression::Block(b) => {
-            for s in &b.body {
-                for_each_expr_stmt(s, f);
-            }
-        }
-        Expression::Anim(a) => {
-            for s in &a.body {
-                for_each_expr_stmt(s, f);
-            }
-        }
-        Expression::Binary { lhs, rhs, .. } | Expression::Assignment { lhs, rhs, .. } => {
-            for_each_expr_of(lhs, f);
-            for_each_expr_of(rhs, f);
-        }
-        Expression::Unary { operand, .. } => for_each_expr_of(operand, f),
-        Expression::Call {
-            function,
-            arguments,
-            ..
-        } => {
-            for_each_expr_of(function, f);
-            for a in arguments {
-                for_each_expr_of(&a.value, f);
-            }
-        }
-        Expression::OperatorCall {
-            operator,
-            arguments,
-            target,
-            ..
-        } => {
-            for_each_expr_of(operator, f);
-            for a in arguments {
-                for_each_expr_of(&a.value, f);
-            }
-            for_each_expr_of(target, f);
-        }
-        Expression::Subscript { base, index, .. } => {
-            for_each_expr_of(base, f);
-            for_each_expr_of(index, f);
-        }
-        Expression::Access { base, .. } => for_each_expr_of(base, f),
-        Expression::Parenthesized { inner, .. } => for_each_expr_of(inner, f),
-    }
+    })
 }
 
 /// Strip `Parenthesized` layers (borrowed).
@@ -700,5 +584,196 @@ pub fn value_lambda(value: &Expression) -> Option<&Lambda> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic AST walk
+// ---------------------------------------------------------------------------
+
+/// One pre-order event from the generic walk. Features that used to
+/// hand-roll their own descent subscribe to these instead.
+#[derive(Debug, Clone, Copy)]
+pub enum WalkEvent<'ast> {
+    Item(&'ast AstItem),
+    Stmt(&'ast Statement),
+    Expr(&'ast Expression),
+    Pattern(&'ast Pattern),
+    LambdaArg(&'ast LambdaArg),
+    /// The `operator` identifier of an `operator { … } target` call: a
+    /// distinct token kind, never also a plain identifier use.
+    OperatorName(&'ast IdentifierExpr),
+}
+
+/// Walk the whole AST pre-order, emitting one event per node before its
+/// children, in a fixed order (bindings' patterns before values, lambda
+/// args before bodies, call functions before arguments). The descent
+/// order mirrors the old hand-rolled walks so occurrence order stays
+/// stable for features that collect sequences.
+pub fn walk_events<'ast>(ast: &'ast Ast, mut f: impl FnMut(WalkEvent<'ast>)) {
+    for item in &ast.items {
+        f(WalkEvent::Item(item));
+        if let AstItem::Statement(st) = item {
+            f(WalkEvent::Stmt(st));
+        }
+        walk_item_children(item, &mut f);
+    }
+}
+
+fn walk_item_children<'ast>(item: &'ast AstItem, f: &mut impl FnMut(WalkEvent<'ast>)) {
+    match item {
+        AstItem::Import(_) => {}
+        AstItem::Statement(st) => walk_stmt_children(st, f),
+        AstItem::Slide(s) => {
+            for st in &s.statements {
+                f(WalkEvent::Stmt(st));
+                walk_stmt_children(st, f);
+            }
+        }
+    }
+}
+
+fn walk_stmt_children<'ast>(st: &'ast Statement, f: &mut impl FnMut(WalkEvent<'ast>)) {
+    match st {
+        Statement::Import(_) | Statement::Break(_) | Statement::Continue(_) => {}
+        Statement::Let(l) => {
+            walk_pattern_children(&l.name, f);
+            walk_expr_children(&l.value, f);
+        }
+        Statement::Var(v) => {
+            walk_pattern_children(&v.name, f);
+            walk_expr_children(&v.value, f);
+        }
+        Statement::Mesh(m) => walk_expr_children(&m.value, f),
+        Statement::Param(p) => walk_expr_children(&p.value, f),
+        Statement::Print(p) => walk_expr_children(&p.value, f),
+        Statement::Play(p) => walk_expr_children(&p.value, f),
+        Statement::Return(r) => walk_expr_children(&r.value, f),
+        Statement::Dot(d) => walk_expr_children(&d.value, f),
+        Statement::Expression(e) => walk_expr_children(e, f),
+        Statement::If(i) => {
+            walk_expr_children(&i.condition, f);
+            for s in &i.then {
+                f(WalkEvent::Stmt(s));
+                walk_stmt_children(s, f);
+            }
+            if let Some(es) = &i.else_branch {
+                for s in es {
+                    f(WalkEvent::Stmt(s));
+                    walk_stmt_children(s, f);
+                }
+            }
+        }
+        Statement::For(fr) => {
+            walk_pattern_children(&fr.pattern, f);
+            walk_expr_children(&fr.iterable, f);
+            for s in &fr.body {
+                f(WalkEvent::Stmt(s));
+                walk_stmt_children(s, f);
+            }
+        }
+        Statement::While(w) => {
+            walk_expr_children(&w.condition, f);
+            for s in &w.body {
+                f(WalkEvent::Stmt(s));
+                walk_stmt_children(s, f);
+            }
+        }
+    }
+}
+
+fn walk_pattern_children<'ast>(p: &'ast Pattern, f: &mut impl FnMut(WalkEvent<'ast>)) {
+    f(WalkEvent::Pattern(p));
+    if let Pattern::List { items, .. } = p {
+        for item in items {
+            walk_pattern_children(item, f);
+        }
+    }
+}
+
+fn walk_expr_children<'ast>(e: &'ast Expression, f: &mut impl FnMut(WalkEvent<'ast>)) {
+    f(WalkEvent::Expr(e));
+    match e {
+        Expression::Literal(l) => match l {
+            Literal::List { items, .. } => {
+                for i in items {
+                    walk_expr_children(i, f);
+                }
+            }
+            Literal::Map { entries, .. } => {
+                for (k, v) in entries {
+                    walk_expr_children(k, f);
+                    walk_expr_children(v, f);
+                }
+            }
+            _ => {}
+        },
+        Expression::Identifier(_) => {}
+        Expression::Lambda(l) => {
+            for a in &l.args {
+                f(WalkEvent::LambdaArg(a));
+                if let Some(d) = &a.default {
+                    walk_expr_children(d, f);
+                }
+            }
+            match &l.body {
+                LambdaBody::Inline(inner) => walk_expr_children(inner, f),
+                LambdaBody::Block(stmts) => {
+                    for s in stmts {
+                        f(WalkEvent::Stmt(s));
+                        walk_stmt_children(s, f);
+                    }
+                }
+            }
+        }
+        Expression::Operator(inner) => walk_expr_children(inner, f),
+        Expression::Block(b) => {
+            for s in &b.body {
+                f(WalkEvent::Stmt(s));
+                walk_stmt_children(s, f);
+            }
+        }
+        Expression::Anim(a) => {
+            for s in &a.body {
+                f(WalkEvent::Stmt(s));
+                walk_stmt_children(s, f);
+            }
+        }
+        Expression::Binary { lhs, rhs, .. } | Expression::Assignment { lhs, rhs, .. } => {
+            walk_expr_children(lhs, f);
+            walk_expr_children(rhs, f);
+        }
+        Expression::Unary { operand, .. } => walk_expr_children(operand, f),
+        Expression::Call {
+            function,
+            arguments,
+            ..
+        } => {
+            walk_expr_children(function, f);
+            for a in arguments {
+                walk_expr_children(&a.value, f);
+            }
+        }
+        Expression::OperatorCall {
+            operator,
+            arguments,
+            target,
+            ..
+        } => {
+            match operator.as_ref() {
+                Expression::Identifier(id) => f(WalkEvent::OperatorName(id)),
+                _ => walk_expr_children(operator, f),
+            }
+            for a in arguments {
+                walk_expr_children(&a.value, f);
+            }
+            walk_expr_children(target, f);
+        }
+        Expression::Subscript { base, index, .. } => {
+            walk_expr_children(base, f);
+            walk_expr_children(index, f);
+        }
+        Expression::Access { base, .. } => walk_expr_children(base, f),
+        Expression::Parenthesized { inner, .. } => walk_expr_children(inner, f),
     }
 }

@@ -355,10 +355,9 @@ pub fn occurrences(
     let hit = cursor::resolve(&doc.ast, byte)?;
 
     // Find the use in the analysis that matches the hit's span to get its def_idx
-    let hit_use = analysis
-        .uses()
-        .iter()
-        .find(|u| u.span.start == hit.span.start && u.span.end == hit.span.end);
+    let hit_use = analysis.uses().iter().find(|u| {
+        u.span.start == hit.span.start && u.span.end == hit.span.end && u.name == hit.name
+    });
     let def_idx = hit_use.and_then(|u| u.def_idx);
 
     let mut spans: Vec<crate::ast::Span> = Vec::new();

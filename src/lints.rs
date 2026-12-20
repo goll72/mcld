@@ -2,6 +2,7 @@
 
 use std::ops::Range as StdRange;
 use std::path::Path;
+use std::sync::Arc;
 
 use async_lsp::lsp_types::{Diagnostic, DiagnosticSeverity};
 
@@ -64,9 +65,9 @@ pub fn compute(
         }
     }
     if changed {
-        analysis = analysis::analyze(&doc.ast, stdlib, &imports);
+        analysis = Arc::new(analysis::analyze(&doc.ast, stdlib, &imports));
         // Store it back so subsequent handlers on this version reuse it.
-        doc.set_analysis(imports, analysis.clone());
+        doc.set_analysis(imports, Arc::clone(&analysis));
     }
 
     // Scoped-walk diagnostics (param shadowing, arg ordering, captures)

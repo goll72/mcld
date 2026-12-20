@@ -66,7 +66,7 @@ struct AnalysisEntry {
     version: i32,
     /// `None` = derived from the AST's own imports.
     imports: Option<Vec<String>>,
-    analysis: analysis::Analysis,
+    analysis: Arc<analysis::Analysis>,
 }
 
 impl Document {
@@ -104,7 +104,7 @@ impl Document {
     /// Scoped analysis for the current version, derived from the AST's
     /// own imports. Computed once per version and cached behind an
     /// ArcSwap for lock-free reads.
-    pub fn analysis(&self, stdlib: &StdlibIndex) -> analysis::Analysis {
+    pub fn analysis(&self, stdlib: &StdlibIndex) -> Arc<analysis::Analysis> {
         let imports = self.imports(stdlib);
         self.analysis_with_modules(stdlib, imports)
     }
@@ -122,20 +122,20 @@ impl Document {
         &self,
         stdlib: &StdlibIndex,
         imported: Vec<crate::imports::ImportInfo>,
-    ) -> analysis::Analysis {
+    ) -> Arc<analysis::Analysis> {
         let key: Vec<String> = imported.iter().map(|i| i.module.clone()).collect();
         let cached = self.analysis_cache.load();
         if let Some(entry) = cached
             .iter()
             .find(|e| e.version == self.version && e.imports.as_deref() == Some(key.as_slice()))
         {
-            return entry.analysis.clone();
+            return Arc::clone(&entry.analysis);
         }
-        let a = analysis::analyze(&self.ast, stdlib, &imported);
+        let a = Arc::new(analysis::analyze(&self.ast, stdlib, &imported));
         let entry = Arc::new(AnalysisEntry {
             version: self.version,
             imports: Some(key),
-            analysis: a.clone(),
+            analysis: Arc::clone(&a),
         });
         let mut next = Vec::with_capacity(2);
         next.push(entry);
@@ -146,7 +146,11 @@ impl Document {
 
     /// Store a freshly computed analysis for the current version (used by
     /// the auto-import pass in `lints` so request handlers reuse it).
-    pub fn set_analysis(&self, imported: Vec<crate::imports::ImportInfo>, a: analysis::Analysis) {
+    pub fn set_analysis(
+        &self,
+        imported: Vec<crate::imports::ImportInfo>,
+        a: Arc<analysis::Analysis>,
+    ) {
         let key: Vec<String> = imported.iter().map(|i| i.module.clone()).collect();
         let entry = Arc::new(AnalysisEntry {
             version: self.version,

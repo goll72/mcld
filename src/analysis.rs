@@ -84,6 +84,9 @@ pub struct Scope {
 #[derive(Debug, Clone, Default)]
 pub struct Analysis {
     scopes: Vec<Scope>,
+    /// Scope indices sorted by span start, for `scope_at` containment
+    /// queries (built once per analysis).
+    scope_order: Vec<usize>,
     definitions: Vec<Definition>,
     uses: Vec<Use>,
     stdlib_names: HashSet<String>,
@@ -111,9 +114,14 @@ impl Analysis {
 
     /// Deepest scope whose region contains `byte`.
     pub fn scope_at(&self, byte: usize) -> Option<usize> {
+        // Only scopes that begin before the query byte can contain it.
+        let prefix = self
+            .scope_order
+            .partition_point(|&i| self.scopes[i].span.start <= byte);
         let mut best: Option<usize> = None;
         let mut best_len: Option<usize> = None;
-        for (i, s) in self.scopes.iter().enumerate() {
+        for &i in &self.scope_order[..prefix] {
+            let s = &self.scopes[i];
             if s.span.start <= byte && byte <= s.span.end {
                 let len = s.span.end.saturating_sub(s.span.start);
                 if best_len.is_none_or(|bl| len < bl) {
@@ -326,7 +334,18 @@ pub fn analyze(
     b.push_scope(file_span);
     b.walk_items(&ast.items);
     b.pop_scope();
+    b.analysis.finalize_scopes();
     b.analysis
+}
+
+impl Analysis {
+    /// Sort scope indices by span start once; `scope_at` then only scans the
+    /// scopes that begin before the query byte instead of all scopes.
+    fn finalize_scopes(&mut self) {
+        let mut order: Vec<usize> = (0..self.scopes.len()).collect();
+        order.sort_by_key(|&i| self.scopes[i].span.start);
+        self.scope_order = order;
+    }
 }
 impl Builder<'_> {
     fn next_seq(&mut self) -> usize {
