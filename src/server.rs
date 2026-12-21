@@ -35,7 +35,8 @@ fn semantic_tokens_for<'a>(st: &'a State, doc: &'a Document) -> Vec<lsp_types::S
         imported_modules = analysis.imported_modules().len(),
         "token inputs"
     );
-    let syntax = crate::parse::syntax_tokens(&doc.tree, &doc.text());
+    let text = doc.text();
+    let syntax = crate::parse::syntax_tokens(&doc.tree, &text);
     tracing::debug!(
         syntax_tokens = syntax.len(),
         syntax_keywords = syntax
@@ -48,13 +49,7 @@ fn semantic_tokens_for<'a>(st: &'a State, doc: &'a Document) -> Vec<lsp_types::S
             .count(),
         "cst syntax pass"
     );
-    crate::semantic_tokens::build_semantic_tokens(
-        &doc.ast,
-        &doc.text(),
-        &st.stdlib,
-        &analysis,
-        &syntax,
-    )
+    crate::semantic_tokens::build_semantic_tokens(&doc.ast, &text, &st.stdlib, &analysis, &syntax)
 }
 
 impl Backend {
@@ -232,7 +227,6 @@ impl LanguageServer for Backend {
         // the first edit. See `crate::state::Docs`.
         let path = crate::parse::document_path(&url);
         let document = Document::new(url.clone(), path, &text);
-        log_document_state(&document, "at-open");
         docs.insert(url.clone(), document);
         tokio::spawn(async move {
             let st = state.read().await;
@@ -240,7 +234,6 @@ impl LanguageServer for Backend {
                 return;
             };
             let doc = shared.read().await;
-            log_document_state(&doc, "open-handler");
             let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
             tracing::debug!(
                 uri = %url,
@@ -331,7 +324,6 @@ impl LanguageServer for Backend {
                 doc_version_after = doc.version,
                 "reparsed"
             );
-            log_document_state(&doc, "after-change");
             let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
             tracing::debug!(
                 uri = %url,
@@ -602,7 +594,6 @@ impl LanguageServer for Backend {
             };
             let doc = shared.read().await;
             tracing::debug!(uri = %uri, doc_version = doc.version, "semanticTokens/full: document known");
-            log_document_state(&doc, "tokens-full");
             let tokens = semantic_tokens_for(&st, &doc);
             tracing::debug!(
                 uri = %uri,
@@ -610,7 +601,6 @@ impl LanguageServer for Backend {
                 tokens = tokens.len(),
                 "semanticTokens/full result"
             );
-            log_tokens(&tokens, "full");
             Ok(Some(lsp_types::SemanticTokensResult::Tokens(
                 lsp_types::SemanticTokens {
                     result_id: None,
@@ -655,7 +645,6 @@ impl LanguageServer for Backend {
                 kept = filtered.len(),
                 "semanticTokens/range result"
             );
-            log_tokens(&filtered, "range");
             Ok(Some(lsp_types::SemanticTokensRangeResult::Tokens(
                 lsp_types::SemanticTokens {
                     result_id: None,
@@ -775,115 +764,4 @@ impl LanguageServer for Backend {
             )))
         })
     }
-}
-
-// ---------------------------------------------------------------------------
-// Debug instrumentation (`--debug`): state of a document at a point in time.
-// Everything here is `debug`-level, so it costs nothing without the flag.
-// ---------------------------------------------------------------------------
-
-/// Log the pieces of document state a feature request depends on: the
-/// internal reparse version, the AST shape, the CST-derived comment list
-/// and the text length. A semantic-tokens bug that only shows up before
-/// the first edit is visible as the difference between the `at-open` and
-/// `after-change` lines.
-fn log_document_state(doc: &Document, phase: &str) {
-    // Cheap census: AST items by kind and the statement mix. The analysis
-    // census is logged separately (see `log_analysis_state`), because it
-    // needs the stdlib index.
-    let mut items = 0usize;
-    let mut imports = 0usize;
-    let mut slides = 0usize;
-    let mut stmts = 0usize;
-    let mut plays = 0usize;
-    let mut prints = 0usize;
-    for item in &doc.ast.items {
-        items += 1;
-        match item {
-            crate::ast::AstItem::Import(_) => imports += 1,
-            crate::ast::AstItem::Slide(s) => {
-                slides += 1;
-                for st in &s.statements {
-                    stmts += 1;
-                    count_stmt(st, &mut plays, &mut prints);
-                }
-            }
-            crate::ast::AstItem::Statement(st) => {
-                stmts += 1;
-                count_stmt(st, &mut plays, &mut prints);
-            }
-        }
-    }
-    tracing::debug!(
-        phase,
-        uri = %doc.url,
-        doc_version = doc.version,
-        bytes = doc.text().len(),
-        ast_items = items,
-        imports,
-        slides,
-        stmts,
-        plays,
-        prints,
-        comments = doc.comments.len(),
-        doc_comments = doc.comments.iter().filter(|c| c.is_doc).count(),
-        cache_hits = doc.cache_stats().hits,
-        cache_misses = doc.cache_stats().misses,
-        "document state"
-    );
-}
-
-fn count_stmt(st: &crate::ast::Statement, plays: &mut usize, prints: &mut usize) {
-    match st {
-        crate::ast::Statement::Play(_) => *plays += 1,
-        crate::ast::Statement::Print(_) => *prints += 1,
-        _ => {}
-    }
-}
-
-/// Analysis census: definitions, uses and the resolved imports. Request
-/// handlers call this so the log shows what the reply was computed from.
-#[allow(dead_code)] // used by the --debug instrumentation //
-fn log_analysis_state(doc: &Document, stdlib: &StdlibIndex, phase: &str) {
-    let analysis = doc.analysis(stdlib);
-    let imports = doc.imports(stdlib);
-    tracing::debug!(
-        phase,
-        doc_version = doc.version,
-        definitions = analysis.definitions().len(),
-        uses = analysis.uses().len(),
-        imported_modules = analysis.imported_modules().len(),
-        import_files = imports.iter().filter(|i| i.path.is_some()).count(),
-        "analysis state"
-    );
-}
-
-/// Token census by legend type index, plus the first tokens of the stream
-/// (enough to see which token types land where).
-fn log_tokens(tokens: &[async_lsp::lsp_types::SemanticToken], kind: &str) {
-    let mut by_type = std::collections::BTreeMap::<u32, usize>::new();
-    for t in tokens {
-        *by_type.entry(t.token_type).or_default() += 1;
-    }
-    let histogram: String = by_type
-        .iter()
-        .map(|(k, v)| format!("{k}:{v}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    // Absolute positions of the first few tokens (delta-decoded), so a
-    // "tokens only appear after line 1" problem is obvious.
-    let positions = crate::semantic_tokens::token_positions(tokens);
-    let head: String = positions
-        .iter()
-        .take(12)
-        .map(|(l, c, len)| format!("({l},{c},{len})"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    tracing::debug!(
-        kind,
-        count = tokens.len(),
-        histogram,
-        head = %head,
-        "semantic token census"
-    );
 }

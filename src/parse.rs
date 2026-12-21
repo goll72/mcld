@@ -87,30 +87,34 @@ fn adjust_range_for_newlines(
     rope: &Rope,
     mut range: std::ops::Range<usize>,
 ) -> std::ops::Range<usize> {
-    let text = rope.to_string();
-    // Skip leading whitespace
+    // Walk chars from the slice bounds instead of materializing the whole
+    // document (`rope.to_string()`) and indexing by `chars().nth(byte)`.
     while range.start < range.end {
-        if let Some(c) = text.chars().nth(range.start) {
-            if c.is_whitespace() {
-                range.start += c.len_utf8();
-            } else {
-                break;
-            }
-        } else {
+        let Ok(char_idx) = rope.try_byte_to_char(range.start) else {
+            break;
+        };
+        let Some(c) = rope.get_char(char_idx) else {
+            break;
+        };
+        if !c.is_whitespace() {
             break;
         }
+        range.start += c.len_utf8();
     }
-    // Skip trailing whitespace
     while range.end > range.start {
-        if let Some(c) = text.chars().nth(range.end - 1) {
-            if c.is_whitespace() {
-                range.end -= c.len_utf8();
-            } else {
-                break;
-            }
-        } else {
+        let Ok(char_idx) = rope.try_byte_to_char(range.end) else {
+            break;
+        };
+        if char_idx == 0 {
             break;
         }
+        let Some(c) = rope.get_char(char_idx - 1) else {
+            break;
+        };
+        if !c.is_whitespace() {
+            break;
+        }
+        range.end -= c.len_utf8();
     }
     range
 }

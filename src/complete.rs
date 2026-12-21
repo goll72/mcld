@@ -589,7 +589,14 @@ impl<'a> CompletionContext<'a> {
                 // Lambda-bound names are functions: offer them as such with
                 // their signature as detail, like stdlib functions.
                 let (kind, detail) = match &d.signature {
-                    Some(sig) => (CompletionItemKind::FUNCTION, sig.clone()),
+                    Some(sig) => (
+                        if d.is_operator {
+                            CompletionItemKind::OPERATOR
+                        } else {
+                            CompletionItemKind::FUNCTION
+                        },
+                        sig.clone(),
+                    ),
                     None => (
                         match d.kind {
                             crate::analysis::DefKind::Let => CompletionItemKind::VARIABLE,
@@ -786,6 +793,19 @@ fn stdlib_item(
     let kind = completion_kind(sym);
     let detail = if sym.signature.is_empty() {
         None
+    } else if sym.is_operator && !sym.params.is_empty() {
+        // Operator calls put the target expression after the braces:
+        // `op{x, y} foo` for `let op = operator |target, x, y| ...`.
+        let rest: Vec<String> = sym
+            .params
+            .iter()
+            .skip(1)
+            .map(|p| match &p.default {
+                Some(d) => format!("{} = {d}", p.name),
+                None => p.name.clone(),
+            })
+            .collect();
+        Some(format!("{}{{{}}} foo", sym.name, rest.join(", ")))
     } else {
         Some(format!("{}{}", sym.name, sym.signature))
     };

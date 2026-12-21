@@ -186,6 +186,47 @@ fn completion_operators_from_index() {
     assert!(labels.contains(&"shift"), "shift: {labels:?}");
 }
 
+/// Operator completion detail shows call syntax: the target is the trailing
+/// operand after the braces, not a parenthesized first parameter.
+#[test]
+fn completion_operator_signature_moves_target_after_braces() {
+    let src = "import std.mesh\nlet c = cent\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    let byte = src.find("cent").unwrap() + 4;
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let state = make_state(stdlib);
+    let ctx = complete::CompletionContext::new(&state, &doc, pos);
+    let items = ctx.provide();
+    let center = items
+        .iter()
+        .find(|i| i.label == "center")
+        .expect("center item");
+    assert_eq!(
+        center.detail.as_deref(),
+        Some("center{center, filter = nil} foo")
+    );
+}
+
+/// A user-defined operator gets the same call syntax in its local
+/// completion detail: `let op = operator |target, x, y|` → `op{x, y} foo`.
+#[test]
+fn completion_local_operator_signature_moves_target_after_braces() {
+    let src = "let op = operator |target, x, y| [target, x, y]\nprint o\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    let byte = src.find("print o").unwrap() + "print o".len();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let state = make_state(stdlib);
+    let ctx = complete::CompletionContext::new(&state, &doc, pos);
+    let items = ctx.provide();
+    let op = items.iter().find(|i| i.label == "op").expect("local op");
+    assert_eq!(op.kind, Some(CompletionItemKind::OPERATOR));
+    assert_eq!(op.detail.as_deref(), Some("op{x, y} foo"));
+}
+
 /// `1r` direction suffixes are still offered (gated on a leading digit) but
 /// bare `r` is not a symbol any more.
 #[test]

@@ -124,6 +124,7 @@ pub enum BinaryOp {
     Add,
     Subtract,
     Multiply,
+    Divide,
     IntegerDivide,
     Power,
     Eq,
@@ -237,6 +238,9 @@ pub enum Expression {
         operator: Box<Expression>,
         arguments: Vec<CallArg>,
         target: Box<Expression>,
+        /// Spans of the `{` and `}` delimiters, when present in the CST.
+        open_brace_span: Option<Span>,
+        close_brace_span: Option<Span>,
     },
     Subscript {
         base: Box<Expression>,
@@ -302,6 +306,7 @@ impl Expression {
                 operator,
                 arguments,
                 target,
+                ..
             } => {
                 let start = operator.span().start;
                 let end = arguments
@@ -484,6 +489,10 @@ pub struct Slide {
     pub name: String,
     /// Span of just the name string literal, for navigation/highlighting.
     pub name_span: Option<Span>,
+    /// Span of the slide header: the `slide` keyword through the optional
+    /// name (for anonymous slides, just the keyword). Hover/goto treat the
+    /// whole header as the target so anonymous slides work too.
+    pub header_span: Span,
     pub statements: Vec<Statement>,
 }
 
@@ -573,6 +582,31 @@ pub fn lambda_signature(l: &Lambda) -> String {
         })
         .collect();
     format!("|{}|", parts.join(", "))
+}
+
+/// Render the call syntax of an operator binding: the first lambda
+/// parameter is the implicit trailing target, so it appears after the
+/// braces as `foo` while the remaining parameters fill the braces —
+/// `op{x, y = 1} foo` for `let op = operator |target, x, y = 1| ...`.
+pub fn operator_call_signature(name: &str, l: &Lambda) -> String {
+    let parts: Vec<String> = l
+        .args
+        .iter()
+        .skip(1)
+        .map(|a| {
+            let mut s = if a.is_reference {
+                format!("&{}", a.name)
+            } else {
+                a.name.clone()
+            };
+            if let Some(d) = &a.default {
+                s.push_str(" = ");
+                s.push_str(&literal_default_text(d));
+            }
+            s
+        })
+        .collect();
+    format!("{name}{{{}}} foo", parts.join(", "))
 }
 
 /// The lambda behind a binding value, through the `operator` wrapper.

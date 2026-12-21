@@ -59,6 +59,9 @@ pub struct CallAt<'a> {
     pub active: Option<usize>,
     /// The target of an operator call (`shift{…} target`).
     pub target: Option<&'a Expression>,
+    /// Spans of the `{` and `}` delimiters of an operator call.
+    pub open_brace_span: Option<Span>,
+    pub close_brace_span: Option<Span>,
 }
 
 /// The module path of an import statement, as its own token: the span of
@@ -80,10 +83,9 @@ pub fn resolve(ast: &Ast, byte: usize) -> Option<Hit> {
             }
         }
         WalkEvent::Item(AstItem::Slide(s)) => {
-            if let Some(ns) = s.name_span {
-                if ns.start <= byte && byte < ns.end {
-                    offer(&mut best, s.name.clone(), ns, HitKind::Slide, None);
-                }
+            let header = s.header_span;
+            if header.start <= byte && byte < header.end {
+                offer(&mut best, s.name.clone(), header, HitKind::Slide, None);
             }
         }
         WalkEvent::Item(_) => {}
@@ -240,6 +242,8 @@ pub fn innermost_call<'a>(ast: &'a Ast, byte: usize) -> Option<CallAt<'a>> {
                                     arguments,
                                     active: arg_at(arguments, byte),
                                     target: None,
+                                    open_brace_span: None,
+                                    close_brace_span: None,
                                 },
                             ));
                         }
@@ -249,6 +253,8 @@ pub fn innermost_call<'a>(ast: &'a Ast, byte: usize) -> Option<CallAt<'a>> {
                     operator,
                     arguments,
                     target,
+                    open_brace_span,
+                    close_brace_span,
                 } => {
                     let span = e.span();
                     if span.start <= byte && byte < span.end {
@@ -261,6 +267,8 @@ pub fn innermost_call<'a>(ast: &'a Ast, byte: usize) -> Option<CallAt<'a>> {
                                     arguments,
                                     active: arg_at(arguments, byte),
                                     target: Some(target),
+                                    open_brace_span: *open_brace_span,
+                                    close_brace_span: *close_brace_span,
                                 },
                             ));
                         }
@@ -308,6 +316,8 @@ pub fn call_for_callee<'a>(ast: &'a Ast, span: Span) -> Option<CallAt<'a>> {
                                 arguments,
                                 active: arg_at(arguments, span.start),
                                 target: None,
+                                open_brace_span: None,
+                                close_brace_span: None,
                             },
                         ));
                     }
@@ -316,6 +326,8 @@ pub fn call_for_callee<'a>(ast: &'a Ast, span: Span) -> Option<CallAt<'a>> {
                     operator,
                     arguments,
                     target,
+                    open_brace_span,
+                    close_brace_span,
                 } => {
                     if !callee_matches(operator, span) {
                         return;
@@ -330,6 +342,8 @@ pub fn call_for_callee<'a>(ast: &'a Ast, span: Span) -> Option<CallAt<'a>> {
                                 arguments,
                                 active: arg_at(arguments, span.start),
                                 target: Some(target),
+                                open_brace_span: *open_brace_span,
+                                close_brace_span: *close_brace_span,
                             },
                         ));
                     }

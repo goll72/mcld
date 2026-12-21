@@ -48,22 +48,84 @@ fn hover_operator_call() {
 }
 
 #[test]
-fn hover_operator_call_argument_highlight() {
-    // Hover should highlight the current argument
+fn hover_operator_call_braces_show_help() {
+    // The call hover belongs to the operator name and the braces only.
     let src = "import std.mesh\nlet c = center { x: 1, y: 2 }\n";
     let doc = doc_for(src);
     let stdlib = StdlibIndex::build();
     let src = doc.text();
-    // Hover inside the "y: 2" argument
-    let byte = src.find("y: 2").unwrap() + 1; // on 'y'
-    let pos = byte_offset_to_position(&doc.rope, byte);
-    let h = hover::hover(&stdlib, &doc, pos).expect("hover expected");
+    for needle in ["{", "}"] {
+        let byte = src.find(needle).unwrap();
+        let pos = byte_offset_to_position(&doc.rope, byte);
+        let h = hover::hover(&stdlib, &doc, pos).expect("hover expected");
+        let text = match h.contents {
+            async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+            _ => panic!("expected markup"),
+        };
+        assert!(text.contains("center"), "{needle}: {text}");
+        assert!(text.to_lowercase().contains("operator"), "{needle}: {text}");
+    }
+}
+
+#[test]
+fn hover_operator_call_args_and_target_no_call_fallback() {
+    // Cursor on an argument or the target with no hover of its own must NOT
+    // fall back to the enclosing operator call's documentation.
+    let src = "import std.mesh\nlet c = center { x: 1 } 5\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    for needle in ["1", "5"] {
+        let byte = src.rfind(needle).unwrap();
+        let pos = byte_offset_to_position(&doc.rope, byte);
+        assert!(
+            hover::hover(&stdlib, &doc, pos).is_none(),
+            "{needle}: no hover expected, got {:?}",
+            hover::hover(&stdlib, &doc, pos).map(|h| h.contents)
+        );
+    }
+}
+
+#[test]
+fn hover_slide_header_including_anonymous() {
+    let src = "import std.mesh\nslide \"First\"\n  let a = 1\nslide\n  let b = 2\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+
+    let hover_text = |needle: &str| -> (String, async_lsp::lsp_types::Range) {
+        let byte = src.find(needle).unwrap();
+        let pos = byte_offset_to_position(&doc.rope, byte);
+        let h = hover::hover(&stdlib, &doc, pos).expect("slide hover expected");
+        let text = match h.contents {
+            async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+            _ => panic!("expected markup"),
+        };
+        (text, h.range.expect("range"))
+    };
+
+    let (text, range) = hover_text("slide \"First\"");
+    assert!(text.contains("First"), "{text}");
+    assert!(text.contains("1/2"), "{text}");
+    assert_eq!(range.start.line, 1);
+    assert_eq!(range.start.character, 0);
+    assert_eq!(range.end.character, "slide \"First\"".len() as u32);
+
+    // Hovering the keyword of an anonymous slide works too, and covers the
+    // `slide` keyword as the whole header.
+    let anon_byte = src.find("\nslide\n").unwrap() + 1;
+    let pos = byte_offset_to_position(&doc.rope, anon_byte);
+    let h = hover::hover(&stdlib, &doc, pos).expect("anonymous slide hover expected");
     let text = match h.contents {
         async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
         _ => panic!("expected markup"),
     };
-    // Should highlight the second parameter (y)
-    assert!(text.contains("▶"), "{text}");
+    assert!(text.contains("anonymous"), "{text}");
+    assert!(text.contains("2/2"), "{text}");
+    let range = h.range.expect("range");
+    assert_eq!(range.start.line, 3);
+    assert_eq!(range.start.character, 0);
+    assert_eq!(range.end.character, "slide".len() as u32);
 }
 
 #[test]

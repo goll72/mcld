@@ -295,6 +295,7 @@ fn collect_from_expression(
             operator,
             arguments,
             target,
+            ..
         } => {
             collect_from_expression(operator, rope, url, query, symbols);
             collect_from_expression(target, rope, url, query, symbols);

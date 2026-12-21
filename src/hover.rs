@@ -137,7 +137,8 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
                 ));
             }
             HitKind::Slide => {
-                // Slide name hover: show the slide name and its position among all slides.
+                // Slide header hover (the `slide` keyword through the optional
+                // name): show the slide name and its position among all slides.
                 let slides: Vec<&crate::ast::Slide> = doc
                     .ast
                     .items
@@ -153,10 +154,15 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
                 let display_name = hit.name.trim_matches('"');
                 let index = slides
                     .iter()
-                    .position(|s| s.name == hit.name)
+                    .position(|s| s.header_span == hit.span)
                     .map(|i| i + 1)
                     .unwrap_or(0);
-                let md = format!("**slide \"{}\"**\n\n{}/{}", display_name, index, total);
+                let title = if display_name.is_empty() {
+                    "**anonymous slide**".to_string()
+                } else {
+                    format!("**slide \"{}\"**", display_name)
+                };
+                let md = format!("{title}\n\n{index}/{total}");
                 return Some(with_range(
                     Hover {
                         contents: HoverContents::Markup(MarkupContent {
@@ -173,13 +179,27 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
 
     // 2. No token: the innermost enclosing call still explains the
     //    parameters (e.g. the cursor sits on a label or punctuation).
+    //    For operator calls (`op{args} target`) the call hover is only
+    //    shown on the operator name or the `{` / `}` delimiters — never on
+    //    the arguments or target, whose own hover (or lack of one) wins.
     if let Some(call) = cursor::innermost_call(&doc.ast, byte) {
-        if let Some(sym) = resolve_callee_symbol(call.callee, &analysis, stdlib) {
-            let range = call_span(doc, call.callee);
-            return Some(with_range(
-                hover_for_stdlib_call(&sym, call.arguments, call.active),
-                range,
-            ));
+        let in_call_head = if call.target.is_some() {
+            span_contains(call.callee.span(), byte)
+                || call.open_brace_span.is_some_and(|s| span_contains(s, byte))
+                || call
+                    .close_brace_span
+                    .is_some_and(|s| span_contains(s, byte))
+        } else {
+            true
+        };
+        if in_call_head {
+            if let Some(sym) = resolve_callee_symbol(call.callee, &analysis, stdlib) {
+                let range = call_span(doc, call.callee);
+                return Some(with_range(
+                    hover_for_stdlib_call(&sym, call.arguments, call.active),
+                    range,
+                ));
+            }
         }
     }
 
@@ -190,6 +210,10 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
 
     // 4. anim block.
     hover_for_anim_expression(&doc.ast, byte)
+}
+
+fn span_contains(span: crate::ast::Span, byte: usize) -> bool {
+    span.start <= byte && byte < span.end
 }
 
 fn with_range(hover: Hover, range: Range) -> Hover {

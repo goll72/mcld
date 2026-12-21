@@ -294,17 +294,12 @@ fn check_assignments(
 ) {
     crate::ast::for_each_expr(ast, &mut |e| {
         if let Expression::Assignment { lhs, .. } = e {
-            eprintln!("DEBUG: Found Assignment: {:?}", e);
             let lhs = crate::ast::unparen(lhs);
-            eprintln!("DEBUG: unparen lhs = {:?}", lhs);
             // Get the base identifier being assigned to (handles identifiers, subscripts, access)
             let base = assignment_lhs_base(lhs);
-            eprintln!("DEBUG: base = {:?}", base);
             if let Some(Expression::Identifier(id)) = base {
                 let name = identifier_name(id);
-                eprintln!("DEBUG: resolved name = {}", name);
                 if let Some(d) = analysis.resolve(&name, id.span.start) {
-                    eprintln!("DEBUG: resolved to {:?}", d);
                     if matches!(d.kind, crate::analysis::DefKind::Let) {
                         out.push(make_diag_code(
                             doc,

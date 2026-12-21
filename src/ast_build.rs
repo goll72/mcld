@@ -268,6 +268,7 @@ fn binary_op_from_operator(node: Node, source: &str) -> BinaryOp {
             "+" => BinaryOp::Add,
             "-" => BinaryOp::Subtract,
             "*" => BinaryOp::Multiply,
+            "/" => BinaryOp::Divide,
             "//" => BinaryOp::IntegerDivide,
             _ => BinaryOp::In,
         },
@@ -524,10 +525,14 @@ fn build_expression<'a>(node: Node<'a>, source: &str) -> Expression {
                 .map(|n| build_call_args(n, source))
                 .unwrap_or_default();
             let target = boxed_expr(node, "target", source);
+            let open_brace_span = child_kind(node, "{").map(node_span);
+            let close_brace_span = child_kind(node, "}").map(node_span);
             Expression::OperatorCall {
                 operator,
                 arguments: args,
                 target,
+                open_brace_span,
+                close_brace_span,
             }
         }
         "subscript" => {
@@ -907,13 +912,20 @@ fn build_slide(node: Node, source: &str) -> Slide {
     let name_node = field(node, "name");
     let name = name_node.map(|n| node_text(n, source)).unwrap_or_default();
     let name_span = name_node.map(node_span);
+    let span = node_span(node);
+    let keyword_end = child_kind(node, "slide")
+        .map(|n| n.end_byte())
+        .unwrap_or(span.start + "slide".len());
+    let header_end = name_span.map(|s| s.end).unwrap_or(keyword_end);
+    let header_span = Span::new(span.start, header_end);
     let statements = field(node, "body")
         .map(|n| statements_from_group(n, source))
         .unwrap_or_default();
     Slide {
-        span: node_span(node),
+        span,
         name,
         name_span,
+        header_span,
         statements,
     }
 }
@@ -1134,7 +1146,8 @@ fn shift_expr(e: &mut Expression, edits: &[tree_sitter::InputEdit]) {
             operator,
             arguments,
             target,
-            ..
+            open_brace_span,
+            close_brace_span,
         } => {
             shift_expr(operator, edits);
             for a in arguments {
@@ -1142,6 +1155,12 @@ fn shift_expr(e: &mut Expression, edits: &[tree_sitter::InputEdit]) {
                 shift_expr(&mut a.value, edits);
             }
             shift_expr(target, edits);
+            if let Some(s) = open_brace_span {
+                shift_span(s, edits);
+            }
+            if let Some(s) = close_brace_span {
+                shift_span(s, edits);
+            }
         }
         Expression::Subscript {
             base,
@@ -1256,6 +1275,7 @@ pub fn shift_item(item: &mut AstItem, edits: &[tree_sitter::InputEdit]) {
         AstItem::Statement(s) => shift_stmt(s, edits),
         AstItem::Slide(s) => {
             shift_span(&mut s.span, edits);
+            shift_span(&mut s.header_span, edits);
             if let Some(ns) = &mut s.name_span {
                 shift_span(ns, edits);
             }

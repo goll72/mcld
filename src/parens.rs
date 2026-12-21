@@ -57,7 +57,7 @@ fn op_prec(op: BinaryOp) -> i32 {
         | BinaryOp::Ge
         | BinaryOp::In => 5,
         BinaryOp::Add | BinaryOp::Subtract => 6,
-        BinaryOp::Multiply | BinaryOp::IntegerDivide => 7,
+        BinaryOp::Multiply | BinaryOp::Divide | BinaryOp::IntegerDivide => 7,
         BinaryOp::Power => 9,
     }
 }

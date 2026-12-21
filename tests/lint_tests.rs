@@ -241,6 +241,24 @@ fn paren_in_let_value_flagged() {
 }
 
 #[test]
+fn paren_lhs_of_division_not_flagged() {
+    // `/` is multiplicative (precedence 7): `(a + b) / c` needs the parens,
+    // while `(a * b) / c` does not.
+    assert_eq!(
+        paren_msgs("let a = 1\nlet b = 2\nlet c = 3\nlet d = (a + b) / c\nprint d\n").len(),
+        0
+    );
+    assert_eq!(
+        paren_msgs("let a = 1\nlet b = 2\nlet c = 3\nlet d = (a * b) / c\nprint d\n").len(),
+        1
+    );
+    assert_eq!(
+        paren_msgs("let a = 1\nlet b = 2\nlet c = 3\nlet d = (a + b) // c\nprint d\n").len(),
+        0
+    );
+}
+
+#[test]
 fn needed_paren_lower_prec_operand_not_flagged() {
     // (1 + 2) * 3 : additive inside multiplicative multiply RHS/LHS needs parens.
     assert_eq!(paren_msgs("let a = (1 + 2) * 3\nprint a\n").len(), 0);

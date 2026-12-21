@@ -44,12 +44,15 @@ pub struct Definition {
     pub seq: usize,
     /// True for lambda parameters declared as `&ref` arguments.
     pub is_reference: bool,
-    /// Lambda signature (`|a, b = 1|`) when the binding's value is a
-    /// lambda — i.e. the binding is a function, not a plain value.
+    /// Lambda signature (`|a, b = 1|`, or operator call syntax
+    /// `op{x, y} foo`) when the binding's value is a lambda — i.e. the
+    /// binding is a function, not a plain value.
     pub signature: Option<String>,
     /// Lambda parameters `(name, is_reference)` when the binding's value
     /// is a lambda, for call-site checks; `None` otherwise.
     pub params: Option<Vec<(String, bool)>>,
+    /// True when the binding's lambda is wrapped in `operator |...|`.
+    pub is_operator: bool,
 }
 
 /// An identifier use and its enclosing scope.
@@ -379,7 +382,7 @@ impl Builder<'_> {
     }
 
     fn define_ref(&mut self, name: &str, kind: DefKind, span: Span, is_reference: bool) {
-        self.push_definition(name, kind, span, is_reference, None, None);
+        self.push_definition(name, kind, span, is_reference, None, None, false);
     }
 
     /// Define a function binding: a `let`/`var` whose value is a lambda.
@@ -392,8 +395,17 @@ impl Builder<'_> {
         span: Span,
         signature: String,
         params: Vec<(String, bool)>,
+        is_operator: bool,
     ) {
-        self.push_definition(name, kind, span, false, Some(signature), Some(params));
+        self.push_definition(
+            name,
+            kind,
+            span,
+            false,
+            Some(signature),
+            Some(params),
+            is_operator,
+        );
     }
 
     fn push_definition(
@@ -404,6 +416,7 @@ impl Builder<'_> {
         is_reference: bool,
         signature: Option<String>,
         params: Option<Vec<(String, bool)>>,
+        is_operator: bool,
     ) {
         let sid = self.cur_scope();
         let seq = self.next_seq();
@@ -417,6 +430,7 @@ impl Builder<'_> {
             is_reference,
             signature,
             params,
+            is_operator,
         });
         self.analysis.scopes[sid].defs.push(idx);
     }
@@ -508,13 +522,13 @@ impl Builder<'_> {
                     .iter()
                     .map(|a| (a.name.clone(), a.is_reference))
                     .collect();
-                self.define_fn(
-                    name,
-                    kind,
-                    *span,
-                    crate::ast::lambda_signature(lambda),
-                    params,
-                );
+                let is_operator = matches!(value, Expression::Operator(_));
+                let signature = if is_operator {
+                    crate::ast::operator_call_signature(name, lambda)
+                } else {
+                    crate::ast::lambda_signature(lambda)
+                };
+                self.define_fn(name, kind, *span, signature, params, is_operator);
                 return;
             }
         }

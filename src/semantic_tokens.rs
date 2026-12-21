@@ -133,8 +133,10 @@ pub fn build_semantic_tokens(
     analysis: &Analysis,
     syntax: &[SyntaxToken],
 ) -> Vec<SemanticToken> {
+    let index = SourceIndex::new(source);
     let mut builder = SemanticTokenBuilder {
         source,
+        index: &index,
         stdlib,
         analysis,
         span_map: None,
@@ -227,8 +229,87 @@ fn section_title(content: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
+/// Byte-offset → LSP (line, UTF-16 column) index for one source string.
+///
+/// Built once per semantic-token pass: scanning the whole prefix of the
+/// source for every emitted token is quadratic on large documents (a 2 MB
+/// generated file emits hundreds of thousands of tokens). The index keeps
+/// line starts and, for non-ASCII sources, sparse UTF-16 prefix checkpoints
+/// so each lookup is O(log lines + checkpoint stride) instead of O(n).
+struct SourceIndex {
+    line_starts: Vec<usize>,
+    ascii: bool,
+    /// Sorted `(byte offset, UTF-16 prefix width)` checkpoints, only built
+    /// for non-ASCII sources. Offsets are always char boundaries.
+    checkpoints: Vec<(usize, u32)>,
+}
+
+impl SourceIndex {
+    const CHECKPOINT_STRIDE: usize = 32;
+
+    fn new(source: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (i, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        let ascii = source.is_ascii();
+        let mut checkpoints = Vec::new();
+        if !ascii {
+            let mut utf16 = 0u32;
+            let mut next = 0usize;
+            for (i, c) in source.char_indices() {
+                if i >= next {
+                    checkpoints.push((i, utf16));
+                    next = i + Self::CHECKPOINT_STRIDE;
+                }
+                utf16 += c.len_utf16() as u32;
+            }
+        }
+        Self {
+            line_starts,
+            ascii,
+            checkpoints,
+        }
+    }
+
+    fn line_char(&self, source: &str, byte_offset: usize) -> Option<(u32, u32)> {
+        if byte_offset > source.len() {
+            return None;
+        }
+        let line_idx = self.line_starts.partition_point(|&s| s <= byte_offset);
+        let line = line_idx.saturating_sub(1);
+        let line_start = self.line_starts[line];
+        let char_col = if self.ascii {
+            byte_offset - line_start
+        } else {
+            (self
+                .utf16_prefix(source, byte_offset)
+                .saturating_sub(self.utf16_prefix(source, line_start))) as usize
+        };
+        Some((line as u32, char_col as u32))
+    }
+
+    fn utf16_prefix(&self, source: &str, byte_offset: usize) -> u32 {
+        let idx = self
+            .checkpoints
+            .partition_point(|&(off, _)| off <= byte_offset);
+        let (start, mut units) = if idx == 0 {
+            (0, 0)
+        } else {
+            self.checkpoints[idx - 1]
+        };
+        for c in source[start..byte_offset].chars() {
+            units += c.len_utf16() as u32;
+        }
+        units
+    }
+}
+
 struct SemanticTokenBuilder<'a> {
     source: &'a str,
+    index: &'a SourceIndex,
     stdlib: &'a StdlibIndex,
     analysis: &'a Analysis,
     /// Where a span in a *sub*-source (a fenced example block) lands in
@@ -468,6 +549,7 @@ impl SemanticTokenBuilder<'_> {
             };
         let mut nested = SemanticTokenBuilder {
             source: self.source,
+            index: self.index,
             stdlib: self.stdlib,
             analysis: &analysis,
             span_map,
@@ -709,7 +791,11 @@ impl SemanticTokenBuilder<'_> {
             },
             None => span,
         };
-        if span.end <= span.start || span.start > self.source.len() {
+        if span.end <= span.start
+            || span.end > self.source.len()
+            || !self.source.is_char_boundary(span.start)
+            || !self.source.is_char_boundary(span.end)
+        {
             return;
         }
         if let Some((line, char)) = self.line_char(span.start) {
@@ -731,17 +817,7 @@ impl SemanticTokenBuilder<'_> {
     /// (line, UTF-16 character) of a byte offset. LSP wants UTF-16 code
     /// units, so a `é` counts as one unit, not its two bytes.
     fn line_char(&self, byte_offset: usize) -> Option<(u32, u32)> {
-        if byte_offset > self.source.len() {
-            return None;
-        }
-        let before = &self.source[..byte_offset];
-        let line = before.matches('\n').count() as u32;
-        let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let char = before[line_start..]
-            .chars()
-            .map(|c| c.len_utf16() as u32)
-            .sum();
-        Some((line, char))
+        self.index.line_char(self.source, byte_offset)
     }
 }
 

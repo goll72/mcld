@@ -302,8 +302,10 @@ fn target_at(stdlib: &StdlibIndex, doc: &Document, byte: usize) -> Option<Target
                     _ => None,
                 })
                 .collect();
-            let slide = slides.iter().find(|s| s.name == hit.name)?;
-            Some(Target::Slide { span: slide.span })
+            let slide = slides.iter().find(|s| s.header_span == hit.span)?;
+            Some(Target::Slide {
+                span: slide.header_span,
+            })
         }
         HitKind::Attribute => None,
     }
@@ -416,8 +418,8 @@ pub fn occurrences(
                     _ => None,
                 })
                 .collect();
-            let slide = slides.iter().find(|s| s.name == hit.name)?;
-            let name_span = slide.name_span.unwrap_or(slide.span);
+            let slide = slides.iter().find(|s| s.header_span == hit.span)?;
+            let name_span = slide.header_span;
             spans.push(name_span);
             (hit.name.clone(), Some(name_span), false)
         }
