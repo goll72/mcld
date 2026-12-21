@@ -711,16 +711,21 @@ impl SemanticTokenBuilder<'_> {
                 modifiers::DECL | if readonly { modifiers::READONLY } else { 0 },
             )
         } else if let Some(d) = self.analysis.resolve(name, id.span.start) {
-            // A use that resolves to a local binding.
+            // A use that resolves to a local binding (or prelude builtin).
             let (base, readonly) = local_token(d);
             let mutated = if matches!(d.kind, DefKind::Var) {
                 modifiers::MODIFICATION
             } else {
                 0
             };
+            let library = if d.is_builtin {
+                modifiers::DEFAULT_LIBRARY
+            } else {
+                0
+            };
             (
                 base,
-                mutated | if readonly { modifiers::READONLY } else { 0 },
+                mutated | library | if readonly { modifiers::READONLY } else { 0 },
             )
         } else if let Some(sym) = self.stdlib.lookup(name) {
             // A stdlib symbol (kind → token type; defaultLibrary modifier).

@@ -366,6 +366,20 @@ fn hover_for_stdlib_call(
 }
 
 fn hover_for_definition(d: &analysis::Definition, doc: &Document) -> Hover {
+    if d.is_builtin {
+        if let Some(global) = analysis::prelude_global(&d.name) {
+            return Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: format!(
+                        "**{}**\nkind: builtin prelude param\n\ndefault: `{}`\n\n{}",
+                        d.name, global.initializer, global.description
+                    ),
+                }),
+                range: None,
+            };
+        }
+    }
     // A `let f = |…|` binding is a function: present it like a stdlib
     // function (kind + signature + parameters) instead of a plain binding.
     if let Some(lambda) = crate::cursor::lambda_at_span(&doc.ast, d.span) {

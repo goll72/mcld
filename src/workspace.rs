@@ -1,10 +1,11 @@
-//! Workspace file index: a bounded scan of the workspace folders
-//! for `*.mcl` / `*.mcs` files, parsed once and reused. Feeds workspace
-//! symbols and cross-file navigation; invalidated by
+//! Workspace file index: a bounded path scan of the workspace folders for
+//! `*.mcl` / `*.mcs` files. Scanning only walks directories and records
+//! indexable paths; parsing is lazy (on demand for workspace symbols) and
+//! reuses the shared module cache. Invalidated by
 //! `workspace/didChangeWatchedFiles`.
 
 use crate::ast::Ast;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,22 +16,32 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Hard cap on indexed files.
 pub const MAX_FILES: usize = 2_000;
 
-/// An indexed file: its AST and source text.
+/// An indexed file: its AST and source text (parsed lazily).
 pub struct IndexedFile {
     pub ast: Arc<Ast>,
     pub source: Arc<str>,
 }
 
+struct WorkspaceFiles {
+    /// Indexed paths, sorted so `entries()` stays deterministic.
+    paths: Vec<PathBuf>,
+    /// Files parsed on demand; shared cache entries keep their AST/source.
+    parsed: HashMap<PathBuf, Arc<IndexedFile>>,
+}
+
 pub struct WorkspaceIndex {
     roots: Mutex<Vec<PathBuf>>,
-    files: Mutex<HashMap<PathBuf, Arc<IndexedFile>>>,
+    files: Mutex<WorkspaceFiles>,
 }
 
 impl WorkspaceIndex {
     pub fn new() -> Self {
         Self {
             roots: Mutex::new(Vec::new()),
-            files: Mutex::new(HashMap::new()),
+            files: Mutex::new(WorkspaceFiles {
+                paths: Vec::new(),
+                parsed: HashMap::new(),
+            }),
         }
     }
 
@@ -45,43 +56,84 @@ impl WorkspaceIndex {
         self.roots.lock().map(|r| r.clone()).unwrap_or_default()
     }
 
-    /// (Re)scan the workspace roots for `.mcl` / `.mcs` files.
+    /// (Re)scan the workspace roots for `.mcl` / `.mcs` files. This only walks
+    /// directories and stats candidates: no file is read or parsed here.
     pub fn scan(&self) {
         let roots = self.roots();
-        let mut files: HashMap<PathBuf, Arc<IndexedFile>> = HashMap::new();
+        let mut paths = BTreeSet::new();
+        let mut seen_dirs = HashSet::new();
         for root in &roots {
-            scan_dir(root, &mut files);
+            scan_dir(root, &mut seen_dirs, &mut paths);
         }
-        if let Ok(mut f) = self.files.lock() {
-            *f = files;
+        if let Ok(mut files) = self.files.lock() {
+            files.paths = paths.into_iter().collect();
+            files.parsed.clear();
         }
     }
 
     /// Invalidate (rescan) the given paths: changed/created files are
-    /// re-parsed, deleted ones dropped.
+    /// re-indexed lazily, deleted ones dropped.
     pub fn invalidate(&self, paths: &[PathBuf]) {
+        for path in paths {
+            crate::imports::invalidate_path(path);
+        }
         let mut files = match self.files.lock() {
             Ok(f) => f,
             Err(_) => return,
         };
         for path in paths {
-            files.remove(path);
+            files.parsed.remove(path);
+            if let Ok(pos) = files.paths.binary_search(path) {
+                files.paths.remove(pos);
+            }
             if is_indexable(path) {
-                if let Some(ast) = parse_file(path) {
-                    files.insert(path.clone(), ast);
+                if let Err(pos) = files.paths.binary_search(path) {
+                    files.paths.insert(pos, path.clone());
                 }
             }
         }
     }
 
-    /// All indexed files with their ASTs and sources (sorted by path).
-    pub fn entries(&self) -> Vec<(PathBuf, Arc<IndexedFile>)> {
-        let mut out: Vec<(PathBuf, Arc<IndexedFile>)> = match self.files.lock() {
-            Ok(f) => f.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    /// Every indexed path (sorted), without reading or parsing any file.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        match self.files.lock() {
+            Ok(f) => f.paths.clone(),
             Err(_) => Vec::new(),
-        };
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+
+    /// All indexed files with their ASTs and sources (sorted by path). Files
+    /// are parsed lazily here on first access and reused afterwards.
+    pub fn entries(&self) -> Vec<(PathBuf, Arc<IndexedFile>)> {
+        let paths = self.paths();
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Some(file) = self.parsed_file(&path) {
+                out.push((path, file));
+            }
+        }
         out
+    }
+
+    fn parsed_file(&self, path: &Path) -> Option<Arc<IndexedFile>> {
+        if let Ok(files) = self.files.lock() {
+            if let Some(file) = files.parsed.get(path) {
+                return Some(Arc::clone(file));
+            }
+        }
+        // Parse outside the lock through the shared module cache.
+        let loaded = crate::imports::module_with_source(path)?;
+        let file = Arc::new(IndexedFile {
+            ast: loaded.ast,
+            source: loaded.source,
+        });
+        if let Ok(mut files) = self.files.lock() {
+            let indexed = files.paths.binary_search(&path.to_path_buf()).is_ok();
+            if indexed {
+                files.parsed.insert(path.to_path_buf(), Arc::clone(&file));
+            }
+        }
+        Some(file)
     }
 }
 
@@ -106,16 +158,14 @@ fn is_indexable(path: &Path) -> bool {
     }
 }
 
-fn parse_file(path: &Path) -> Option<Arc<IndexedFile>> {
-    let source: Arc<str> = std::fs::read_to_string(path).ok()?.into();
-    let mut parser = crate::parse::MonocurlParser::new().ok()?;
-    let tree = parser.parse(&source, None);
-    let ast = Arc::new(crate::ast_build::build(&tree, &source));
-    Some(Arc::new(IndexedFile { ast, source }))
-}
-
-fn scan_dir(dir: &Path, out: &mut HashMap<PathBuf, Arc<IndexedFile>>) {
+fn scan_dir(dir: &Path, seen_dirs: &mut HashSet<PathBuf>, out: &mut BTreeSet<PathBuf>) {
     if out.len() >= MAX_FILES {
+        return;
+    }
+    // Follow symlinks once: `visualization/gen -> ../gen` must not index the
+    // same directory's files twice, and symlink cycles must terminate.
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !seen_dirs.insert(canonical) {
         return;
     }
     let entries = match std::fs::read_dir(dir) {
@@ -135,12 +185,10 @@ fn scan_dir(dir: &Path, out: &mut HashMap<PathBuf, Arc<IndexedFile>>) {
                 .map(|n| SKIP_DIRS.contains(&n) || n.starts_with('.'))
                 .unwrap_or(false);
             if !skip {
-                scan_dir(&path, out);
+                scan_dir(&path, seen_dirs, out);
             }
         } else if is_indexable(&path) {
-            if let Some(ast) = parse_file(&path) {
-                out.insert(path, ast);
-            }
+            out.insert(path);
         }
     }
 }

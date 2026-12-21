@@ -560,15 +560,11 @@ impl<'a> CompletionContext<'a> {
         }
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
-        let mut candidates: Vec<std::path::PathBuf> = self
-            .state
-            .workspace
-            .entries()
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect();
-        for root in &roots {
-            candidates.extend(walk_modules(root));
+        let mut candidates: Vec<std::path::PathBuf> = self.state.workspace.paths();
+        if candidates.is_empty() {
+            for root in &roots {
+                candidates.extend(walk_modules(root));
+            }
         }
         for path in candidates {
             push_module(&path, &doc_dir, &mut seen, &mut out);

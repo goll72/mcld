@@ -27,6 +27,42 @@ fn required_args_before_defaults() {
 }
 
 #[test]
+fn prelude_globals_are_known_without_imports() {
+    // `camera` and `background` are implicit top-level params defined by the
+    // reference compiler's prelude; assigning/referencing them is valid.
+    let msgs = messages("background = [1, 1, 1, 1]\nprint camera\nprint background\n");
+    assert!(
+        !msgs.iter().any(|m| m.contains("unknown name")),
+        "prelude globals must be known: {msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|m| m.contains("cannot assign")),
+        "prelude globals are mutable params: {msgs:?}"
+    );
+}
+
+#[test]
+fn prelude_globals_cannot_be_redeclared() {
+    let msgs = messages("let background = 1\n");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("cannot shadow 'param' variable 'background'")),
+        "shadowing a prelude param is an error: {msgs:?}"
+    );
+}
+
+#[test]
+fn parameter_shadowing_in_lambda_args_still_allowed() {
+    // The reference compiler does not check lambda arguments against the
+    // prelude, so stdlib helpers like `|&camera|` remain valid.
+    let msgs = messages("let f = |camera| camera\nprint f(camera)\n");
+    assert!(
+        !msgs.iter().any(|m| m.contains("cannot shadow")),
+        "lambda arg may shadow a prelude global: {msgs:?}"
+    );
+}
+
+#[test]
 fn let_cannot_shadow_param() {
     let msgs = messages("param x = 1\nlet x = 2");
     assert!(

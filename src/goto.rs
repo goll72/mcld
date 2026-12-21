@@ -48,6 +48,7 @@ pub fn goto_definition(
     let byte = position_to_byte(&doc.rope, position);
     let target = target_at(stdlib, doc, byte)?;
     match target {
+        Target::Local { def } if def.is_builtin => None, // no source declaration
         Target::Local { def } => Some(Location {
             uri: doc.url.clone(),
             range: byte_range_to_lsp(&doc.rope, def.span.start..def.span.end),
@@ -55,10 +56,9 @@ pub fn goto_definition(
         Target::Stdlib { sym } => stdlib.symbol_location(&sym),
         Target::Operator { sym } => stdlib.symbol_location(&sym),
         Target::UserFile { path, span, .. } => {
-            let module = crate::imports::module_with_source(&path)?;
+            let source = crate::imports::module_source(&path)?;
             let uri = async_lsp::lsp_types::Url::from_file_path(&path).ok()?;
-            let range =
-                crate::positions::byte_range_to_lsp_text(&module.source, span.start..span.end);
+            let range = crate::positions::byte_range_to_lsp_text(&source, span.start..span.end);
             Some(Location { uri, range })
         }
         Target::ModuleFile { path } => module_file_location(&path),
@@ -79,10 +79,12 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
     let mut locs = Vec::new();
     match target {
         Target::Local { def } => {
-            locs.push(Location {
-                uri: doc.url.clone(),
-                range: byte_range_to_lsp(&doc.rope, def.span.start..def.span.end),
-            });
+            if !def.is_builtin {
+                locs.push(Location {
+                    uri: doc.url.clone(),
+                    range: byte_range_to_lsp(&doc.rope, def.span.start..def.span.end),
+                });
+            }
             // Scope-correct uses only: uses that resolve to *this*
             // definition, not every same-named use in the file.
             let def_idx = analysis.def_index_of(&def);
@@ -96,10 +98,12 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
             }
             // Cross-file references: a top-level (exported) binding
             // also reports same-named uses inside imported user modules.
-            let is_exported = def_idx
-                .and_then(|i| analysis.definitions().get(i))
-                .map(|d| d.scope_id == 0)
-                .unwrap_or(false);
+            // Prelude builtins are not exported by this document.
+            let is_exported = !def.is_builtin
+                && def_idx
+                    .and_then(|i| analysis.definitions().get(i))
+                    .map(|d| d.scope_id == 0)
+                    .unwrap_or(false);
             if is_exported {
                 for info in doc.imports(stdlib) {
                     let Some(path) = info.path.as_ref() else {
@@ -261,8 +265,7 @@ fn target_at(stdlib: &StdlibIndex, doc: &Document, byte: usize) -> Option<Target
             let imports = doc.imports(stdlib);
             let info = crate::imports::module_exporting(&imports, &hit.name)?;
             let path = info.path.clone()?;
-            let module = crate::imports::parse_cached(&path)?;
-            let span = crate::imports::export_span(&module, &hit.name)?;
+            let span = crate::imports::module_export_span(&path, &hit.name)?;
             Some(Target::UserFile {
                 name: hit.name.clone(),
                 path,
@@ -368,17 +371,29 @@ pub fn occurrences(
             if let Some(def_idx) = def_idx {
                 // Found the use, use its recorded def_idx
                 let d = &analysis.definitions()[def_idx];
-                spans.push(d.span);
-                spans.extend(analysis.uses_of_def(def_idx).into_iter().map(|u| u.span));
-                (hit.name.clone(), Some(d.span), true)
+                if d.is_builtin {
+                    spans.extend(analysis.uses_of_def(def_idx).into_iter().map(|u| u.span));
+                    (hit.name.clone(), None, false)
+                } else {
+                    spans.push(d.span);
+                    spans.extend(analysis.uses_of_def(def_idx).into_iter().map(|u| u.span));
+                    (hit.name.clone(), Some(d.span), true)
+                }
             } else if let Some(d) = analysis.resolve(&hit.name, byte) {
                 // Fallback: resolve at current position (for cases where use wasn't recorded)
                 let def_idx = analysis.def_index_of(d);
-                spans.push(d.span);
-                if let Some(def_idx) = def_idx {
-                    spans.extend(analysis.uses_of_def(def_idx).into_iter().map(|u| u.span));
+                if d.is_builtin {
+                    if let Some(def_idx) = def_idx {
+                        spans.extend(analysis.uses_of_def(def_idx).into_iter().map(|u| u.span));
+                    }
+                    (hit.name.clone(), None, false)
+                } else {
+                    spans.push(d.span);
+                    if let Some(def_idx) = def_idx {
+                        spans.extend(analysis.uses_of_def(def_idx).into_iter().map(|u| u.span));
+                    }
+                    (hit.name.clone(), Some(d.span), true)
                 }
-                (hit.name.clone(), Some(d.span), true)
             } else if let Some(sym) = imported_stdlib_symbol(&analysis, stdlib, &hit.name) {
                 if hit.kind == HitKind::OperatorName {
                     spans = cursor::operator_call_sites(&doc.ast, &sym.name);

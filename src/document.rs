@@ -14,7 +14,7 @@ use async_lsp::lsp_types::{Range, Url};
 use ropey::Rope;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tree_sitter::{InputEdit, Tree};
 
 use crate::analysis;
@@ -58,6 +58,19 @@ pub struct Document {
     /// one for the AST-derived import set (request handlers), one for the
     /// auto-imported set (diagnostics). Lock-free reads via ArcSwap.
     analysis_cache: ArcSwap<Vec<Arc<AnalysisEntry>>>,
+    /// Resolved imports for the current AST version, revalidated by a cheap
+    /// path/mtime fingerprint so repeated `imports()` calls do not resolve or
+    /// stat every imported module again.
+    imports_cache: Mutex<Option<ImportsEntry>>,
+}
+
+/// One cached import resolution, keyed by document version and the resolved
+/// module paths' modification times.
+#[derive(Debug)]
+struct ImportsEntry {
+    version: i32,
+    fingerprint: crate::imports::ImportsFingerprint,
+    imports: Vec<crate::imports::ImportInfo>,
 }
 
 /// One cached analysis, keyed by version and import set.
@@ -93,6 +106,7 @@ impl Document {
             full_rebuild: false,
             cache_stats: stats,
             analysis_cache: ArcSwap::from_pointee(Vec::new()),
+            imports_cache: Mutex::new(None),
         }
     }
 
@@ -109,9 +123,34 @@ impl Document {
         self.analysis_with_modules(stdlib, imports)
     }
 
-    /// The document's resolvable imports (stdlib + user modules,.
+    /// Local-only scoped analysis (no user imports resolved). Semantic tokens
+    /// classify identifiers through local scope definitions and the stdlib,
+    /// never imported user symbol tables, so they do not pay import I/O.
+    pub fn local_analysis(&self, stdlib: &StdlibIndex) -> Arc<analysis::Analysis> {
+        self.analysis_with_modules(stdlib, Vec::new())
+    }
+
+    /// The document's resolvable imports (stdlib + user modules).
     pub fn imports(&self, stdlib: &StdlibIndex) -> Vec<crate::imports::ImportInfo> {
-        crate::imports::resolve_imports(&self.path, &self.ast, stdlib)
+        if let Ok(cache) = self.imports_cache.lock() {
+            if let Some(entry) = cache.as_ref().filter(|e| e.version == self.version) {
+                let fingerprint =
+                    crate::imports::imports_fingerprint(&self.path, &self.ast, stdlib, &[]);
+                if entry.fingerprint == fingerprint {
+                    return entry.imports.clone();
+                }
+            }
+        }
+        let fingerprint = crate::imports::imports_fingerprint(&self.path, &self.ast, stdlib, &[]);
+        let imports = crate::imports::resolve_imports(&self.path, &self.ast, stdlib);
+        if let Ok(mut cache) = self.imports_cache.lock() {
+            *cache = Some(ImportsEntry {
+                version: self.version,
+                fingerprint,
+                imports: imports.clone(),
+            });
+        }
+        imports
     }
 
     /// Scoped analysis for a specific import set. The cache holds

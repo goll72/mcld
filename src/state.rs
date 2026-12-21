@@ -16,7 +16,7 @@ pub struct State {
     pub stdlib: StdlibIndex,
     pub root: Option<PathBuf>,
     /// Indexed workspace files.
-    pub workspace: crate::workspace::WorkspaceIndex,
+    pub workspace: Arc<crate::workspace::WorkspaceIndex>,
 }
 
 impl State {
@@ -24,7 +24,7 @@ impl State {
         Self {
             stdlib,
             root: None,
-            workspace: crate::workspace::WorkspaceIndex::new(),
+            workspace: Arc::new(crate::workspace::WorkspaceIndex::new()),
         }
     }
 }

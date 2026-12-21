@@ -49,15 +49,106 @@ pub fn resolve_user_import_with_roots(
     None
 }
 
-/// Parsed-module cache, keyed by path, validated by modification time.
-/// Imported files are parsed once and reused until they change on disk.
-type ParsedCache =
-    Mutex<std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, Arc<Ast>)>>;
+/// Cached exported names and their spans, validated by modification time.
+/// Import resolution only needs these top-level names, so it never builds a
+/// full AST for a large imported module.
+type MetaCache = Mutex<std::collections::HashMap<PathBuf, CachedMeta>>;
+
+struct CachedMeta {
+    modified: Option<std::time::SystemTime>,
+    exports: Arc<Vec<(String, Span)>>,
+}
+
+fn meta_cache() -> &'static MetaCache {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<MetaCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Full parsed-module cache: AST and source text, validated by modification
+/// time. A cache hit never re-reads the file from disk.
+type ParsedCache = Mutex<std::collections::HashMap<PathBuf, CachedModule>>;
+
+struct CachedModule {
+    modified: Option<std::time::SystemTime>,
+    ast: Arc<Ast>,
+    source: Arc<str>,
+}
 
 fn parsed_cache() -> &'static ParsedCache {
     use std::sync::OnceLock;
     static CACHE: OnceLock<ParsedCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn file_modified(path: &Path) -> Option<Option<std::time::SystemTime>> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(metadata.modified().ok())
+}
+
+/// Drop cached metadata and parsed AST/source for `path` (for explicit
+/// file-change notifications where the modification time may not advance).
+pub fn invalidate_path(path: &Path) {
+    if let Ok(mut cache) = meta_cache().lock() {
+        cache.remove(path);
+    }
+    if let Ok(mut cache) = parsed_cache().lock() {
+        cache.remove(path);
+    }
+}
+
+/// Exported names + name spans of a user module, from the lightweight
+/// top-level scanner cache (no full AST parse).
+pub fn module_exports(path: &Path) -> Option<Arc<Vec<(String, Span)>>> {
+    let modified = file_modified(path)?;
+    if let Ok(cache) = meta_cache().lock() {
+        if let Some(entry) = cache.get(path) {
+            if entry.modified == modified {
+                return Some(Arc::clone(&entry.exports));
+            }
+        }
+    }
+    let source = std::fs::read_to_string(path).ok()?;
+    let exports = Arc::new(scan_exported_names(&source));
+    if let Ok(mut cache) = meta_cache().lock() {
+        if let Some(entry) = cache.get(path) {
+            if entry.modified == modified {
+                return Some(Arc::clone(&entry.exports));
+            }
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedMeta {
+                modified,
+                exports: Arc::clone(&exports),
+            },
+        );
+    }
+    Some(exports)
+}
+
+/// Where in a user module the exported `name` is defined (metadata cache;
+/// does not parse the module).
+pub fn module_export_span(path: &Path, name: &str) -> Option<Span> {
+    module_exports(path)?
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, span)| *span)
+}
+
+/// Source text of a user module, reusing the parsed cache when it is already
+/// loaded but never forcing a parse.
+pub fn module_source(path: &Path) -> Option<Arc<str>> {
+    let modified = file_modified(path)?;
+    if let Ok(cache) = parsed_cache().lock() {
+        if let Some(entry) = cache.get(path) {
+            if entry.modified == modified {
+                return Some(Arc::clone(&entry.source));
+            }
+        }
+    }
+    let source = std::fs::read_to_string(path).ok()?;
+    Some(Arc::from(source))
 }
 
 /// Parse a file (through the cache), returning its AST.
@@ -67,35 +158,61 @@ pub fn parse_cached(path: &Path) -> Option<Arc<Ast>> {
 
 /// A loaded user module: AST + source text (through the mtime cache).
 pub fn module_with_source(path: &Path) -> Option<LoadedModule> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok();
-    let mut cache = parsed_cache().lock().ok()?;
-    if let Some((seen, ast)) = cache.get(path) {
-        if *seen == modified {
-            let source = std::fs::read_to_string(path).ok()?;
-            return Some(LoadedModule {
-                path: path.to_path_buf(),
-                ast: ast.clone(),
-                source: Arc::new(source),
-            });
+    let modified = file_modified(path)?;
+    if let Ok(cache) = parsed_cache().lock() {
+        if let Some(entry) = cache.get(path) {
+            if entry.modified == modified {
+                return Some(LoadedModule {
+                    path: path.to_path_buf(),
+                    ast: Arc::clone(&entry.ast),
+                    source: Arc::clone(&entry.source),
+                });
+            }
         }
     }
-    let source = std::fs::read_to_string(path).ok()?;
+    // Read, parse and build outside the lock so one huge module cannot block
+    // every other module lookup.
+    let source_str = std::fs::read_to_string(path).ok()?;
     let mut parser = crate::parse::MonocurlParser::new().ok()?;
-    let tree = parser.parse(&source, None);
-    let ast = Arc::new(crate::ast_build::build(&tree, &source));
-    cache.insert(path.to_path_buf(), (modified, ast.clone()));
+    let tree = parser.parse(&source_str, None);
+    let ast = Arc::new(crate::ast_build::build(&tree, &source_str));
+    let source: Arc<str> = Arc::from(source_str);
+    if let Ok(mut cache) = parsed_cache().lock() {
+        if let Some(entry) = cache.get(path) {
+            if entry.modified == modified {
+                return Some(LoadedModule {
+                    path: path.to_path_buf(),
+                    ast: Arc::clone(&entry.ast),
+                    source: Arc::clone(&entry.source),
+                });
+            }
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedModule {
+                modified,
+                ast: Arc::clone(&ast),
+                source: Arc::clone(&source),
+            },
+        );
+    }
+    // Keep the metadata cache in sync with the exact AST-derived names.
+    let exports = Arc::new(exported_names(&ast));
+    if let Ok(mut cache) = meta_cache().lock() {
+        cache.insert(path.to_path_buf(), CachedMeta { modified, exports });
+    }
     Some(LoadedModule {
         path: path.to_path_buf(),
         ast,
-        source: Arc::new(source),
+        source,
     })
 }
 
-/// A user module on disk: its AST and (lazily) exported names.
+/// A user module on disk: its AST and source text.
 pub struct LoadedModule {
     pub path: PathBuf,
     pub ast: Arc<Ast>,
-    pub source: Arc<String>,
+    pub source: Arc<str>,
 }
 
 /// Top-level exported binding names of a module (`let`/`var`/`mesh`/`param`).
@@ -127,6 +244,265 @@ pub fn exported_names(ast: &Ast) -> Vec<(String, Span)> {
     out
 }
 
+fn is_ident_start(c: char) -> bool {
+    c == '_' || c.is_alphabetic()
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+/// End byte of the identifier starting at `i`, or `None`.
+fn ident_end(source: &str, i: usize) -> Option<usize> {
+    let mut chars = source.get(i..)?.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_ident_start(first) {
+        return None;
+    }
+    let mut end = i + first.len_utf8();
+    for (off, c) in chars {
+        if !is_ident_continue(c) {
+            break;
+        }
+        end = i + off + c.len_utf8();
+    }
+    Some(end)
+}
+
+/// Skip whitespace and comments (line `#` and block `/* … */`).
+fn skip_scanner_trivia(source: &str, mut i: usize) -> usize {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    loop {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < len {
+                i += 2;
+            } else {
+                i = len;
+            }
+            continue;
+        }
+        return i;
+    }
+}
+
+/// Skip a double-quoted string starting at `i` (which points at `"`).
+fn skip_quoted_string(source: &str, i: usize) -> usize {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut j = i + 1;
+    while j < len {
+        match bytes[j] {
+            b'%' => j = (j + 2).min(len),
+            b'"' => return j + 1,
+            b'\n' => return j,
+            _ => j += 1,
+        }
+    }
+    len
+}
+
+/// Skip a `[=[ … ]=]` multiline string starting at `i`, when present.
+fn skip_multiline_string(source: &str, i: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut eq = 0usize;
+    while j < len && bytes[j] == b'=' {
+        eq += 1;
+        j += 1;
+    }
+    if eq == 0 || bytes.get(j) != Some(&b'[') {
+        return None;
+    }
+    j += 1;
+    while j < len {
+        if bytes[j] == b']' {
+            let mut k = j + 1;
+            let mut seen = 0usize;
+            while k < len && seen < eq && bytes[k] == b'=' {
+                seen += 1;
+                k += 1;
+            }
+            if seen == eq && bytes.get(k) == Some(&b']') {
+                return Some(k + 1);
+            }
+        }
+        j += 1;
+    }
+    Some(len)
+}
+
+/// Scan a `let`/`var` binding pattern (an identifier or a nested list
+/// pattern), appending its binding names and spans to `out`.
+fn scan_pattern(source: &str, i: usize, out: &mut Vec<(String, Span)>) -> Option<usize> {
+    let i = skip_scanner_trivia(source, i);
+    let bytes = source.as_bytes();
+    if bytes.get(i) == Some(&b'[') {
+        let mut j = i + 1;
+        loop {
+            j = skip_scanner_trivia(source, j);
+            match bytes.get(j).copied()? {
+                b']' => return Some(j + 1),
+                b',' => j += 1,
+                b'[' => j = scan_pattern(source, j, out)?,
+                _ => {
+                    let end = ident_end(source, j)?;
+                    out.push((source[j..end].to_string(), Span::new(j, end)));
+                    j = end;
+                }
+            }
+        }
+    } else {
+        let end = ident_end(source, i)?;
+        out.push((source[i..end].to_string(), Span::new(i, end)));
+        Some(end)
+    }
+}
+
+/// Skip an import's dotted module path after the `import` keyword.
+fn skip_import_path(source: &str, i: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut j = skip_scanner_trivia(source, i);
+    let Some(mut end) = ident_end(source, j) else {
+        return j;
+    };
+    j = end;
+    loop {
+        if bytes.get(j) != Some(&b'.') {
+            break;
+        }
+        let dot = j + 1;
+        let Some(next) = ident_end(source, dot) else {
+            break;
+        };
+        end = next;
+        j = next;
+    }
+    end
+}
+
+/// Lightweight top-level export-name scanner. Mirrors `exported_names`
+/// without parsing the file: imports, comments, strings, multiline strings
+/// and nested braces are skipped; top-level `let`/`var`/`mesh`/`param`
+/// declarations are collected until the first `slide` section. Used by import
+/// resolution so multi-megabyte generated data modules cost milliseconds
+/// instead of a full tree-sitter parse and AST build.
+pub fn scan_exported_names(source: &str) -> Vec<(String, Span)> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            continue;
+        }
+        if b == b'"' {
+            i = skip_quoted_string(source, i);
+            continue;
+        }
+        if b == b'[' {
+            if let Some(end) = skip_multiline_string(source, i) {
+                i = end;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        let ident_candidate = b == b'_'
+            || b.is_ascii_alphabetic()
+            || (b >= 0x80 && source[i..].chars().next().is_some_and(is_ident_start));
+        if ident_candidate {
+            let end = ident_end(source, i).expect("identifier candidate");
+            let word = &source[i..end];
+            if brace_depth == 0 {
+                match word {
+                    "slide" => break,
+                    "import" => {
+                        i = skip_import_path(source, end);
+                        continue;
+                    }
+                    "let" | "var" => {
+                        let mut names = Vec::new();
+                        if let Some(next) = scan_pattern(source, end, &mut names) {
+                            out.extend(names);
+                            i = next;
+                            continue;
+                        }
+                    }
+                    "mesh" | "param" => {
+                        let start = skip_scanner_trivia(source, end);
+                        if let Some(name_end) = ident_end(source, start) {
+                            out.push((
+                                source[start..name_end].to_string(),
+                                Span::new(start, name_end),
+                            ));
+                            i = name_end;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i = end;
+            continue;
+        }
+        // Non-identifier character (number, punctuation, non-ASCII symbol):
+        // advance a full UTF-8 scalar so slicing stays on char boundaries.
+        i += if b < 0x80 {
+            1
+        } else {
+            source[i..].chars().next().map_or(1, |c| c.len_utf8())
+        };
+    }
+    out
+}
+
 /// Every identifier use span in a module, grouped by name (for shallow
 /// cross-file references).
 pub fn uses_by_name(ast: &Ast) -> std::collections::HashMap<String, Vec<Span>> {
@@ -152,6 +528,33 @@ pub fn resolve_imports(importing_file: &Path, ast: &Ast, stdlib: &StdlibIndex) -
     resolve_imports_with_roots(importing_file, ast, stdlib, &[])
 }
 
+/// Cheap fingerprint of everything import resolution depends on outside the
+/// importing AST: each import's resolved path and module modification time.
+/// Used by `Document` to reuse its resolved import list while still noticing
+/// files that appear, disappear or change on disk.
+pub type ImportsFingerprint = Vec<(String, Option<PathBuf>, Option<std::time::SystemTime>)>;
+
+pub fn imports_fingerprint(
+    importing_file: &Path,
+    ast: &Ast,
+    stdlib: &StdlibIndex,
+    roots: &[PathBuf],
+) -> ImportsFingerprint {
+    let mut out = Vec::new();
+    for item in &ast.items {
+        if let AstItem::Import(imp) = item {
+            if stdlib.module_symbols(&imp.module).is_some() {
+                out.push((imp.module.clone(), None, None));
+                continue;
+            }
+            let path = resolve_user_import_with_roots(importing_file, &imp.module, roots);
+            let modified = path.as_deref().and_then(file_modified).flatten();
+            out.push((imp.module.clone(), path, modified));
+        }
+    }
+    out
+}
+
 /// `resolve_imports`, with extra candidate roots for user modules (the
 /// workspace roots: the reference compiler resolves relative to the
 /// working directory).
@@ -173,10 +576,9 @@ pub fn resolve_imports_with_roots(
                 continue;
             }
             if let Some(path) = resolve_user_import_with_roots(importing_file, &imp.module, roots) {
-                let symbols = match parse_cached(&path) {
-                    Some(ast) => exported_names(&ast).into_iter().map(|(n, _)| n).collect(),
-                    None => Vec::new(),
-                };
+                let symbols = module_exports(&path)
+                    .map(|exports| exports.iter().map(|(n, _)| n.clone()).collect())
+                    .unwrap_or_default();
                 out.push(ImportInfo {
                     module: imp.module.clone(),
                     symbols,

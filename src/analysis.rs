@@ -34,6 +34,36 @@ pub enum DefKind {
     Arg,
 }
 
+/// A compiler-prelude global: always in scope in every section and file.
+#[derive(Debug, Clone, Copy)]
+pub struct PreludeGlobal {
+    pub name: &'static str,
+    /// Initializer the reference compiler evaluates for the implicit param.
+    pub initializer: &'static str,
+    pub description: &'static str,
+}
+
+/// Implicit top-level `param` globals defined by the reference compiler's
+/// prelude (`compile_prelude`): `camera = initial_camera()` and
+/// `background = initial_background()`.
+pub const PRELUDE_GLOBALS: &[PreludeGlobal] = &[
+    PreludeGlobal {
+        name: "camera",
+        initializer: "initial_camera()",
+        description: "Active scene camera. Defaults to `DEFAULT_CAMERA` (`initial_camera()`); assign `camera = Camera(...)` to change it.",
+    },
+    PreludeGlobal {
+        name: "background",
+        initializer: "initial_background()",
+        description: "Active scene background. Defaults to `DEFAULT_BACKGROUND` (`initial_background()`, solid white); assign e.g. `background = WHITE` to change it.",
+    },
+];
+
+/// Metadata for a compiler-prelude global by name.
+pub fn prelude_global(name: &str) -> Option<&'static PreludeGlobal> {
+    PRELUDE_GLOBALS.iter().find(|g| g.name == name)
+}
+
 /// A definition: a bound name, its span, enclosing scope, and order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
@@ -53,6 +83,9 @@ pub struct Definition {
     pub params: Option<Vec<(String, bool)>>,
     /// True when the binding's lambda is wrapped in `operator |...|`.
     pub is_operator: bool,
+    /// True for implicit compiler-prelude globals (`camera`, `background`):
+    /// not textually declared in the document (their span is empty).
+    pub is_builtin: bool,
 }
 
 /// An identifier use and its enclosing scope.
@@ -234,14 +267,16 @@ impl Analysis {
     /// The definition whose name token is exactly `span` (for goto/hover on
     /// a binding name located by the cursor pass).
     pub fn definition_at(&self, span: Span) -> Option<&Definition> {
-        self.definitions.iter().find(|d| d.span == span)
+        self.definitions
+            .iter()
+            .find(|d| !d.is_builtin && d.span == span)
     }
 
     /// The definition whose name token contains `byte` (innermost).
     pub fn definition_at_byte(&self, byte: usize) -> Option<&Definition> {
         self.definitions
             .iter()
-            .filter(|d| d.span.start <= byte && byte < d.span.end)
+            .filter(|d| !d.is_builtin && d.span.start <= byte && byte < d.span.end)
             .min_by_key(|d| d.span.end - d.span.start)
     }
 
@@ -334,7 +369,26 @@ pub fn analyze(
     // expression statements), so derive from zero to infinity; inner
     // scopes still win by containment size in `scope_at`.
     let file_span = Span::new(0, usize::MAX);
-    b.push_scope(file_span);
+    let root_scope = b.push_scope(file_span);
+    // Prelude globals are in scope in every file (they are implicit top-level
+    // `param` variables in the reference compiler). They share seq 0 so they
+    // do not shift user definition sequence numbers.
+    for global in PRELUDE_GLOBALS {
+        let idx = b.analysis.definitions.len();
+        b.analysis.definitions.push(Definition {
+            name: global.name.to_string(),
+            kind: DefKind::Param,
+            span: Span::new(0, 0),
+            scope_id: root_scope,
+            seq: 0,
+            is_reference: false,
+            signature: None,
+            params: None,
+            is_operator: false,
+            is_builtin: true,
+        });
+        b.analysis.scopes[root_scope].defs.push(idx);
+    }
     b.walk_items(&ast.items);
     b.pop_scope();
     b.analysis.finalize_scopes();
@@ -431,6 +485,7 @@ impl Builder<'_> {
             signature,
             params,
             is_operator,
+            is_builtin: false,
         });
         self.analysis.scopes[sid].defs.push(idx);
     }
@@ -473,6 +528,12 @@ impl Builder<'_> {
             for didx in defs {
                 let d = &self.analysis.definitions[didx];
                 if d.name == name {
+                    // Lambda arguments in the reference compiler are not
+                    // checked against the prelude globals (e.g. the stdlib's
+                    // `|&camera|` parameter), so ignore prelude builtins here.
+                    if kind == DefKind::Arg && d.is_builtin {
+                        continue;
+                    }
                     has_any = true;
                     if d.kind == DefKind::Param {
                         has_param = true;
@@ -744,7 +805,8 @@ impl Builder<'_> {
         let lambda_span = frame.span;
         for u in &frame.uses {
             let bound_inside = self.analysis.definitions.iter().any(|d| {
-                d.name == u.name
+                !d.is_builtin
+                    && d.name == u.name
                     && d.span.start >= lambda_span.start
                     && d.span.end <= lambda_span.end
             });

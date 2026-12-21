@@ -67,6 +67,9 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
 
     // unused binding -> prefix with '_'.
     for d in analysis.definitions() {
+        if d.is_builtin {
+            continue;
+        }
         if !used.contains(d.name.as_str()) && !d.name.starts_with('_') {
             out.push(Action {
                 title: format!("prefix unused binding '{name}' with '_'", name = d.name),

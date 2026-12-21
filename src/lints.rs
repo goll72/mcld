@@ -323,6 +323,9 @@ fn redeclaration(analysis: &analysis::Analysis, doc: &Document) -> Vec<Diagnosti
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<(usize, &str)> = std::collections::HashSet::new();
     for d in analysis.definitions() {
+        if d.is_builtin {
+            continue;
+        }
         if !seen.insert((d.scope_id, d.name.as_str())) {
             let mut diag = make_diag(
                 doc,
@@ -364,7 +367,7 @@ fn unused_binding(analysis: &analysis::Analysis, doc: &Document) -> Vec<Diagnost
     let used = analysis.used_def_indices();
     let mut out = Vec::new();
     for (i, d) in analysis.definitions().iter().enumerate() {
-        if d.name.starts_with('_') {
+        if d.is_builtin || d.name.starts_with('_') {
             continue;
         }
         if !used.contains(&i) {

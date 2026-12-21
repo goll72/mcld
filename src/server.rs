@@ -27,7 +27,11 @@ pub struct Backend {
 
 /// Full semantic-token stream for `doc` (syntax pass + AST classification).
 fn semantic_tokens_for<'a>(st: &'a State, doc: &'a Document) -> Vec<lsp_types::SemanticToken> {
-    let analysis = doc.analysis(&st.stdlib);
+    // Token classification only uses local definitions and the stdlib — it
+    // never needs imported user modules' exported symbol tables. Avoid
+    // resolving imports (and scanning large generated modules) just to paint
+    // the buffer.
+    let analysis = doc.local_analysis(&st.stdlib);
     tracing::debug!(
         doc_version = doc.version,
         definitions = analysis.definitions().len(),
@@ -157,11 +161,14 @@ impl LanguageServer for Backend {
     }
 
     fn initialized(&mut self, _params: lsp_types::InitializedParams) -> Self::NotifyResult {
-        // bounded workspace scan in the background (never blocks the initialize handshake).
+        // Background path-only workspace scan: never blocks the initialize
+        // handshake, never holds the state lock while walking, and does not
+        // parse file contents until workspace symbols ask for them.
         let state = self.state.clone();
         let client = self.client.clone();
         tokio::spawn(async move {
-            state.read().await.workspace.scan();
+            let workspace = state.read().await.workspace.clone();
+            let _ = tokio::task::spawn_blocking(move || workspace.scan()).await;
             let _ = client;
             // Pull diagnostics for opened documents again: imports now
             // resolve against the scanned workspace.
@@ -181,7 +188,8 @@ impl LanguageServer for Backend {
                 .filter_map(|c| c.uri.to_file_path().ok())
                 .collect();
             if !paths.is_empty() {
-                state.read().await.workspace.invalidate(&paths);
+                let workspace = state.read().await.workspace.clone();
+                let _ = tokio::task::spawn_blocking(move || workspace.invalidate(&paths)).await;
             }
         });
         ControlFlow::Continue(())
