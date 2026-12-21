@@ -357,8 +357,13 @@ fn build_expression<'a>(node: Node<'a>, source: &str) -> Expression {
         }
         "float_literal" => {
             let t = node_text(node, source);
-            let t = t.trim_end_matches("dg");
-            let v: f64 = t.parse().unwrap_or(0.0);
+            let v: f64 = match t.strip_suffix("dg") {
+                // Degree literals evaluate to radians in the compiler.
+                Some(degrees) => {
+                    degrees.parse::<f64>().unwrap_or(0.0) * std::f64::consts::PI / 180.0
+                }
+                None => t.parse().unwrap_or(0.0),
+            };
             Expression::Literal(Literal::Float {
                 span: node_span(node),
                 value: v,

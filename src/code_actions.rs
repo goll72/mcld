@@ -163,6 +163,23 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
         }
     }
 
+    // Effect-less expression statement -> `let _ = <expr>` quickfix.
+    crate::ast::walk_events(&doc.ast, &mut |ev| {
+        if let WalkEvent::Stmt(st @ Statement::Expression(e)) = ev {
+            if crate::semantic_lints::expression_has_no_effect(e) {
+                out.push(Action {
+                    title: "prefix unused expression with 'let _ ='".to_string(),
+                    start: st.span().start,
+                    end: st.span().start,
+                    new_text: "let _ = ".to_string(),
+                    code: Some("mcld/expression-unused"),
+                    diagnostic: None,
+                    preferred: false,
+                });
+            }
+        }
+    });
+
     // Context-driven selection: key fixes to the diagnostics in the
     // request; `is_preferred` marks the fix of the diagnostic under the
     // cursor; `only` filters by action kind.
@@ -221,6 +238,7 @@ fn code_of(d: &async_lsp::lsp_types::Diagnostic) -> Option<&'static str> {
         Some(async_lsp::lsp_types::NumberOrString::String(s)) => match s.as_str() {
             "mcld/unused" => Some("mcld/unused"),
             "mcld/redundant-parens" => Some("mcld/redundant-parens"),
+            "mcld/expression-unused" => Some("mcld/expression-unused"),
             _ => None,
         },
         _ => None,
@@ -235,6 +253,10 @@ fn ranges_overlap(
 ) -> bool {
     let rs = crate::positions::position_to_byte(&doc.rope, range.start);
     let re = crate::positions::position_to_byte(&doc.rope, range.end);
+    if start == end {
+        // Insertion point overlaps a diagnostic that covers it.
+        return rs <= start && start <= re;
+    }
     start < re && rs < end
 }
 

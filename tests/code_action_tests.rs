@@ -266,3 +266,47 @@ fn to_lsp_actions_carries_kind_and_diagnostic() {
     assert_eq!(a.is_preferred, Some(true));
     assert_eq!(a.diagnostics.as_ref().map(|d| d.len()), Some(1));
 }
+
+/// Unused expression warning -> quickfix inserting `let _ =` at statement start.
+#[test]
+fn expression_unused_quickfix() {
+    let src = "1 + 2\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let doc = Document::new(url.clone(), path.clone(), src);
+    let stdlib = StdlibIndex::build();
+    let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
+    let diag = diagnostics
+        .iter()
+        .find(|d| {
+            matches!(
+                &d.code,
+                Some(async_lsp::lsp_types::NumberOrString::String(c))
+                    if c == "mcld/expression-unused"
+            )
+        })
+        .expect("expression-unused diagnostic");
+    assert_eq!(diag.message, "expression unused");
+
+    let c = ctx(&diagnostics, 2);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let fix = actions
+        .iter()
+        .find(|a| a.code == Some("mcld/expression-unused"))
+        .expect("quickfix for unused expression");
+    assert_eq!(fix.title, "prefix unused expression with 'let _ ='");
+    assert_eq!(fix.start, 0);
+    assert_eq!(fix.end, 0);
+    assert_eq!(fix.new_text, "let _ = ");
+    assert_eq!(fix.diagnostic, Some(diag.clone()));
+    assert!(fix.preferred, "the fix is preferred at the diagnostic");
+
+    // Applying the insertion silences the warning.
+    let fixed_src = "let _ = 1 + 2\n";
+    let fixed_doc = Document::new(url, path, fixed_src);
+    let fixed_diags = mcld::lints::compute(&fixed_doc, &stdlib, &None);
+    assert!(
+        !fixed_diags.iter().any(|d| d.message == "expression unused"),
+        "{fixed_diags:?}"
+    );
+}

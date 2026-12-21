@@ -72,6 +72,14 @@ pub fn import_module_span(import: &crate::ast::Import) -> Span {
     Span::new(start, source.end)
 }
 
+impl<'a> CallAt<'a> {
+    /// Operator call syntax puts the implicit first (target) parameter after
+    /// the braces, so the braced arguments start at parameter index 1.
+    pub fn param_offset(&self) -> usize {
+        usize::from(self.target.is_some())
+    }
+}
+
 /// The innermost resolvable token whose span contains `byte`.
 pub fn resolve(ast: &Ast, byte: usize) -> Option<Hit> {
     let mut best: Option<Hit> = None;

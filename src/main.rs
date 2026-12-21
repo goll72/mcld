@@ -47,7 +47,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Initialize the `tracing` subscriber: `RUST_LOG` controls the
-/// filter, `MCLD_LOG_FILE` (optional) appends logs to a file.
+/// filter, `MCLD_LOG_FILE` (optional) appends logs to a file. Logs must never
+/// go to stdout: stdout carries LSP JSON-RPC frames, and concurrent log lines
+/// interleaved into a frame corrupt the protocol.
 fn init_logging() {
     use tracing_subscriber::{fmt, EnvFilter};
 
@@ -70,11 +72,17 @@ fn init_logging() {
                     .try_init();
             }
             Err(_) => {
-                let _ = fmt().with_env_filter(filter).try_init();
+                let _ = fmt()
+                    .with_env_filter(filter)
+                    .with_writer(std::io::stderr)
+                    .try_init();
             }
         },
         None => {
-            let _ = fmt().with_env_filter(filter).try_init();
+            let _ = fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .try_init();
         }
     }
 }

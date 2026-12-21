@@ -6,9 +6,13 @@ use mcld::lints;
 use mcld::stdlib::StdlibIndex;
 
 fn messages(src: &str) -> Vec<String> {
-    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
-    let path = std::path::PathBuf::from("/tmp/x.mcl");
-    let doc = Document::new(url, path, src);
+    messages_in(src, "mcl")
+}
+
+fn messages_in(src: &str, ext: &str) -> Vec<String> {
+    let path = format!("/tmp/x.{ext}");
+    let url = Url::from_file_path(std::path::Path::new(&path)).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from(path), src);
     let stdlib = StdlibIndex::build();
     lints::compute(&doc, &stdlib, &None)
         .into_iter()
@@ -236,6 +240,15 @@ fn same_scope_redeclaration_flagged() {
     assert!(
         msgs.iter().any(|m| m.contains("redeclaration of 'x'")),
         "{msgs:?}"
+    );
+}
+
+#[test]
+fn wildcard_redeclaration_not_flagged() {
+    let msgs = messages_in("let _ = 1\nlet _ = 2\nlet _ = 3\n", "mcs");
+    assert!(
+        !msgs.iter().any(|m| m.contains("redeclaration")),
+        "repeated `let _ =` is intentional: {msgs:?}"
     );
 }
 
@@ -603,5 +616,137 @@ fn extra_parens_inside_a_condition_are_flagged() {
         paren_msgs("if ((1 < 2)) {\n print 1\n}\n").len(),
         1,
         "the doubled parens around a condition are redundant"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Reference-compiler statement / expression lints
+// ---------------------------------------------------------------------------
+
+#[test]
+fn param_disallowed_in_library_files() {
+    let msgs = messages("param size = 1\nprint size\n");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("'param' declarations are not allowed in user libraries")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn param_allowed_at_scene_and_slide_root() {
+    let msgs = messages_in(
+        "param size = 1\nprint size\nslide \"s\"\n  param p = 2\n  print p\n",
+        "mcs",
+    );
+    assert!(
+        !msgs.iter().any(|m| m.contains("param")),
+        "param at a section root is valid: {msgs:?}"
+    );
+}
+
+#[test]
+fn duplicate_binding_pattern_flagged() {
+    let msgs = messages_in("let [a, a] = [1, 2]\nprint a\n", "mcs");
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| m.contains("duplicate binding pattern identifier 'a'"))
+            .count(),
+        1,
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn duplicate_for_binding_pattern_flagged() {
+    let msgs = messages_in("for ([z, z] in [[1, 2]]) { print z }\n", "mcs");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("duplicate binding pattern identifier 'z'")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn effectless_expressions_are_unused_warnings() {
+    let src = "1 + 2\nlet x = 5\nx\nprint x\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcs")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcs"), src);
+    let stdlib = StdlibIndex::build();
+    let diags = lints::compute(&doc, &stdlib, &None);
+    let unused: Vec<_> = diags
+        .iter()
+        .filter(|d| d.message == "expression unused")
+        .collect();
+    assert_eq!(unused.len(), 2, "{diags:?}");
+    assert_eq!(
+        unused[0].severity,
+        Some(async_lsp::lsp_types::DiagnosticSeverity::WARNING)
+    );
+    assert_eq!(
+        unused[0].tags,
+        Some(vec![async_lsp::lsp_types::DiagnosticTag::UNNECESSARY])
+    );
+}
+
+#[test]
+fn effectful_expressions_are_not_flagged_unused() {
+    let msgs = messages_in(
+        "var v = 1\nv = 2\nvar arr = [1, 2]\narr[0] = 3\nprint v\nprint arr\n",
+        "mcs",
+    );
+    assert!(!msgs.iter().any(|m| m == "expression unused"), "{msgs:?}");
+}
+
+#[test]
+fn stateful_return_flagged() {
+    let msgs = messages_in("let f = |a| {\n  return $a\n}\nprint f\n", "mcs");
+    assert!(
+        msgs.iter().any(|m| m == "cannot return a stateful value"),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn stateful_inline_lambda_flagged() {
+    let msgs = messages_in("let f = |a| $a\nprint f\n", "mcs");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("cannot return a stateful value from an inline lambda")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn lambda_default_cannot_take_lvalue_ref() {
+    let msgs = messages_in("let x = 1\nlet f = |a = &x| a\nprint f\n", "mcs");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("default value for 'a' cannot take a lvalue reference to 'x'")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn assignment_target_must_be_assignable() {
+    let msgs = messages_in("1 = 2\nlet b = 2\n[1, b] = [2, b]\nprint b\n", "mcs");
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| m.as_str() == "expression is not assignable")
+            .count(),
+        2,
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn destructuring_assignment_to_vars_is_assignable() {
+    let msgs = messages_in(
+        "var a = 1\nvar b = 2\n[a, b] = [2, 1]\nprint a + b\n",
+        "mcs",
+    );
+    assert!(
+        !msgs.iter().any(|m| m.contains("not assignable")),
+        "{msgs:?}"
     );
 }

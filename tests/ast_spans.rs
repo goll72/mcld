@@ -334,6 +334,20 @@ fn parens_around_binding_value() {
 }
 
 #[test]
+fn degree_literal_builds_radians() {
+    let src = "let x = 90dg\n";
+    let ast = parse(src);
+    let v = let_value(&ast);
+    assert_eq_span(v, src, "90dg");
+    match v {
+        Expression::Literal(Literal::Float { value, .. }) => {
+            assert!((*value - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        }
+        other => panic!("expected Float literal, got {other:?}"),
+    }
+}
+
+#[test]
 fn imaginary_literal_builds() {
     let src = "let x = 2i\nlet y = -2.5i\n";
     let ast = parse(src);

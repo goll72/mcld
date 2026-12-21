@@ -24,6 +24,7 @@ pub mod positions;
 pub mod rename;
 pub mod scope_lints;
 pub mod selection_range;
+pub mod semantic_lints;
 pub mod semantic_tokens;
 pub mod semantic_tokens_legend;
 pub mod server;

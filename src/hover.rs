@@ -7,7 +7,7 @@
 //! modules the document imports (strict), and their hover includes docs.
 
 use crate::analysis;
-use crate::ast::{CallArg, Expression, IdentifierExpr, Lambda};
+use crate::ast::{Expression, IdentifierExpr, Lambda, Literal};
 use crate::cursor::{self, HitKind};
 use crate::document::Document;
 use crate::positions::{byte_range_to_lsp, position_to_byte};
@@ -57,7 +57,12 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
                     if let Some(call) = cursor::call_for_callee(&doc.ast, hit.span) {
                         let sym = sym.clone();
                         return Some(with_range(
-                            hover_for_stdlib_call(&sym, call.arguments, call.active),
+                            hover_for_stdlib_call(
+                                &sym,
+                                call.arguments.len(),
+                                call.active,
+                                call.param_offset(),
+                            ),
                             range,
                         ));
                     }
@@ -177,26 +182,32 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
         }
     }
 
+    // 1b. Literals whose runtime value is useful to preview (directions as
+    //     vectors, degrees as radians).
+    if let Some(hover) = hover_for_literal(doc, byte) {
+        return Some(hover);
+    }
+
     // 2. No token: the innermost enclosing call still explains the
     //    parameters (e.g. the cursor sits on a label or punctuation).
-    //    For operator calls (`op{args} target`) the call hover is only
-    //    shown on the operator name or the `{` / `}` delimiters — never on
-    //    the arguments or target, whose own hover (or lack of one) wins.
+    //    Operator calls behave like regular calls while hovering their
+    //    arguments (`op{args} target`): the arguments live before the target,
+    //    so the call hover is shown up to the target expression only.
     if let Some(call) = cursor::innermost_call(&doc.ast, byte) {
-        let in_call_head = if call.target.is_some() {
-            span_contains(call.callee.span(), byte)
-                || call.open_brace_span.is_some_and(|s| span_contains(s, byte))
-                || call
-                    .close_brace_span
-                    .is_some_and(|s| span_contains(s, byte))
-        } else {
-            true
+        let in_call_head = match call.target {
+            Some(target) if target.span().start < target.span().end => byte < target.span().start,
+            _ => true,
         };
         if in_call_head {
             if let Some(sym) = resolve_callee_symbol(call.callee, &analysis, stdlib) {
                 let range = call_span(doc, call.callee);
                 return Some(with_range(
-                    hover_for_stdlib_call(&sym, call.arguments, call.active),
+                    hover_for_stdlib_call(
+                        &sym,
+                        call.arguments.len(),
+                        call.active,
+                        call.param_offset(),
+                    ),
                     range,
                 ));
             }
@@ -214,6 +225,76 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
 
 fn span_contains(span: crate::ast::Span, byte: usize) -> bool {
     span.start <= byte && byte < span.end
+}
+
+fn hover_for_literal(doc: &Document, byte: usize) -> Option<Hover> {
+    let mut best: Option<(crate::ast::Span, Hover)> = None;
+    crate::ast::for_each_expr(&doc.ast, &mut |e| {
+        let Expression::Literal(lit) = e else {
+            return;
+        };
+        let span = lit.span();
+        if !span_contains(span, byte) {
+            return;
+        }
+        let raw = doc.rope.byte_slice(span.start..span.end).to_string();
+        let (kind, value) = match lit {
+            Literal::Direction {
+                magnitude,
+                direction,
+                ..
+            } => (
+                "directional literal",
+                format_direction_value(*magnitude, *direction),
+            ),
+            Literal::Float { value, .. } if raw.ends_with("dg") => {
+                ("degree literal", value.to_string())
+            }
+            _ => return,
+        };
+        let hover = Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!("**{raw}**\nkind: {kind}\nvalue: {value}"),
+            }),
+            range: None,
+        };
+        let range = byte_range_to_lsp(&doc.rope, span.start..span.end);
+        let len = span.end.saturating_sub(span.start);
+        if best
+            .as_ref()
+            .is_none_or(|(s, _)| len < s.end.saturating_sub(s.start))
+        {
+            best = Some((span, with_range(hover, range)));
+        }
+    });
+    best.map(|(_, hover)| hover)
+}
+
+fn format_direction_value(magnitude: f64, direction: char) -> String {
+    let (x, y, z) = match direction {
+        'l' => (-magnitude, 0.0, 0.0),
+        'r' => (magnitude, 0.0, 0.0),
+        'u' => (0.0, magnitude, 0.0),
+        'd' => (0.0, -magnitude, 0.0),
+        'f' => (0.0, 0.0, -magnitude),
+        'b' => (0.0, 0.0, magnitude),
+        _ => (0.0, 0.0, 0.0),
+    };
+    format!(
+        "[{}, {}, {}]",
+        format_component(x),
+        format_component(y),
+        format_component(z)
+    )
+}
+
+fn format_component(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        value.to_string()
+    }
 }
 
 fn with_range(hover: Hover, range: Range) -> Hover {
@@ -310,9 +391,11 @@ fn hover_for_anim_expression(ast: &crate::ast::Ast, byte: usize) -> Option<Hover
 
 fn hover_for_stdlib_call(
     sym: &Symbol,
-    arguments: &[CallArg],
+    arg_count: usize,
     current_arg_idx: Option<usize>,
+    param_offset: usize,
 ) -> Hover {
+    let current_param_idx = current_arg_idx.map(|i| i + param_offset);
     let mut md = format!("**{}**\n", sym.name);
     md.push_str(&format!("kind: {:?}\n", sym.kind));
     if !sym.signature.is_empty() {
@@ -321,7 +404,7 @@ fn hover_for_stdlib_call(
     if !sym.params.is_empty() {
         md.push_str("\n**Parameters:**\n");
         for (i, param) in sym.params.iter().enumerate() {
-            let marker = if current_arg_idx == Some(i) {
+            let marker = if current_param_idx == Some(i) {
                 "▶ "
             } else {
                 "  "
@@ -337,15 +420,17 @@ fn hover_for_stdlib_call(
                 marker, ref_mark, param.name, default, ""
             ));
         }
-        // If more args than params, show extra
-        if arguments.len() > sym.params.len() {
-            for (i, _) in arguments.iter().enumerate().skip(sym.params.len()) {
-                let marker = if current_arg_idx == Some(i) {
+        // Arguments beyond the declared parameters are indexed by their
+        // position in the argument list (not the rendered parameter list).
+        for arg_idx in 0..arg_count {
+            let param_idx = arg_idx + param_offset;
+            if param_idx >= sym.params.len() {
+                let marker = if current_param_idx == Some(param_idx) {
                     "▶ "
                 } else {
                     "  "
                 };
-                md.push_str(&format!("{} (extra arg {})\n", marker, i));
+                md.push_str(&format!("{} (extra arg {})\n", marker, arg_idx));
             }
         }
     }

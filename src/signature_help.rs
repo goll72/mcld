@@ -8,7 +8,7 @@
 //! each parameter's text inside the label string.
 
 use crate::analysis;
-use crate::ast::{CallArg, Expression, IdentifierExpr};
+use crate::ast::{Expression, IdentifierExpr};
 use crate::cursor;
 use crate::document::Document;
 use crate::positions::position_to_byte;
@@ -30,7 +30,12 @@ pub fn signature_help(
     // Innermost call: the signature of the call the cursor is actually in.
     if let Some(call) = cursor::innermost_call(&doc.ast, byte) {
         if let Some(sym) = resolve_callee_symbol(call.callee, &analysis, stdlib) {
-            return Some(build_signature_help(&sym, call.arguments, call.active));
+            return Some(build_signature_help(
+                &sym,
+                call.arguments.len(),
+                call.active,
+                call.param_offset(),
+            ));
         }
     }
 
@@ -239,9 +244,11 @@ fn find_lambda_in_expr(expr: &Expression, byte: usize) -> Option<(Vec<String>, O
 
 fn build_signature_help(
     sym: &Symbol,
-    arguments: &[CallArg],
+    arg_count: usize,
     current_arg_idx: Option<usize>,
+    param_offset: usize,
 ) -> SignatureHelp {
+    let active_parameter = current_arg_idx.map(|i| (i + param_offset) as u32);
     let label = if sym.signature.is_empty() {
         format!("{}(", sym.name)
     } else if sym.signature.starts_with('(') || sym.signature.starts_with('|') {
@@ -271,27 +278,26 @@ fn build_signature_help(
         });
     }
 
-    // Add extra args if any
-    if arguments.len() > sym.params.len() {
-        for i in sym.params.len()..arguments.len() {
-            params.push(ParameterInformation {
-                label: ParameterLabel::Simple(format!("extra arg {}", i)),
-                documentation: None,
-            });
-        }
+    // Add extra args beyond the declared parameters.
+    let extra_start = sym.params.len().saturating_sub(param_offset);
+    for arg_idx in extra_start..arg_count {
+        params.push(ParameterInformation {
+            label: ParameterLabel::Simple(format!("extra arg {}", arg_idx)),
+            documentation: None,
+        });
     }
 
     let sig_info = SignatureInformation {
         label,
         documentation: sym.docs.description.clone().map(Documentation::String),
         parameters: Some(params),
-        active_parameter: current_arg_idx.map(|i| i as u32),
+        active_parameter,
     };
 
     SignatureHelp {
         signatures: vec![sig_info],
         active_signature: Some(0),
-        active_parameter: current_arg_idx.map(|i| i as u32),
+        active_parameter,
     }
 }
 

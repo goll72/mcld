@@ -28,8 +28,9 @@ fn signature_help_operator_call() {
     assert!(sig.parameters.is_some());
     let params = sig.parameters.as_ref().unwrap();
     assert!(params.len() >= 3); // target, center, filter
-                                // Active parameter should be the second one (center)
-    assert_eq!(h.active_parameter, Some(1));
+                                // Second braced argument maps to the third parameter (filter)
+                                // because the first parameter is the trailing target expression.
+    assert_eq!(h.active_parameter, Some(2));
 }
 
 #[test]

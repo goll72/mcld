@@ -448,3 +448,173 @@ async fn semantic_tokens_survive_an_immediate_request_after_did_open() {
     // publishDiagnostics still arrives (the handler ran).
     let _ = wait_for_diagnostics(&mut stdout, &uri).await;
 }
+
+/// Regression: tracing logs must never be written to stdout. stdout is the
+/// JSON-RPC transport, and the server logs from the main-loop notification
+/// handlers while spawned `didChange` tasks write diagnostics. When tracing
+/// defaulted to stdout, a log line could land inside a large
+/// `publishDiagnostics` frame and corrupt the protocol (reproduced by
+/// repeatedly deleting/re-adding a `)` in a large document).
+#[tokio::test]
+async fn logs_never_corrupt_stdout_jsonrpc_frames() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    async fn read_frame(stdout: &mut BufReader<tokio::process::ChildStdout>) -> Value {
+        let mut len: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(30), stdout.read_line(&mut line))
+                .await
+                .expect("timed out reading LSP header")
+                .expect("read LSP header");
+            assert!(n > 0, "server closed stdout");
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            assert!(
+                !line.contains('\u{1b}'),
+                "tracing output leaked into LSP stdout: {line:?}"
+            );
+            let lower = line.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("content-length:") {
+                len = Some(rest.trim().parse().expect("content-length value"));
+            } else {
+                assert!(
+                    lower.starts_with("content-type:"),
+                    "unexpected non-header data on LSP stdout: {line:?}"
+                );
+            }
+        }
+        let len = len.expect("Content-Length header");
+        let mut body = vec![0u8; len];
+        tokio::time::timeout(Duration::from_secs(30), stdout.read_exact(&mut body))
+            .await
+            .expect("timed out reading LSP body")
+            .expect("read LSP body");
+        serde_json::from_slice(&body).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON-RPC frame ({e}): {:?}",
+                String::from_utf8_lossy(&body[..body.len().min(200)])
+            )
+        })
+    }
+
+    async fn send(stdin: &mut tokio::process::ChildStdin, msg: Value) {
+        let body = serde_json::to_string(&msg).unwrap();
+        let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        stdin.write_all(framed.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    async fn await_id(
+        stdin: &mut tokio::process::ChildStdin,
+        stdout: &mut BufReader<tokio::process::ChildStdout>,
+        id: i64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        send(
+            stdin,
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+        .await;
+        loop {
+            let msg = read_frame(stdout).await;
+            if msg.get("id").and_then(|v| v.as_i64()) == Some(id) {
+                return msg;
+            }
+        }
+    }
+
+    let exe = env!("CARGO_BIN_EXE_mcld");
+    let mut child = Command::new(exe)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env("RUST_LOG", "trace")
+        .env(
+            "MCLD_STDLIB_DIR",
+            std::env::temp_dir().join("mcld-integration-stdlib"),
+        )
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn mcld");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let init = await_id(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        serde_json::to_value(InitializeParams {
+            capabilities: ClientCapabilities::default(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(init.get("result").is_some(), "{init:?}");
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+    )
+    .await;
+
+    let uri = Url::parse("file:///tmp/mcld-large-diagnostics.mcs").unwrap();
+    let mut text = String::from("let x = 1\n");
+    for i in 0..250 {
+        text.push_str(&format!("print missing_{i}\n"));
+    }
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0",
+            "method":"textDocument/didOpen",
+            "params":{"textDocument":{
+                "uri": uri,
+                "languageId":"monocurl",
+                "version":1,
+                "text": text,
+            }}
+        }),
+    )
+    .await;
+
+    let mut version = 2;
+    let mut id = 10;
+    for cycle in 0..20 {
+        // Delete ')' then re-add it, the edit pattern from the report.
+        let value = if cycle % 2 == 0 { "2" } else { "1" };
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"textDocument/didChange",
+                "params":{
+                    "textDocument":{"uri": uri, "version": version},
+                    "contentChanges":[{
+                        "range":{
+                            "start":{"line":0,"character":8},
+                            "end":{"line":0,"character":9}
+                        },
+                        "text": value
+                    }]
+                }
+            }),
+        )
+        .await;
+        version += 1;
+        let resp = await_id(
+            &mut stdin,
+            &mut stdout,
+            id,
+            "textDocument/semanticTokens/full",
+            json!({"textDocument":{"uri": uri}}),
+        )
+        .await;
+        assert!(resp.get("result").is_some(), "{resp:?}");
+        id += 1;
+    }
+}

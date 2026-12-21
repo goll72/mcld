@@ -49,7 +49,7 @@ fn hover_operator_call() {
 
 #[test]
 fn hover_operator_call_braces_show_help() {
-    // The call hover belongs to the operator name and the braces only.
+    // The call hover includes the operator name and the braces.
     let src = "import std.mesh\nlet c = center { x: 1, y: 2 }\n";
     let doc = doc_for(src);
     let stdlib = StdlibIndex::build();
@@ -68,22 +68,85 @@ fn hover_operator_call_braces_show_help() {
 }
 
 #[test]
-fn hover_operator_call_args_and_target_no_call_fallback() {
-    // Cursor on an argument or the target with no hover of its own must NOT
-    // fall back to the enclosing operator call's documentation.
+fn hover_operator_call_argument_highlight() {
+    // Hovering an argument in an operator call highlights its parameter,
+    // starting after the implicit target parameter.
+    let src = "import std.mesh\nlet c = center { x: 1, y: 2 }\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    let first = src.find("x: 1").unwrap();
+    let second = src.find("y: 2").unwrap();
+    for (byte, expected) in [
+        (first, "center"),
+        (first + "x: ".len(), "center"),
+        (second, "filter"),
+        (second + "y: ".len(), "filter"),
+    ] {
+        let pos = byte_offset_to_position(&doc.rope, byte);
+        let h = hover::hover(&stdlib, &doc, pos).expect("hover expected");
+        let text = match h.contents {
+            async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+            _ => panic!("expected markup"),
+        };
+        assert!(text.contains("center"), "{byte}: {text}");
+        assert!(
+            text.lines()
+                .any(|line| line.contains('▶') && line.contains(expected)),
+            "{byte}: expected active {expected}: {text}"
+        );
+    }
+}
+
+#[test]
+fn hover_incomplete_operator_call_argument_highlight() {
+    // Typing an operator call without its trailing target at top level still
+    // parses as an operator call with a missing target.
+    let stdlib = StdlibIndex::build();
+    for src in [
+        "import std.mesh\nlet c = center { x: 1, y: 2 }\n",
+        "import std.mesh\nlet c = center { x: 1, y: 2 }",
+    ] {
+        let doc = doc_for(src);
+        let first = src.find("x: 1").unwrap();
+        let second = src.find("y: 2").unwrap();
+        for (byte, expected) in [
+            (first, "center"),
+            (first + "x: ".len(), "center"),
+            (second, "filter"),
+            (second + "y: ".len(), "filter"),
+        ] {
+            let pos = byte_offset_to_position(&doc.rope, byte);
+            let h = hover::hover(&stdlib, &doc, pos)
+                .unwrap_or_else(|| panic!("{src:?} @ {byte}: hover expected"));
+            let text = match h.contents {
+                async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+                _ => panic!("expected markup"),
+            };
+            assert!(
+                text.lines()
+                    .any(|line| line.contains('▶') && line.contains(expected)),
+                "{src:?} @ {byte}: expected active {expected}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hover_operator_call_target_no_call_fallback() {
+    // A target with no hover of its own must not fall back to the enclosing
+    // operator call's documentation.
     let src = "import std.mesh\nlet c = center { x: 1 } 5\n";
     let doc = doc_for(src);
     let stdlib = StdlibIndex::build();
     let src = doc.text();
-    for needle in ["1", "5"] {
-        let byte = src.rfind(needle).unwrap();
-        let pos = byte_offset_to_position(&doc.rope, byte);
-        assert!(
-            hover::hover(&stdlib, &doc, pos).is_none(),
-            "{needle}: no hover expected, got {:?}",
-            hover::hover(&stdlib, &doc, pos).map(|h| h.contents)
-        );
-    }
+    let byte = src.rfind('5').unwrap();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    assert!(
+        hover::hover(&stdlib, &doc, pos).is_none(),
+        "target: no hover expected, got {:?}",
+        hover::hover(&stdlib, &doc, pos).map(|h| h.contents)
+    );
 }
 
 #[test]
@@ -126,6 +189,66 @@ fn hover_slide_header_including_anonymous() {
     assert_eq!(range.start.line, 3);
     assert_eq!(range.start.character, 0);
     assert_eq!(range.end.character, "slide".len() as u32);
+}
+
+#[test]
+fn hover_directional_literals_show_vector_value() {
+    let src = "let a = 1r\nlet b = 2.5l\nlet c = 3u\nlet d = 4d\nlet e = 5f\nlet f = 6b\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    for (needle, value) in [
+        ("1r", "[1, 0, 0]"),
+        ("2.5l", "[-2.5, 0, 0]"),
+        ("3u", "[0, 3, 0]"),
+        ("4d", "[0, -4, 0]"),
+        ("5f", "[0, 0, -5]"),
+        ("6b", "[0, 0, 6]"),
+    ] {
+        let byte = src.find(needle).unwrap();
+        let pos = byte_offset_to_position(&doc.rope, byte);
+        let h = hover::hover(&stdlib, &doc, pos).expect("directional hover expected");
+        let text = match h.contents {
+            async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+            _ => panic!("expected markup"),
+        };
+        assert!(text.contains("directional literal"), "{needle}: {text}");
+        assert!(text.contains(value), "{needle}: {text}");
+        let range = h.range.expect("hover range");
+        assert_eq!(range.start, pos);
+        assert_eq!(
+            range.end,
+            byte_offset_to_position(&doc.rope, byte + needle.len())
+        );
+    }
+}
+
+#[test]
+fn hover_degree_literal_shows_radian_float() {
+    let src = "let angle = 90dg\nlet other = 45dg\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    for (needle, expected) in [
+        ("90dg", std::f64::consts::FRAC_PI_2),
+        ("45dg", std::f64::consts::FRAC_PI_4),
+    ] {
+        let byte = src.find(needle).unwrap();
+        let pos = byte_offset_to_position(&doc.rope, byte);
+        let h = hover::hover(&stdlib, &doc, pos).expect("degree hover expected");
+        let text = match h.contents {
+            async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+            _ => panic!("expected markup"),
+        };
+        assert!(text.contains("degree literal"), "{needle}: {text}");
+        assert!(text.contains(&expected.to_string()), "{needle}: {text}");
+        let range = h.range.expect("hover range");
+        assert_eq!(range.start, pos);
+        assert_eq!(
+            range.end,
+            byte_offset_to_position(&doc.rope, byte + needle.len())
+        );
+    }
 }
 
 #[test]

@@ -53,40 +53,278 @@ impl MonocurlParser {
 /// node. Range = node range; message includes a short text snippet.
 pub fn syntax_errors(rope: &Rope, tree: &Tree) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    collect_errors(tree.root_node(), rope, &mut diagnostics);
+    let mut comments = Vec::new();
+    collect_comment_spans(tree.root_node(), &mut comments);
+    let mut delimiter_tokens = Vec::new();
+    collect_delimiter_tokens(tree.root_node(), &mut delimiter_tokens);
+    let delimiter_issues = mismatched_delimiters(&delimiter_tokens);
+    collect_errors(
+        tree.root_node(),
+        rope,
+        &comments,
+        &delimiter_issues,
+        &mut diagnostics,
+    );
+    diagnostics.extend(collect_delimiter_diagnostics(rope, &delimiter_issues));
+    diagnostics.sort_by_key(|d| {
+        (
+            d.range.start.line,
+            d.range.start.character,
+            d.range.end.line,
+            d.range.end.character,
+        )
+    });
     diagnostics
 }
 
-fn collect_errors(node: tree_sitter::Node, rope: &Rope, out: &mut Vec<Diagnostic>) {
-    if node.is_error() || node.is_missing() {
-        let byte_range = node.byte_range();
-        let adjusted_range = adjust_range_for_newlines(rope, byte_range.clone());
-        let range = crate::positions::byte_range_to_lsp(rope, adjusted_range);
-        out.push(Diagnostic {
-            range,
-            severity: Some(DiagnosticSeverity::ERROR),
-            code: None,
-            code_description: None,
-            source: Some("mcld-syntax".to_string()),
-            message: "syntax error".to_string(),
-            related_information: None,
-            tags: None,
-            data: None,
-        });
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_errors(child, rope, out);
+fn syntax_diagnostic(rope: &Rope, range: std::ops::Range<usize>, message: String) -> Diagnostic {
+    Diagnostic {
+        range: crate::positions::byte_range_to_lsp(rope, range),
+        severity: Some(DiagnosticSeverity::ERROR),
+        code: None,
+        code_description: None,
+        source: Some("mcld-syntax".to_string()),
+        message,
+        related_information: None,
+        tags: None,
+        data: None,
     }
 }
 
-/// Adjust a diagnostic's range to skip leading and trailing whitespace.
-/// This reduces noise when syntax errors include whitespace that doesn't
-/// help identify the actual error location.
+fn collect_comment_spans(node: tree_sitter::Node, out: &mut Vec<Span>) {
+    if node.kind() == "comment" {
+        let range = node.byte_range();
+        out.push(Span::new(range.start, range.end));
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_comment_spans(child, out);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mismatched delimiters: parentheses, brackets and braces
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelimiterKind {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+impl DelimiterKind {
+    fn from_open_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "(" => Some(Self::Paren),
+            "[" => Some(Self::Bracket),
+            "{" => Some(Self::Brace),
+            _ => None,
+        }
+    }
+
+    fn from_close_kind(kind: &str) -> Option<Self> {
+        match kind {
+            ")" => Some(Self::Paren),
+            "]" => Some(Self::Bracket),
+            "}" => Some(Self::Brace),
+            _ => None,
+        }
+    }
+
+    fn open(self) -> char {
+        match self {
+            Self::Paren => '(',
+            Self::Bracket => '[',
+            Self::Brace => '{',
+        }
+    }
+
+    fn close(self) -> char {
+        match self {
+            Self::Paren => ')',
+            Self::Bracket => ']',
+            Self::Brace => '}',
+        }
+    }
+}
+
+struct DelimiterToken {
+    kind: DelimiterKind,
+    is_open: bool,
+    span: Span,
+}
+
+struct DelimiterIssue {
+    span: Span,
+    message: String,
+}
+
+fn collect_delimiter_tokens(node: Node, out: &mut Vec<DelimiterToken>) {
+    if node.is_missing() {
+        return;
+    }
+    let kind_text = node.kind();
+    // Delimiters inside strings and comments are not syntax delimiters.
+    if matches!(
+        kind_text,
+        "comment" | "string_literal" | "multiline_string_literal"
+    ) {
+        return;
+    }
+    if let Some(kind) = DelimiterKind::from_open_kind(kind_text) {
+        let range = node.byte_range();
+        out.push(DelimiterToken {
+            kind,
+            is_open: true,
+            span: Span::new(range.start, range.end),
+        });
+        return;
+    }
+    if let Some(kind) = DelimiterKind::from_close_kind(kind_text) {
+        let range = node.byte_range();
+        out.push(DelimiterToken {
+            kind,
+            is_open: false,
+            span: Span::new(range.start, range.end),
+        });
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_delimiter_tokens(child, out);
+    }
+}
+
+fn mismatched_delimiters(tokens: &[DelimiterToken]) -> Vec<DelimiterIssue> {
+    let mut issues = Vec::new();
+    let mut stack: Vec<(DelimiterKind, Span)> = Vec::new();
+
+    for token in tokens {
+        if token.is_open {
+            stack.push((token.kind, token.span));
+            continue;
+        }
+        let close = token.kind.close();
+        match stack.last() {
+            None => issues.push(DelimiterIssue {
+                span: token.span,
+                message: format!("unmatched closing '{close}'"),
+            }),
+            Some((top_kind, _)) if *top_kind == token.kind => {
+                stack.pop();
+            }
+            Some((top_kind, _)) => {
+                issues.push(DelimiterIssue {
+                    span: token.span,
+                    message: format!(
+                        "mismatched '{close}' (expected '{}' to close '{}')",
+                        top_kind.close(),
+                        top_kind.open()
+                    ),
+                });
+                // Recover by closing the matching opener if this closer
+                // matches an outer one, otherwise consume the innermost open
+                // delimiter as an incorrectly typed closer.
+                if let Some(pos) = stack.iter().rposition(|(kind, _)| *kind == token.kind) {
+                    stack.truncate(pos);
+                } else {
+                    stack.pop();
+                }
+            }
+        }
+    }
+
+    for (kind, span) in stack {
+        issues.push(DelimiterIssue {
+            span,
+            message: format!("unclosed '{}' (expected '{}')", kind.open(), kind.close()),
+        });
+    }
+
+    issues
+}
+
+fn collect_errors(
+    node: tree_sitter::Node,
+    rope: &Rope,
+    comments: &[Span],
+    delimiter_issues: &[DelimiterIssue],
+    out: &mut Vec<Diagnostic>,
+) {
+    if node.is_error() || node.is_missing() {
+        let byte_range = node.byte_range();
+        let covered_by_delimiter_issue = delimiter_issues.iter().any(|issue| {
+            if node.is_missing() {
+                DelimiterKind::from_close_kind(node.kind()).is_some()
+                    && issue.span.start <= byte_range.start
+            } else {
+                byte_range.start <= issue.span.start && issue.span.end <= byte_range.end
+            }
+        });
+        if !covered_by_delimiter_issue {
+            let adjusted_range = adjust_range_for_newlines(rope, byte_range, comments);
+            let message = match explain_syntax_error(node, rope) {
+                Some(explanation) => format!("syntax error: {explanation}"),
+                None => "syntax error".to_string(),
+            };
+            out.push(syntax_diagnostic(rope, adjusted_range, message));
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_errors(child, rope, comments, delimiter_issues, out);
+    }
+}
+
+fn collect_delimiter_diagnostics(rope: &Rope, issues: &[DelimiterIssue]) -> Vec<Diagnostic> {
+    issues
+        .iter()
+        .map(|issue| {
+            syntax_diagnostic(
+                rope,
+                issue.span.start..issue.span.end,
+                format!("syntax error: {}", issue.message),
+            )
+        })
+        .collect()
+}
+
+/// Adjust a diagnostic's range to skip leading and trailing whitespace and
+/// valid comments. Tree-sitter treats comments as extras, so recovered error
+/// nodes can include them at their boundaries; trimming them (like
+/// whitespace) keeps the highlighted range on the offending syntax.
 fn adjust_range_for_newlines(
     rope: &Rope,
-    mut range: std::ops::Range<usize>,
+    range: std::ops::Range<usize>,
+    comments: &[Span],
 ) -> std::ops::Range<usize> {
+    let mut range = range;
+    loop {
+        let previous = (range.start, range.end);
+        trim_whitespace(rope, &mut range);
+        if let Some(comment) = comments
+            .iter()
+            .find(|c| c.start == range.start && c.end <= range.end)
+        {
+            range.start = comment.end;
+        }
+        if let Some(comment) = comments
+            .iter()
+            .find(|c| c.end == range.end && c.start >= range.start)
+        {
+            range.end = comment.start;
+        }
+        trim_whitespace(rope, &mut range);
+        if (range.start, range.end) == previous {
+            break;
+        }
+    }
+    range
+}
+
+fn trim_whitespace(rope: &Rope, range: &mut std::ops::Range<usize>) {
     // Walk chars from the slice bounds instead of materializing the whole
     // document (`rope.to_string()`) and indexing by `chars().nth(byte)`.
     while range.start < range.end {
@@ -116,7 +354,188 @@ fn adjust_range_for_newlines(
         }
         range.end -= c.len_utf8();
     }
-    range
+}
+
+// ---------------------------------------------------------------------------
+// Syntax-error explanations for grammar-restricted statements
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum RestrictedKeyword {
+    Param,
+    Mesh,
+    Return,
+    Play,
+    Break,
+    Continue,
+}
+
+impl RestrictedKeyword {
+    fn from_node_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "param" => Some(Self::Param),
+            "mesh" => Some(Self::Mesh),
+            "return" => Some(Self::Return),
+            "play" => Some(Self::Play),
+            "break_statement" | "break" => Some(Self::Break),
+            "continue_statement" | "continue" => Some(Self::Continue),
+            _ => None,
+        }
+    }
+}
+
+fn explain_syntax_error(node: tree_sitter::Node, rope: &Rope) -> Option<&'static str> {
+    // Comments are leaves/children of recovered errors but never the syntax
+    // error itself.
+    if node.kind() == "comment" {
+        return None;
+    }
+    if let Some(keyword) = RestrictedKeyword::from_node_kind(node.kind()) {
+        if let Some(explanation) = keyword_explanation(keyword, node, rope) {
+            return Some(explanation);
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(explanation) = explain_syntax_error(child, rope) {
+            return Some(explanation);
+        }
+    }
+    None
+}
+
+fn keyword_explanation(
+    keyword: RestrictedKeyword,
+    node: tree_sitter::Node,
+    rope: &Rope,
+) -> Option<&'static str> {
+    match keyword {
+        RestrictedKeyword::Param => {
+            if next_non_whitespace_char(rope, node.end_byte()) == Some('[') {
+                Some("cannot destructure initialize a mesh or parameter")
+            } else if !in_top_level_section(node) {
+                Some("param can only be used in a top-level context")
+            } else {
+                None
+            }
+        }
+        RestrictedKeyword::Mesh => {
+            if next_non_whitespace_char(rope, node.end_byte()) == Some('[') {
+                Some("cannot destructure initialize a mesh or parameter")
+            } else {
+                None
+            }
+        }
+        RestrictedKeyword::Return => {
+            if matches!(
+                nearest_frame(node),
+                Some(FrameKind::Lambda | FrameKind::Block)
+            ) {
+                None
+            } else {
+                Some("return can only be used inside a lambda or block")
+            }
+        }
+        RestrictedKeyword::Play => {
+            if matches!(
+                nearest_frame(node),
+                Some(FrameKind::Slide | FrameKind::Anim)
+            ) {
+                None
+            } else {
+                Some("play can only be used inside a slide or anim block")
+            }
+        }
+        RestrictedKeyword::Break => {
+            if in_loop_context(node) {
+                None
+            } else {
+                Some("break can only be used inside a loop")
+            }
+        }
+        RestrictedKeyword::Continue => {
+            if in_loop_context(node) {
+                None
+            } else {
+                Some("continue can only be used inside a loop")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    RootFile,
+    Slide,
+    Lambda,
+    Block,
+    Anim,
+}
+
+/// The innermost compiler frame governing `node`: lambda, block, anim, slide
+/// root, or file root.
+fn nearest_frame(node: tree_sitter::Node) -> Option<FrameKind> {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        let frame = match parent.kind() {
+            "source_file" => Some(FrameKind::RootFile),
+            "slide_section" => Some(FrameKind::Slide),
+            "lambda" => Some(FrameKind::Lambda),
+            "block" => Some(FrameKind::Block),
+            "anim" => Some(FrameKind::Anim),
+            _ => None,
+        };
+        if frame.is_some() {
+            return frame;
+        }
+        current = parent.parent();
+    }
+    None
+}
+
+/// `param` declarations are only valid directly at a section root (file root
+/// or slide body), not inside control flow or another expression frame.
+fn in_top_level_section(node: tree_sitter::Node) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "if_statement" | "for_statement" | "while_statement" | "lambda" | "block" | "anim" => {
+                return false
+            }
+            "source_file" | "slide_section" => return true,
+            _ => {}
+        }
+        current = parent.parent();
+    }
+    false
+}
+
+/// Loop context is per compiler frame: an enclosing loop only counts if no
+/// lambda/block/anim frame boundary intervenes.
+fn in_loop_context(node: tree_sitter::Node) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "for_statement" | "while_statement" => return true,
+            "lambda" | "block" | "anim" | "source_file" | "slide_section" => return false,
+            _ => {}
+        }
+        current = parent.parent();
+    }
+    false
+}
+
+fn next_non_whitespace_char(rope: &Rope, mut byte: usize) -> Option<char> {
+    let char_idx = rope.try_byte_to_char(byte).ok()?;
+    let mut idx = char_idx;
+    loop {
+        let c = rope.get_char(idx)?;
+        if !c.is_whitespace() {
+            return Some(c);
+        }
+        byte += c.len_utf8();
+        idx = rope.try_byte_to_char(byte).ok()?;
+    }
 }
 
 /// Resolved file path for a document (import resolution base).

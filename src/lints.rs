@@ -76,6 +76,7 @@ pub fn compute(
         diagnostics.push(make_diag(doc, d.span, d.message.clone(), d.code));
     }
     diagnostics.extend(crate::scope_lints::compute(&doc.ast, doc, &analysis));
+    diagnostics.extend(crate::semantic_lints::compute(&doc.ast, doc));
 
     // 2. Unknown identifier (Warning), with a nearest-name suggestion.
     for u in analysis.uses() {
@@ -99,7 +100,12 @@ pub fn compute(
     check_assignments(&doc.ast, &analysis, doc, &mut diagnostics);
 
     // 4. Redeclaration (Warning), pointing at the first declaration.
-    for d in redeclaration(&analysis, doc) {
+    let duplicate_pattern_spans: std::collections::HashSet<crate::ast::Span> =
+        crate::semantic_lints::duplicate_patterns(&doc.ast)
+            .into_iter()
+            .map(|(span, _)| span)
+            .collect();
+    for d in redeclaration(&analysis, doc, &duplicate_pattern_spans) {
         diagnostics.push(d);
     }
 
@@ -142,6 +148,12 @@ fn severity_for(code: &str) -> DiagnosticSeverity {
         "mcld/arg-order" => DiagnosticSeverity::ERROR,
         "mcld/unresolved-import" => DiagnosticSeverity::ERROR,
         "mcld/slide-in-library" => DiagnosticSeverity::WARNING,
+        "mcld/param-context"
+        | "mcld/duplicate-pattern"
+        | "mcld/stateful-return"
+        | "mcld/default-lvalue-ref"
+        | "mcld/assign-target" => DiagnosticSeverity::ERROR,
+        "mcld/expression-unused" => DiagnosticSeverity::WARNING,
         "mcld/unused" | "mcld/redundant-parens" => DiagnosticSeverity::HINT,
         _ => DiagnosticSeverity::HINT,
     }
@@ -246,7 +258,7 @@ pub(crate) fn make_diag_code(
     make_diagnostic(doc, span.start..span.end, severity, message, code)
 }
 
-fn is_library_file(path: &Path) -> bool {
+pub(crate) fn is_library_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("mcl"))
@@ -295,6 +307,15 @@ fn check_assignments(
     crate::ast::for_each_expr(ast, &mut |e| {
         if let Expression::Assignment { lhs, .. } = e {
             let lhs = crate::ast::unparen(lhs);
+            for span in crate::semantic_lints::unassignable_targets(lhs) {
+                out.push(make_diag_code(
+                    doc,
+                    span,
+                    DiagnosticSeverity::ERROR,
+                    "expression is not assignable".to_string(),
+                    crate::semantic_lints::assign_target_code(),
+                ));
+            }
             // Get the base identifier being assigned to (handles identifiers, subscripts, access)
             let base = assignment_lhs_base(lhs);
             if let Some(Expression::Identifier(id)) = base {
@@ -319,11 +340,17 @@ fn check_assignments(
 // Redeclaration (same scope only; nested shadowing is not redeclaration)
 // ---------------------------------------------------------------------------
 
-fn redeclaration(analysis: &analysis::Analysis, doc: &Document) -> Vec<Diagnostic> {
+fn redeclaration(
+    analysis: &analysis::Analysis,
+    doc: &Document,
+    duplicate_pattern_spans: &std::collections::HashSet<crate::ast::Span>,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<(usize, &str)> = std::collections::HashSet::new();
     for d in analysis.definitions() {
-        if d.is_builtin {
+        // `_` is a wildcard/discard binding: repeated `let _ = ...` (notably
+        // the unused-expression quickfix) is intentional, not a redeclaration.
+        if d.is_builtin || d.name == "_" || duplicate_pattern_spans.contains(&d.span) {
             continue;
         }
         if !seen.insert((d.scope_id, d.name.as_str())) {
