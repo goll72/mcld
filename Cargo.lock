@@ -1018,7 +1018,7 @@ checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 [[package]]
 name = "tree-sitter-monocurl"
 version = "0.1.0"
-source = "git+https://github.com/goll72/tree-sitter-monocurl?branch=main#cfcc1f2be6d5a727e86ec2300742b9705ea04657"
+source = "git+https://github.com/goll72/tree-sitter-monocurl?branch=main#745a0635d57883546cfa84772411b50f6aae0f51"
 dependencies = [
  "cc",
  "tree-sitter-language",
