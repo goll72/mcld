@@ -18,6 +18,14 @@ fn make_state(stdlib: StdlibIndex) -> State {
     State::new(stdlib)
 }
 
+fn resolve(
+    state: &State,
+    doc: &Document,
+    item: &async_lsp::lsp_types::CompletionItem,
+) -> async_lsp::lsp_types::CompletionItem {
+    complete::resolve_completion_item_in_document(state, doc, item.clone())
+}
+
 #[test]
 fn completion_mesh_constructors() {
     let src = "import std.mesh\nlet c = Cir\n";
@@ -137,6 +145,9 @@ fn completion_stdlib_symbols_derived_from_index() {
     );
     // … with a signature in detail …
     let circle = items.iter().find(|i| i.label == "Circle").unwrap();
+    assert!(circle.detail.is_none(), "detail is resolved lazily");
+    assert!(circle.documentation.is_none(), "docs are resolved lazily");
+    let circle = resolve(&state, &doc, circle);
     assert!(
         circle.detail.as_deref().unwrap_or("").contains("radius"),
         "detail carries the signature: {:?}",
@@ -203,6 +214,7 @@ fn completion_operator_signature_moves_target_after_braces() {
         .iter()
         .find(|i| i.label == "center")
         .expect("center item");
+    let center = resolve(&state, &doc, center);
     assert_eq!(
         center.detail.as_deref(),
         Some("center{center, filter = nil} foo")
@@ -223,6 +235,7 @@ fn completion_local_operator_signature_moves_target_after_braces() {
     let ctx = complete::CompletionContext::new(&state, &doc, pos);
     let items = ctx.provide();
     let op = items.iter().find(|i| i.label == "op").expect("local op");
+    let op = resolve(&state, &doc, op);
     assert_eq!(op.kind, Some(CompletionItemKind::OPERATOR));
     assert_eq!(op.detail.as_deref(), Some("op{x, y} foo"));
 }
@@ -407,6 +420,7 @@ fn completion_lambda_local_is_a_function() {
     let ctx = complete::CompletionContext::new(&state, &doc, pos);
     let items = ctx.provide();
     let f = items.iter().find(|i| i.label == "f").expect("local f");
+    let f = resolve(&state, &doc, f);
     assert_eq!(
         f.kind,
         Some(async_lsp::lsp_types::CompletionItemKind::FUNCTION)
@@ -479,8 +493,12 @@ fn completion_local_definition_includes_user_docs() {
     let stdlib = StdlibIndex::build();
     let byte = src.find("print dbl").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
-    let items = complete::CompletionContext::new(&State::new(stdlib), &doc, pos).provide();
+    let state = State::new(stdlib);
+    let items = complete::CompletionContext::new(&state, &doc, pos).provide();
     let item = items.iter().find(|i| i.label == "dbl").expect("local dbl");
+    assert!(item.detail.is_none(), "local detail is resolved lazily");
+    assert!(item.documentation.is_none(), "local docs are lazy");
+    let item = resolve(&state, &doc, item);
     let documentation = item.documentation.as_ref().expect("documentation");
     let text = match documentation {
         async_lsp::lsp_types::Documentation::MarkupContent(markup) => markup.value.as_str(),
@@ -538,7 +556,10 @@ fn completion_imported_exports_and_module_docs_are_structured() {
         .iter()
         .find(|i| i.label == "add")
         .expect("imported add");
-    let text = documentation_text(add);
+    assert!(add.detail.is_none(), "user signature is resolved lazily");
+    assert!(add.documentation.is_none(), "user docs are resolved lazily");
+    let add = resolve(&state, &expression_doc, add);
+    let text = documentation_text(&add);
     assert!(text.contains("Module summary."), "{text}");
     assert!(text.contains("input value"), "{text}");
     assert!(text.contains("**Options:**"), "{text}");
@@ -563,7 +584,9 @@ fn completion_imported_exports_and_module_docs_are_structured() {
         .iter()
         .find(|i| i.label == "utils")
         .expect("utils module");
-    let text = documentation_text(module);
+    assert!(module.documentation.is_none(), "module docs are lazy");
+    let module = resolve(&state, &import_doc, module);
+    let text = documentation_text(&module);
     assert!(text.contains("Module summary."), "{text}");
     assert!(text.contains("Module description."), "{text}");
     assert!(

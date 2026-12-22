@@ -11,6 +11,7 @@ pub mod code_actions;
 pub mod complete;
 pub mod cursor;
 pub mod document;
+pub mod document_links;
 pub mod document_symbols;
 pub mod folding;
 pub mod goto;

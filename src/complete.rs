@@ -14,17 +14,164 @@
 use crate::ast::{Expression, Statement};
 use crate::document::Document;
 use crate::positions::{byte_range_to_lsp, position_to_byte};
-use crate::state::State;
+use crate::state::{Docs, State};
 use crate::stdlib::{ModuleIndex, SymKind, Symbol};
 use async_lsp::lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, Documentation, InsertTextFormat,
-    MarkupContent, MarkupKind, Position, TextEdit,
+    MarkupContent, MarkupKind, Position, TextEdit, Url,
 };
 
 pub struct CompletionContext<'a> {
     state: &'a State,
     doc: &'a Document,
     position: Position,
+}
+
+/// Opaque data sent back by the client when it asks to resolve a completion
+/// item. The initial completion response keeps all editing and sorting fields;
+/// only metadata that can be expensive to compute is resolved here.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CompletionResolveData {
+    StdlibSymbol {
+        module: String,
+        name: String,
+    },
+    StdlibModule {
+        module: String,
+    },
+    UserSymbol {
+        path: String,
+        name: String,
+    },
+    UserModule {
+        path: String,
+    },
+    Local {
+        uri: String,
+        name: String,
+        start: usize,
+        end: usize,
+    },
+}
+
+fn completion_data(data: CompletionResolveData) -> serde_json::Value {
+    serde_json::to_value(data).expect("completion resolve data is serializable")
+}
+
+/// Fill the lazily computed metadata of an item returned by [`CompletionContext`].
+/// Unknown or missing data is returned unchanged, which also makes this safe for
+/// clients that send arbitrary completion items back to the server. Local resolve
+/// data identifies the originating document in `docs`; stdlib and user-module
+/// items do not need a document lookup.
+pub fn resolve_completion_item(state: &State, docs: &Docs, item: CompletionItem) -> CompletionItem {
+    let local_uri = item
+        .data
+        .clone()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .and_then(|data| match data {
+            CompletionResolveData::Local { uri, .. } => Some(uri),
+            _ => None,
+        });
+    if let Some(uri) = local_uri {
+        let Ok(url) = Url::parse(&uri) else {
+            return item;
+        };
+        let Some(shared) = docs.get(&url) else {
+            return item;
+        };
+        let doc = shared.read();
+        return resolve_completion_item_inner(state, item, Some((&url, &doc)));
+    }
+    resolve_completion_item_inner(state, item, None)
+}
+
+/// Resolve an item using a known originating document (useful for embedders
+/// that do not use the server's document registry).
+pub fn resolve_completion_item_in_document(
+    state: &State,
+    doc: &Document,
+    item: CompletionItem,
+) -> CompletionItem {
+    resolve_completion_item_inner(state, item, Some((&doc.url, doc)))
+}
+
+fn resolve_completion_item_inner(
+    state: &State,
+    mut item: CompletionItem,
+    local_doc: Option<(&Url, &Document)>,
+) -> CompletionItem {
+    let Some(data) = item
+        .data
+        .clone()
+        .and_then(|value| serde_json::from_value(value).ok())
+    else {
+        return item;
+    };
+
+    match data {
+        CompletionResolveData::StdlibSymbol { module, name } => {
+            if let Some(symbol) = state.stdlib.lookup_in(&name, &module) {
+                item.detail = stdlib_detail(symbol);
+                item.documentation = stdlib_documentation(symbol);
+            }
+        }
+        CompletionResolveData::StdlibModule { module } => {
+            if let Some(module_index) = state.stdlib.module_symbols(&module) {
+                item.documentation = crate::imports::module_docs_from_source(module_index.source)
+                    .map(markdown_documentation);
+            }
+        }
+        CompletionResolveData::UserSymbol { path, name } => {
+            let path = std::path::PathBuf::from(path);
+            if let Some(meta) = crate::imports::module_symbol_meta(&path, &name) {
+                let (kind, detail) = user_symbol_kind_detail(&meta);
+                item.kind = Some(kind);
+                item.detail = Some(detail);
+                item.documentation = user_symbol_documentation(&meta);
+            }
+        }
+        CompletionResolveData::UserModule { path } => {
+            let path = std::path::PathBuf::from(path);
+            item.documentation = Some(match crate::imports::module_docs(&path) {
+                Some(docs) => markdown_documentation(docs),
+                None => Documentation::String(path.display().to_string()),
+            });
+        }
+        CompletionResolveData::Local {
+            uri,
+            name,
+            start,
+            end,
+        } => {
+            let Some((expected_uri, doc)) = local_doc else {
+                return item;
+            };
+            if expected_uri.as_str() != uri {
+                return item;
+            }
+            let analysis = doc.analysis(&state.stdlib);
+            let Some(definition) = analysis.definitions().iter().find(|definition| {
+                definition.name == name
+                    && definition.span.start == start
+                    && definition.span.end == end
+            }) else {
+                return item;
+            };
+            let (kind, detail) = local_kind_detail(definition);
+            item.kind = Some(kind);
+            item.detail = Some(detail);
+            item.documentation = local_documentation(doc, definition);
+        }
+    }
+    item
+}
+
+fn markdown_documentation(value: String) -> Documentation {
+    Documentation::MarkupContent(MarkupContent {
+        kind: MarkupKind::Markdown,
+        value,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,14 +656,11 @@ impl<'a> CompletionContext<'a> {
                 label: mi.name.to_string(),
                 kind: Some(CompletionItemKind::MODULE),
                 detail: Some("stdlib module".to_string()),
-                documentation: crate::imports::module_docs_from_source(mi.source).map(|d| {
-                    Documentation::MarkupContent(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: d,
-                    })
-                }),
                 sort_text: Some(format!("1{}", mi.name)),
                 text_edit: Some(CompletionTextEdit::Edit(edit(mi.name.to_string()))),
+                data: Some(completion_data(CompletionResolveData::StdlibModule {
+                    module: mi.name.to_string(),
+                })),
                 ..Default::default()
             });
         }
@@ -524,21 +668,15 @@ impl<'a> CompletionContext<'a> {
         // 2. User modules: files under the roots, named relative to the
         //    document's directory (the way an import spells a sibling module).
         for (name, path) in self.user_modules() {
-            let docs = crate::imports::module_docs(&path);
-            let documentation = Some(match docs {
-                Some(md) => Documentation::MarkupContent(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: md,
-                }),
-                None => Documentation::String(path.display().to_string()),
-            });
             out.push(CompletionItem {
                 label: name.clone(),
                 kind: Some(CompletionItemKind::MODULE),
                 detail: Some("module".to_string()),
-                documentation,
                 sort_text: Some(format!("2{name}")),
                 text_edit: Some(CompletionTextEdit::Edit(edit(name))),
+                data: Some(completion_data(CompletionResolveData::UserModule {
+                    path: path.to_string_lossy().into_owned(),
+                })),
                 ..Default::default()
             });
         }
@@ -589,8 +727,9 @@ impl<'a> CompletionContext<'a> {
         out
     }
 
-    /// Symbols exported by imported user modules. Metadata is collected in
-    /// one pass per module, including signatures and preceding doc comments.
+    /// Symbols exported by imported user modules. Export names are already
+    /// available from the lightweight import scanner; signatures, kinds and
+    /// documentation are parsed only if the client resolves the selected item.
     fn user_module_items(&self, prefix: &str) -> Vec<CompletionItem> {
         let mut out = Vec::new();
         let analysis = self.doc.analysis(&self.state.stdlib);
@@ -600,10 +739,9 @@ impl<'a> CompletionContext<'a> {
             let Some(path) = path else {
                 continue;
             };
-            let exported: std::collections::HashSet<&str> =
-                symbols.iter().map(String::as_str).collect();
-            for (name, meta) in crate::imports::module_symbols_meta(&path) {
-                if !name.starts_with(prefix) || !exported.contains(name.as_str()) {
+            let path_data = path.to_string_lossy().into_owned();
+            for name in symbols {
+                if !name.starts_with(prefix) {
                     continue;
                 }
                 // Match hover/goto resolution: an imported stdlib symbol
@@ -617,43 +755,17 @@ impl<'a> CompletionContext<'a> {
                 }) {
                     continue;
                 }
-                let crate::imports::UserSymbolMeta {
-                    signature,
-                    is_operator,
-                    docs,
-                    kind_label,
-                    ..
-                } = meta;
-                let (kind, detail) = if let Some(signature) = signature {
-                    (
-                        if is_operator {
-                            CompletionItemKind::OPERATOR
-                        } else {
-                            CompletionItemKind::FUNCTION
-                        },
-                        signature,
-                    )
-                } else {
-                    let kind = match kind_label {
-                        "mesh binding" => CompletionItemKind::CLASS,
-                        "param binding" => CompletionItemKind::PROPERTY,
-                        _ => CompletionItemKind::VARIABLE,
-                    };
-                    (kind, kind_label.to_string())
-                };
-                let documentation = docs.as_ref().and_then(|docs| docs.to_markdown()).map(|md| {
-                    Documentation::MarkupContent(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: md,
-                    })
-                });
                 out.push(CompletionItem {
                     label: name.clone(),
-                    kind: Some(kind),
-                    detail: Some(detail),
-                    documentation,
+                    // The exact kind is refined by resolve, when the module's
+                    // declaration metadata is available.
+                    kind: Some(CompletionItemKind::VARIABLE),
                     sort_text: Some(format!("1{name}")),
-                    filter_text: Some(name),
+                    filter_text: Some(name.clone()),
+                    data: Some(completion_data(CompletionResolveData::UserSymbol {
+                        path: path_data.clone(),
+                        name,
+                    })),
                     ..Default::default()
                 });
             }
@@ -662,58 +774,39 @@ impl<'a> CompletionContext<'a> {
     }
 
     fn local_items(&self) -> Vec<CompletionItem> {
-        // only definitions visible at the cursor (scope + order).
+        // Only definitions visible at the cursor (scope + order). The
+        // definition's identity is enough to recompute its detail and docs on
+        // resolve without retaining a borrow of the analysis in `data`.
         let analysis = self.doc.analysis(&self.state.stdlib);
         let byte = position_to_byte(&self.doc.rope, self.position);
-        let text = self.doc.text();
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for d in analysis.definitions_visible_at(byte) {
             if seen.insert(d.name.clone()) {
-                // Lambda-bound names are functions: offer them as such with
-                // their signature as detail, like stdlib functions.
-                let (kind, detail) = match &d.signature {
-                    Some(sig) => (
-                        if d.is_operator {
-                            CompletionItemKind::OPERATOR
-                        } else {
-                            CompletionItemKind::FUNCTION
-                        },
-                        sig.clone(),
-                    ),
-                    None => (
-                        match d.kind {
-                            crate::analysis::DefKind::Let => CompletionItemKind::VARIABLE,
-                            crate::analysis::DefKind::Var => CompletionItemKind::VARIABLE,
-                            crate::analysis::DefKind::Mesh => CompletionItemKind::CLASS,
-                            crate::analysis::DefKind::Param => CompletionItemKind::PROPERTY,
-                            crate::analysis::DefKind::Arg => CompletionItemKind::VARIABLE,
-                        },
-                        format!("{:?}", d.kind),
-                    ),
-                };
-                let documentation = if !d.is_builtin {
-                    crate::stdlib::docs::decl_stmt_start(&self.doc.ast, d.span)
-                        .and_then(|start| {
-                            crate::stdlib::docs::extract_preceding(&text, &self.doc.comments, start)
-                        })
-                        .and_then(|docs| docs.to_markdown())
-                        .map(|md| {
-                            Documentation::MarkupContent(MarkupContent {
-                                kind: MarkupKind::Markdown,
-                                value: md,
-                            })
-                        })
+                // Builtins have no source declaration to resolve again; their
+                // cheap detail stays eager, as it was before lazy resolve.
+                let (kind, detail, data) = if d.is_builtin {
+                    let (kind, detail) = local_kind_detail(d);
+                    (kind, Some(detail), None)
                 } else {
-                    None
+                    (
+                        local_kind(d),
+                        None,
+                        Some(completion_data(CompletionResolveData::Local {
+                            uri: self.doc.url.to_string(),
+                            name: d.name.clone(),
+                            start: d.span.start,
+                            end: d.span.end,
+                        })),
+                    )
                 };
                 out.push(CompletionItem {
                     label: d.name.clone(),
                     kind: Some(kind),
-                    detail: Some(detail),
-                    documentation,
+                    detail,
                     sort_text: Some(format!("0{:0>4}", out.len())),
                     filter_text: Some(d.name.clone()),
+                    data,
                     ..Default::default()
                 });
             }
@@ -843,15 +936,81 @@ impl<'a> CompletionContext<'a> {
     }
 }
 
+fn local_kind(definition: &crate::analysis::Definition) -> CompletionItemKind {
+    if definition.signature.is_some() {
+        if definition.is_operator {
+            CompletionItemKind::OPERATOR
+        } else {
+            CompletionItemKind::FUNCTION
+        }
+    } else {
+        match definition.kind {
+            crate::analysis::DefKind::Let => CompletionItemKind::VARIABLE,
+            crate::analysis::DefKind::Var => CompletionItemKind::VARIABLE,
+            crate::analysis::DefKind::Mesh => CompletionItemKind::CLASS,
+            crate::analysis::DefKind::Param => CompletionItemKind::PROPERTY,
+            crate::analysis::DefKind::Arg => CompletionItemKind::VARIABLE,
+        }
+    }
+}
+
+fn local_kind_detail(definition: &crate::analysis::Definition) -> (CompletionItemKind, String) {
+    let detail = match &definition.signature {
+        Some(signature) => signature.clone(),
+        None => format!("{:?}", definition.kind),
+    };
+    (local_kind(definition), detail)
+}
+
+fn local_documentation(
+    doc: &Document,
+    definition: &crate::analysis::Definition,
+) -> Option<Documentation> {
+    if definition.is_builtin {
+        return None;
+    }
+    let text = doc.text();
+    crate::stdlib::docs::decl_stmt_start(&doc.ast, definition.span)
+        .and_then(|start| crate::stdlib::docs::extract_preceding(&text, &doc.comments, start))
+        .and_then(|docs| docs.to_markdown())
+        .map(markdown_documentation)
+}
+
 /// Build one completion item for a stdlib symbol.
 fn stdlib_item(
     sym: &Symbol,
-    _mi: &ModuleIndex,
+    mi: &ModuleIndex,
     already_imported: bool,
     import_edit: Option<TextEdit>,
 ) -> CompletionItem {
     let kind = completion_kind(sym);
-    let detail = if sym.signature.is_empty() {
+    // Relevance: operators/constructors/functions first, then constants,
+    // then variables; then by name.
+    let rank = match sym.kind {
+        SymKind::Operator | SymKind::Constructor | SymKind::Function => "1",
+        SymKind::Constant => "2",
+        SymKind::Variable => "3",
+    };
+    CompletionItem {
+        label: sym.name.clone(),
+        kind: Some(kind),
+        sort_text: Some(format!("{rank}{}", sym.name)),
+        filter_text: Some(sym.name.clone()),
+        additional_text_edits: if already_imported {
+            None
+        } else {
+            import_edit.map(|e| vec![e])
+        },
+        data: Some(completion_data(CompletionResolveData::StdlibSymbol {
+            module: mi.name.to_string(),
+            name: sym.name.clone(),
+        })),
+        ..Default::default()
+    }
+}
+
+fn stdlib_detail(sym: &Symbol) -> Option<String> {
+    if sym.signature.is_empty() {
         None
     } else if sym.is_operator && !sym.params.is_empty() {
         // Operator calls put the target expression after the braces:
@@ -868,34 +1027,38 @@ fn stdlib_item(
         Some(format!("{}{{{}}} foo", sym.name, rest.join(", ")))
     } else {
         Some(format!("{}{}", sym.name, sym.signature))
-    };
-    let documentation = stdlib_docs(sym).map(|md| {
-        Documentation::MarkupContent(MarkupContent {
-            kind: MarkupKind::Markdown,
-            value: md,
-        })
-    });
-    // Relevance: operators/constructors/functions first, then constants,
-    // then variables; then by name.
-    let rank = match sym.kind {
-        SymKind::Operator | SymKind::Constructor | SymKind::Function => "1",
-        SymKind::Constant => "2",
-        SymKind::Variable => "3",
-    };
-    CompletionItem {
-        label: sym.name.clone(),
-        kind: Some(kind),
-        detail,
-        documentation,
-        sort_text: Some(format!("{rank}{}", sym.name)),
-        filter_text: Some(sym.name.clone()),
-        additional_text_edits: if already_imported {
-            None
-        } else {
-            import_edit.map(|e| vec![e])
-        },
-        ..Default::default()
     }
+}
+
+fn stdlib_documentation(sym: &Symbol) -> Option<Documentation> {
+    stdlib_docs(sym).map(markdown_documentation)
+}
+
+fn user_symbol_kind_detail(meta: &crate::imports::UserSymbolMeta) -> (CompletionItemKind, String) {
+    if let Some(signature) = &meta.signature {
+        (
+            if meta.is_operator {
+                CompletionItemKind::OPERATOR
+            } else {
+                CompletionItemKind::FUNCTION
+            },
+            signature.clone(),
+        )
+    } else {
+        let kind = match meta.kind_label {
+            "mesh binding" => CompletionItemKind::CLASS,
+            "param binding" => CompletionItemKind::PROPERTY,
+            _ => CompletionItemKind::VARIABLE,
+        };
+        (kind, meta.kind_label.to_string())
+    }
+}
+
+fn user_symbol_documentation(meta: &crate::imports::UserSymbolMeta) -> Option<Documentation> {
+    meta.docs
+        .as_ref()
+        .and_then(|docs| docs.to_markdown())
+        .map(markdown_documentation)
 }
 
 fn completion_kind(sym: &Symbol) -> CompletionItemKind {

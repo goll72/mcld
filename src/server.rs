@@ -748,7 +748,7 @@ impl LanguageServer for Backend {
                         lsp_types::TextDocumentSyncKind::INCREMENTAL,
                     )),
                     completion_provider: Some(lsp_types::CompletionOptions {
-                        resolve_provider: Some(false),
+                        resolve_provider: Some(true),
                         trigger_characters: Some(vec![
                             ".".into(),
                             "(".into(),
@@ -759,6 +759,10 @@ impl LanguageServer for Backend {
                     }),
                     hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
                     definition_provider: Some(lsp_types::OneOf::Left(true)),
+                    document_link_provider: Some(lsp_types::DocumentLinkOptions {
+                        resolve_provider: Some(false),
+                        work_done_progress_options: Default::default(),
+                    }),
                     references_provider: Some(lsp_types::OneOf::Left(true)),
                     code_action_provider: Some(lsp_types::CodeActionProviderCapability::Options(
                         lsp_types::CodeActionOptions {
@@ -785,7 +789,10 @@ impl LanguageServer for Backend {
                     ),
                     diagnostic_provider: Some(lsp_types::DiagnosticServerCapabilities::Options(
                         lsp_types::DiagnosticOptions {
-                            identifier: Some("mcld".to_string()),
+                            // Push and pull diagnostics describe the same findings.  Leaving the
+                            // identifier unset keeps clients such as Mitos from storing them in
+                            // separate push and pull namespaces.
+                            identifier: None,
                             inter_file_dependencies: true,
                             workspace_diagnostics: false,
                             work_done_progress_options: Default::default(),
@@ -1229,6 +1236,36 @@ impl LanguageServer for Backend {
                 "completion items"
             );
             Ok(Some(lsp_types::CompletionResponse::Array(items)))
+        })
+    }
+
+    fn completion_item_resolve(
+        &mut self,
+        params: lsp_types::CompletionItem,
+    ) -> BoxFuture<'static, Result<lsp_types::CompletionItem, Self::Error>> {
+        let state = self.state.clone();
+        let docs = self.docs.clone();
+        Box::pin(async move {
+            let st = state.read().await;
+            Ok(crate::complete::resolve_completion_item(&st, &docs, params))
+        })
+    }
+
+    fn document_link(
+        &mut self,
+        params: lsp_types::DocumentLinkParams,
+    ) -> BoxFuture<'static, Result<Option<Vec<lsp_types::DocumentLink>>, Self::Error>> {
+        let state = self.state.clone();
+        let docs = self.docs.clone();
+        let uri = params.text_document.uri;
+        Box::pin(async move {
+            let st = state.read().await;
+            let Some(shared) = docs.get(&uri) else {
+                tracing::warn!(uri = %uri, "document links for an unknown document");
+                return Ok(None);
+            };
+            let doc = shared.read();
+            Ok(Some(crate::document_links::document_links(&st, &doc)))
         })
     }
 

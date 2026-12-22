@@ -65,10 +65,14 @@ pub struct CallAt<'a> {
 }
 
 /// The module path of an import statement, as its own token: the span of
-/// the dotted name after the `import` keyword.
+/// the dotted name after the `import` keyword and any whitespace before it.
+///
+/// The grammar keeps dots immediate, so the module's byte length is also its
+/// source length. Using the end of the import span avoids including the
+/// whitespace between `import` and the module in navigation/link ranges.
 pub fn import_module_span(import: &crate::ast::Import) -> Span {
     let source = import.span;
-    let start = source.start + "import".len();
+    let start = source.end.saturating_sub(import.module.len());
     Span::new(start, source.end)
 }
 

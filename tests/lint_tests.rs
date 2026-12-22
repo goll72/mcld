@@ -928,6 +928,23 @@ fn effectless_expressions_are_unused_warnings() {
 }
 
 #[test]
+fn single_effectless_expression_is_reported_once() {
+    let src = "let x = 1\nx";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let diags = lints::compute(&doc, &stdlib, &None);
+    let unused: Vec<_> = diags
+        .iter()
+        .filter(|d| d.code.as_ref().is_some_and(|code| {
+            matches!(code, async_lsp::lsp_types::NumberOrString::String(code) if code == "mcld/expression-unused")
+        }))
+        .collect();
+    assert_eq!(unused.len(), 1, "{diags:?}");
+    assert_eq!(unused[0].range.start.line, 1, "{diags:?}");
+}
+
+#[test]
 fn effectful_expressions_are_not_flagged_unused() {
     let msgs = messages_in(
         "var v = 1\nv = 2\nvar arr = [1, 2]\narr[0] = 3\nprint v\nprint arr\n",

@@ -149,6 +149,8 @@ async fn full_handshake_open_change_and_requests() {
     );
     assert_eq!(caps["hoverProvider"], true);
     assert_eq!(caps["definitionProvider"], true);
+    assert_eq!(caps["documentLinkProvider"]["resolveProvider"], false);
+    assert_eq!(caps["completionProvider"]["resolveProvider"], true);
     assert_eq!(caps["referencesProvider"], true);
     assert!(
         caps["renameProvider"] == true || caps["renameProvider"]["prepareProvider"] == true,
@@ -173,6 +175,14 @@ async fn full_handshake_open_change_and_requests() {
     assert!(caps["semanticTokensProvider"].is_object());
     assert_eq!(caps["semanticTokensProvider"]["full"]["delta"], true);
     assert!(caps["diagnosticProvider"].is_object());
+    // Mitos treats push diagnostics and pull diagnostics with different identifiers as
+    // separate providers.  mcld publishes the same findings through both channels, so they
+    // must share the default (unidentified) provider namespace.
+    assert!(
+        caps["diagnosticProvider"]["identifier"].is_null(),
+        "pull diagnostics must not use a separate identifier: {:?}",
+        caps["diagnosticProvider"]
+    );
     let code_action_kinds = caps["codeActionProvider"]["codeActionKinds"]
         .as_array()
         .expect("code action kinds advertised");
@@ -1099,4 +1109,183 @@ async fn pull_diagnostics_and_semantic_token_deltas() {
 
     let _ = request(&mut stdin, &mut stdout, 8, "shutdown", json!(null)).await;
     notify(&mut stdin, "exit", json!(null)).await;
+}
+
+#[tokio::test]
+async fn single_expression_unused_diagnostic_over_lsp() {
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let _ = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({"capabilities": {}}),
+    )
+    .await;
+    notify(&mut stdin, "initialized", json!({})).await;
+    let uri = Url::parse("file:///tmp/mcld-single-expression-unused.mcs").unwrap();
+    notify(
+        &mut stdin,
+        "textDocument/didOpen",
+        serde_json::to_value(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: uri.clone(),
+                language_id: "monocurl".into(),
+                version: 1,
+                text: "let x = 1\nx".into(),
+            },
+        })
+        .unwrap(),
+    )
+    .await;
+    let response = request(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": uri}}),
+    )
+    .await;
+    let items = response["result"]["items"].as_array().expect("diagnostics");
+    let unused: Vec<_> = items
+        .iter()
+        .filter(|item| item["code"] == "mcld/expression-unused")
+        .collect();
+    assert_eq!(unused.len(), 1, "{response:?}");
+    assert_eq!(unused[0]["range"]["start"]["line"], 1, "{response:?}");
+    let _ = request(&mut stdin, &mut stdout, 3, "shutdown", json!(null)).await;
+    notify(&mut stdin, "exit", json!(null)).await;
+}
+
+#[tokio::test]
+async fn document_links_and_completion_resolve_over_lsp() {
+    let dir = std::env::temp_dir().join(format!("mcld-lsp-links-resolve-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("utils.mcl"), "## Adds one.\nlet add = |x| x\n").unwrap();
+
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let root_uri = Url::from_file_path(&dir).unwrap();
+    let init = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({"capabilities": {}, "rootUri": root_uri}),
+    )
+    .await;
+    assert_eq!(
+        init["result"]["capabilities"]["documentLinkProvider"]["resolveProvider"],
+        false
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["completionProvider"]["resolveProvider"],
+        true
+    );
+    notify(&mut stdin, "initialized", json!({})).await;
+
+    let uri = Url::from_file_path(dir.join("main.mcl")).unwrap();
+    let text = "import std.math\nimport std.mesh\nimport utils\n## Local docs.\nlet local = |x| x\nprint \n";
+    notify(
+        &mut stdin,
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri,
+            "languageId": "monocurl",
+            "version": 1,
+            "text": text,
+        }}),
+    )
+    .await;
+
+    let links = request(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "textDocument/documentLink",
+        json!({"textDocument": {"uri": uri}}),
+    )
+    .await;
+    let links = links["result"].as_array().expect("document links");
+    assert_eq!(links.len(), 3, "{links:?}");
+    assert!(links.iter().any(|link| link["target"]
+        .as_str()
+        .is_some_and(|target| target.ends_with("math.mcl"))));
+    assert!(links.iter().any(|link| link["target"]
+        .as_str()
+        .is_some_and(|target| target.ends_with("mesh.mcl"))));
+    assert!(links.iter().any(|link| link["target"]
+        .as_str()
+        .is_some_and(|target| target.ends_with("utils.mcl"))));
+
+    let completion = request(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "textDocument/completion",
+        json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": 5, "character": 6},
+        }),
+    )
+    .await;
+    let items = completion["result"].as_array().expect("completion items");
+    let circle = items
+        .iter()
+        .find(|item| item["label"] == "Circle")
+        .expect("Circle completion");
+    assert!(circle["detail"].is_null());
+    assert!(circle["documentation"].is_null());
+    assert!(circle["data"].is_object());
+    let resolved = request(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "completionItem/resolve",
+        circle.clone(),
+    )
+    .await;
+    assert!(resolved["result"]["detail"]
+        .as_str()
+        .is_some_and(|detail| detail.contains("radius")));
+
+    let add = items
+        .iter()
+        .find(|item| item["label"] == "add")
+        .expect("user module completion");
+    let resolved_add = request(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "completionItem/resolve",
+        add.clone(),
+    )
+    .await;
+    assert!(resolved_add["result"]["detail"].as_str().is_some());
+    assert!(!resolved_add["result"]["documentation"].is_null());
+
+    let local = items
+        .iter()
+        .find(|item| item["label"] == "local")
+        .expect("local completion");
+    assert!(local["detail"].is_null());
+    assert!(local["documentation"].is_null());
+    let resolved_local = request(
+        &mut stdin,
+        &mut stdout,
+        6,
+        "completionItem/resolve",
+        local.clone(),
+    )
+    .await;
+    assert!(resolved_local["result"]["detail"]
+        .as_str()
+        .is_some_and(|detail| detail.contains("|x|")));
+    assert!(resolved_local["result"]["documentation"]
+        .to_string()
+        .contains("Local docs."));
+
+    let _ = request(&mut stdin, &mut stdout, 7, "shutdown", json!(null)).await;
+    notify(&mut stdin, "exit", json!(null)).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
