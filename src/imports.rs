@@ -73,6 +73,7 @@ struct CachedModule {
     modified: Option<std::time::SystemTime>,
     ast: Arc<Ast>,
     source: Arc<str>,
+    comments: Arc<Vec<crate::parse::Comment>>,
 }
 
 fn parsed_cache() -> &'static ParsedCache {
@@ -166,6 +167,7 @@ pub fn module_with_source(path: &Path) -> Option<LoadedModule> {
                     path: path.to_path_buf(),
                     ast: Arc::clone(&entry.ast),
                     source: Arc::clone(&entry.source),
+                    comments: Arc::clone(&entry.comments),
                 });
             }
         }
@@ -175,6 +177,7 @@ pub fn module_with_source(path: &Path) -> Option<LoadedModule> {
     let source_str = std::fs::read_to_string(path).ok()?;
     let mut parser = crate::parse::MonocurlParser::new().ok()?;
     let tree = parser.parse(&source_str, None);
+    let comments = Arc::new(crate::parse::comments(&tree, &source_str));
     let ast = Arc::new(crate::ast_build::build(&tree, &source_str));
     let source: Arc<str> = Arc::from(source_str);
     if let Ok(mut cache) = parsed_cache().lock() {
@@ -184,6 +187,7 @@ pub fn module_with_source(path: &Path) -> Option<LoadedModule> {
                     path: path.to_path_buf(),
                     ast: Arc::clone(&entry.ast),
                     source: Arc::clone(&entry.source),
+                    comments: Arc::clone(&entry.comments),
                 });
             }
         }
@@ -193,6 +197,7 @@ pub fn module_with_source(path: &Path) -> Option<LoadedModule> {
                 modified,
                 ast: Arc::clone(&ast),
                 source: Arc::clone(&source),
+                comments: Arc::clone(&comments),
             },
         );
     }
@@ -205,6 +210,7 @@ pub fn module_with_source(path: &Path) -> Option<LoadedModule> {
         path: path.to_path_buf(),
         ast,
         source,
+        comments,
     })
 }
 
@@ -213,6 +219,7 @@ pub struct LoadedModule {
     pub path: PathBuf,
     pub ast: Arc<Ast>,
     pub source: Arc<str>,
+    pub comments: Arc<Vec<crate::parse::Comment>>,
 }
 
 /// Top-level exported binding names of a module (`let`/`var`/`mesh`/`param`).
@@ -587,6 +594,13 @@ pub fn import_resolves_with_roots(
     resolve_user_import_with_roots(importing_file, module, roots).is_some()
 }
 
+fn structured_module_docs(source: &str) -> Option<crate::stdlib::Docs> {
+    let mut parser = crate::parse::MonocurlParser::new().ok()?;
+    let tree = parser.parse(source, None);
+    let comments = crate::parse::comments(&tree, source);
+    crate::stdlib::docs::extract_module(source, &comments)
+}
+
 /// The module description for hover: the doc block at the top of a module
 /// file (`##` lines), flattened to a short paragraph. `None` when the file
 /// has no doc block.
@@ -599,6 +613,9 @@ pub fn module_docs(path: &Path) -> Option<String> {
 /// Accepts `##` doc comments and plain `#` line comments. Stops at the first
 /// non-comment line. Returns a flattened paragraph (used for inline summaries).
 pub fn module_docs_from_source(source: &str) -> Option<String> {
+    if let Some(docs) = structured_module_docs(source) {
+        return docs.to_markdown();
+    }
     let mut out: Vec<String> = Vec::new();
 
     for line in source.lines() {
@@ -642,6 +659,9 @@ fn extract_comment_line(trimmed: &str) -> Option<String> {
 /// Preserves fenced code blocks (```) as Markdown code blocks so they
 /// get syntax highlighted in the hover popup.
 pub fn module_docs_hover(source: &str) -> Option<String> {
+    if let Some(docs) = structured_module_docs(source) {
+        return docs.to_markdown();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut in_code_fence = false;
     let mut fence_lang = String::new();
@@ -893,7 +913,7 @@ pub fn module_callable_params(
             if binding == name {
                 let value = crate::ast::unparen(value);
                 let lambda = crate::ast::value_lambda(value)?;
-                let is_operator = matches!(value, crate::ast::Expression::Operator(_));
+                let is_operator = crate::ast::value_is_operator(value);
                 let params = lambda
                     .args
                     .iter()
@@ -904,6 +924,154 @@ pub fn module_callable_params(
                     })
                     .collect();
                 return Some((params, is_operator));
+            }
+        }
+    }
+    None
+}
+
+/// Exported binding metadata from a user module (signature, operator flag,
+/// and preceding `##` doc block), for cross-file hover.
+pub struct UserSymbolMeta {
+    pub signature: Option<String>,
+    pub is_operator: bool,
+    pub params: Vec<crate::analysis::ParamInfo>,
+    pub docs: Option<crate::stdlib::Docs>,
+    pub kind_label: &'static str,
+}
+
+fn pattern_binding_names(pattern: &Pattern) -> Vec<String> {
+    fn collect(pattern: &Pattern, out: &mut Vec<String>) {
+        match pattern {
+            Pattern::Identifier { name, .. } => out.push(name.clone()),
+            Pattern::List { items, .. } => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+        }
+    }
+    let mut names = Vec::new();
+    collect(pattern, &mut names);
+    names
+}
+
+fn item_bindings(
+    item: &AstItem,
+) -> Option<(&'static str, usize, &crate::ast::Expression, Vec<String>)> {
+    match item {
+        AstItem::Statement(Statement::Let(l)) => Some((
+            "let binding",
+            l.span.start,
+            &l.value,
+            pattern_binding_names(&l.name),
+        )),
+        AstItem::Statement(Statement::Var(v)) => Some((
+            "var binding",
+            v.span.start,
+            &v.value,
+            pattern_binding_names(&v.name),
+        )),
+        AstItem::Statement(Statement::Mesh(m)) => {
+            Some(("mesh binding", m.span.start, &m.value, vec![m.name.clone()]))
+        }
+        AstItem::Statement(Statement::Param(p)) => Some((
+            "param binding",
+            p.span.start,
+            &p.value,
+            vec![p.name.clone()],
+        )),
+        _ => None,
+    }
+}
+
+fn symbol_meta_for_binding(
+    module: &LoadedModule,
+    name: &str,
+    kind_label: &'static str,
+    stmt_start: usize,
+    value: &crate::ast::Expression,
+    wanted: Option<&str>,
+) -> Option<UserSymbolMeta> {
+    if wanted.is_some_and(|wanted| wanted != name) {
+        return None;
+    }
+    let unp = crate::ast::unparen(value);
+    let is_operator = crate::ast::value_is_operator(unp);
+    let (signature, params, kind_label) = if let Some(lambda) = crate::ast::value_lambda(unp) {
+        let sig = if is_operator {
+            crate::ast::operator_call_signature(name, lambda)
+        } else {
+            crate::ast::lambda_signature(lambda)
+        };
+        let params = lambda
+            .args
+            .iter()
+            .map(|a| crate::analysis::ParamInfo {
+                name: a.name.clone(),
+                is_reference: a.is_reference,
+                has_default: a.default.is_some(),
+            })
+            .collect();
+        (
+            Some(sig),
+            params,
+            if is_operator { "operator" } else { "function" },
+        )
+    } else {
+        (None, Vec::new(), kind_label)
+    };
+    let docs = crate::stdlib::docs::extract_preceding(&module.source, &module.comments, stmt_start);
+    Some(UserSymbolMeta {
+        signature,
+        is_operator,
+        params,
+        docs,
+        kind_label,
+    })
+}
+
+/// All exported binding metadata from a user module, in source order. The
+/// module AST and comments are reused from the mtime parsed cache, so a
+/// completion request parses the module at most once.
+pub fn module_symbols_meta(path: &Path) -> Vec<(String, UserSymbolMeta)> {
+    let Some(module) = module_with_source(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in &module.ast.items {
+        let Some((kind_label, stmt_start, value, names)) = item_bindings(item) else {
+            continue;
+        };
+        for name in names {
+            if let Some(meta) =
+                symbol_meta_for_binding(&module, &name, kind_label, stmt_start, value, None)
+            {
+                out.push((name, meta));
+            }
+        }
+    }
+    out
+}
+
+/// Look up signature and doc-comment metadata for an exported binding `name`
+/// in a user module file. Reuses the mtime parsed cache.
+pub fn module_symbol_meta(path: &Path, name: &str) -> Option<UserSymbolMeta> {
+    let module = module_with_source(path)?;
+    for item in &module.ast.items {
+        let Some((kind_label, stmt_start, value, names)) = item_bindings(item) else {
+            continue;
+        };
+        for binding in names {
+            if binding == name {
+                return symbol_meta_for_binding(
+                    &module,
+                    &binding,
+                    kind_label,
+                    stmt_start,
+                    value,
+                    Some(name),
+                );
             }
         }
     }

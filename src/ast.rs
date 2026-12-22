@@ -611,14 +611,20 @@ pub fn operator_call_signature(name: &str, l: &Lambda) -> String {
 
 /// The lambda behind a binding value, through the `operator` wrapper.
 pub fn value_lambda(value: &Expression) -> Option<&Lambda> {
-    match value {
+    match unparen(value) {
         Expression::Lambda(l) => Some(l),
-        Expression::Operator(inner) => match inner.as_ref() {
+        Expression::Operator(inner) => match unparen(inner) {
             Expression::Lambda(l) => Some(l),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// Whether a binding value is an operator definition, ignoring transparent
+/// parentheses around either the operator or its lambda.
+pub fn value_is_operator(value: &Expression) -> bool {
+    matches!(unparen(value), Expression::Operator(_))
 }
 
 // ---------------------------------------------------------------------------

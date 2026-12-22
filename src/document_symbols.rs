@@ -14,22 +14,55 @@ use ropey::Rope;
 
 /// Build document symbols for a document.
 pub fn build_document_symbols(ast: &Ast, rope: &Rope) -> Vec<DocumentSymbol> {
-    let mut builder = DocumentSymbolBuilder::new(rope);
+    build_document_symbols_with_comments(ast, rope, &[])
+}
+
+/// Build document symbols, enriching bindings with preceding `##` doc
+/// summaries when `comments` are provided.
+pub fn build_document_symbols_with_comments(
+    ast: &Ast,
+    rope: &Rope,
+    comments: &[crate::parse::Comment],
+) -> Vec<DocumentSymbol> {
+    let source = if comments.is_empty() {
+        String::new()
+    } else {
+        rope.to_string()
+    };
+    let mut builder = DocumentSymbolBuilder::new(rope, &source, comments);
     builder.visit_ast(ast);
     builder.symbols
 }
 
 struct DocumentSymbolBuilder<'a> {
     rope: &'a Rope,
+    source: &'a str,
+    comments: &'a [crate::parse::Comment],
     symbols: Vec<DocumentSymbol>,
 }
 
 impl<'a> DocumentSymbolBuilder<'a> {
-    fn new(rope: &'a Rope) -> Self {
+    fn new(rope: &'a Rope, source: &'a str, comments: &'a [crate::parse::Comment]) -> Self {
         Self {
             rope,
+            source,
+            comments,
             symbols: Vec::new(),
         }
+    }
+
+    fn detail_with_doc(&self, base: &str, stmt_start: usize) -> String {
+        if self.comments.is_empty() {
+            return base.to_string();
+        }
+        if let Some(docs) =
+            crate::stdlib::docs::extract_preceding(self.source, self.comments, stmt_start)
+        {
+            if let Some(summary) = docs.summary() {
+                return format!("{base} — {summary}");
+            }
+        }
+        base.to_string()
     }
 
     fn visit_ast(&mut self, ast: &Ast) {
@@ -97,7 +130,7 @@ impl<'a> DocumentSymbolBuilder<'a> {
                     range: self.span_to_range(l.span),
                     selection_range: self.pattern_selection(&l.name),
                     children: self.expr_children(&l.value),
-                    detail: Some("let".to_string()),
+                    detail: Some(self.detail_with_doc("let", l.span.start)),
                 })
             }
             Statement::Var(v) => {
@@ -110,7 +143,7 @@ impl<'a> DocumentSymbolBuilder<'a> {
                     range: self.span_to_range(v.span),
                     selection_range: self.pattern_selection(&v.name),
                     children: self.expr_children(&v.value),
-                    detail: Some("var".to_string()),
+                    detail: Some(self.detail_with_doc("var", v.span.start)),
                 })
             }
             Statement::Mesh(m) => {
@@ -123,7 +156,7 @@ impl<'a> DocumentSymbolBuilder<'a> {
                     range: self.span_to_range(m.span),
                     selection_range: self.span_to_range(selection),
                     children: self.expr_children(&m.value),
-                    detail: Some("mesh".to_string()),
+                    detail: Some(self.detail_with_doc("mesh", m.span.start)),
                 })
             }
             Statement::Param(p) => {
@@ -136,7 +169,7 @@ impl<'a> DocumentSymbolBuilder<'a> {
                     range: self.span_to_range(p.span),
                     selection_range: self.span_to_range(selection),
                     children: self.expr_children(&p.value),
-                    detail: Some("param".to_string()),
+                    detail: Some(self.detail_with_doc("param", p.span.start)),
                 })
             }
             // Control flow only shows up when it contains nested bindings.

@@ -36,6 +36,8 @@ const ASSIGN_TARGET: &str = "mcld/assign-target";
 const DESTRUCTURING: &str = "mcld/destructuring";
 const PARALLEL_LEADER: &str = "mcld/parallel-leader";
 const UNREACHABLE: &str = "mcld/unreachable";
+const UNKNOWN_ATTRIBUTE: &str = "mcld/unknown-attribute";
+const CONSTANT_CONDITION: &str = "mcld/constant-condition";
 
 /// A duplicate identifier within one destructuring pattern. The span is the
 /// duplicate occurrence (the second or later one).
@@ -182,6 +184,12 @@ pub fn compute(ast: &Ast, doc: &Document, analysis: &Analysis) -> Vec<Diagnostic
 
     // Statements after an unconditional return/break/continue.
     check_unreachable(ast, doc, &mut out);
+
+    // Unknown member/attribute access against known call labels.
+    check_unknown_attributes(ast, doc, analysis, &mut out);
+
+    // Statically constant `if`/`while` conditions.
+    check_constant_conditions(ast, doc, &mut out);
 
     out
 }
@@ -1503,4 +1511,319 @@ fn collect_unassignable_targets(e: &Expression, out: &mut Vec<Span>) {
 
 pub fn assign_target_code() -> &'static str {
     ASSIGN_TARGET
+}
+
+// ---------------------------------------------------------------------------
+// Unknown member/attribute names (call-label-aware)
+// ---------------------------------------------------------------------------
+
+/// Statically known closed set of labeled arguments exposed by `expr`,
+/// mirroring Monocurl's `read_function_attr` / `read_operator_attr`:
+/// - a `Call` with at least one label exposes strictly those labels;
+/// - an `OperatorCall` with at least one label exposes its own labels unioned
+///   with its target's known labels (when the target's set is also closed).
+/// Unlabeled calls and opaque expressions return `None` to avoid false
+/// positives.
+fn expr_known_attrs(
+    expr: &Expression,
+    analysis: &Analysis,
+    binding_attrs: &HashMap<Span, Option<HashSet<String>>>,
+) -> Option<HashSet<String>> {
+    match unparen(expr) {
+        Expression::Call {
+            arguments, native, ..
+        } => {
+            // Native calls can return ordinary values with their own
+            // properties; their labeled-call representation is not a closed
+            // attribute set.
+            if *native {
+                return None;
+            }
+            let labels: HashSet<String> =
+                arguments.iter().filter_map(|a| a.label.clone()).collect();
+            (!labels.is_empty()).then_some(labels)
+        }
+        Expression::OperatorCall {
+            arguments, target, ..
+        } => {
+            let own: HashSet<String> = arguments.iter().filter_map(|a| a.label.clone()).collect();
+            let target_attrs = expr_known_attrs(target, analysis, binding_attrs);
+            match (own.is_empty(), target_attrs) {
+                // With no operator labels, attribute lookup falls through to
+                // the target. If that target is closed, its set is closed too.
+                (true, Some(target)) => Some(target),
+                // With labels, lookup tries the operator first and then falls
+                // through to the target. Both sets must be known before we can
+                // diagnose an unknown name.
+                (false, Some(mut target)) => {
+                    target.extend(own);
+                    Some(target)
+                }
+                _ => None,
+            }
+        }
+        Expression::Identifier(id) => {
+            let name = match &id.name {
+                IdentifierRef::Value(n)
+                | IdentifierRef::Reference(n)
+                | IdentifierRef::Stateful(n) => n,
+            };
+            analysis
+                .resolve(name, id.span.start)
+                .and_then(|d| binding_attrs.get(&d.span))
+                .and_then(|attrs| attrs.clone())
+        }
+        _ => None,
+    }
+}
+
+fn check_unknown_attributes(
+    ast: &Ast,
+    doc: &Document,
+    analysis: &Analysis,
+    out: &mut Vec<Diagnostic>,
+) {
+    // Collect closed attribute sets for bindings keyed by definition span.
+    // A bare reassignment (`x = ...`) to a variable invalidates its closed set
+    // unless the new RHS also produces a known closed set (in which case we
+    // union conservatively).
+    let mut binding_attrs: HashMap<Span, Option<HashSet<String>>> = HashMap::new();
+    crate::ast::walk_events(ast, &mut |ev| {
+        if let WalkEvent::Stmt(st) = ev {
+            match st {
+                Statement::Let(l) => {
+                    if let Pattern::Identifier { span, .. } = &l.name {
+                        if let Some(attrs) = expr_known_attrs(&l.value, analysis, &binding_attrs) {
+                            binding_attrs.insert(*span, Some(attrs));
+                        }
+                    }
+                }
+                Statement::Var(v) => {
+                    if let Pattern::Identifier { span, .. } = &v.name {
+                        if let Some(attrs) = expr_known_attrs(&v.value, analysis, &binding_attrs) {
+                            binding_attrs.insert(*span, Some(attrs));
+                        }
+                    }
+                }
+                Statement::Mesh(m) => {
+                    if let Some(attrs) = expr_known_attrs(&m.value, analysis, &binding_attrs) {
+                        binding_attrs.insert(m.name_span.unwrap_or(m.span), Some(attrs));
+                    }
+                }
+                Statement::Param(p) => {
+                    if let Some(attrs) = expr_known_attrs(&p.value, analysis, &binding_attrs) {
+                        binding_attrs.insert(p.name_span.unwrap_or(p.span), Some(attrs));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Track bare reassignments (`x = rhs`).
+    crate::ast::for_each_expr(ast, &mut |e| {
+        if let Expression::Assignment { lhs, rhs, .. } = e {
+            if let Expression::Identifier(id) = unparen(lhs) {
+                let name = match &id.name {
+                    IdentifierRef::Value(n)
+                    | IdentifierRef::Reference(n)
+                    | IdentifierRef::Stateful(n) => n,
+                };
+                if let Some(def) = analysis.resolve(name, id.span.start) {
+                    let new_attrs = expr_known_attrs(rhs, analysis, &binding_attrs);
+                    if let Some(entry) = binding_attrs.get_mut(&def.span) {
+                        match (entry.as_mut(), new_attrs) {
+                            (Some(existing), Some(new_attrs)) => existing.extend(new_attrs),
+                            _ => *entry = None,
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    crate::ast::for_each_expr(ast, &mut |e| {
+        let Expression::Access {
+            base,
+            attribute,
+            attribute_span,
+        } = e
+        else {
+            return;
+        };
+        if attribute.is_empty() {
+            return;
+        }
+        let known = expr_known_attrs(base, analysis, &binding_attrs);
+        if let Some(attrs) = known {
+            if !attrs.contains(attribute) {
+                let span = attribute_span.unwrap_or_else(|| e.span());
+                out.push(make_diag_code(
+                    doc,
+                    span,
+                    DiagnosticSeverity::WARNING,
+                    format!("no labeled argument '{attribute}'"),
+                    UNKNOWN_ATTRIBUTE,
+                ));
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Constant-condition diagnostics
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum ConstCond {
+    Bool(bool),
+    Invalid(&'static str),
+}
+
+fn eval_const_num(expr: &Expression) -> Option<f64> {
+    match unparen(expr) {
+        Expression::Literal(Literal::Int { value, .. }) => Some(*value as f64),
+        Expression::Literal(Literal::Float { value, .. }) => Some(*value),
+        Expression::Unary {
+            op: UnaryOp::Negate,
+            operand,
+            ..
+        } => Some(-eval_const_num(operand)?),
+        Expression::Binary { lhs, op, rhs } => {
+            let l = eval_const_num(lhs)?;
+            let r = eval_const_num(rhs)?;
+            match op {
+                BinaryOp::Add => Some(l + r),
+                BinaryOp::Subtract => Some(l - r),
+                BinaryOp::Multiply => Some(l * r),
+                BinaryOp::Divide if r != 0.0 => Some(l / r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_const_condition(expr: &Expression) -> Option<ConstCond> {
+    match unparen(expr) {
+        Expression::Literal(Literal::Int { value, .. }) => Some(ConstCond::Bool(*value != 0)),
+        Expression::Literal(Literal::Float { value, .. }) => Some(ConstCond::Bool(*value != 0.0)),
+        Expression::Literal(Literal::Imaginary { value, .. }) => {
+            Some(ConstCond::Bool(*value != 0.0))
+        }
+        Expression::Literal(Literal::Nil { .. }) => Some(ConstCond::Invalid("nil")),
+        Expression::Literal(Literal::String { .. } | Literal::MultilineString { .. }) => {
+            Some(ConstCond::Invalid("string"))
+        }
+        Expression::Literal(Literal::List { .. }) => Some(ConstCond::Invalid("list")),
+        Expression::Literal(Literal::Map { .. }) => Some(ConstCond::Invalid("map")),
+        Expression::Unary {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } => match eval_const_condition(operand)? {
+            ConstCond::Bool(b) => Some(ConstCond::Bool(!b)),
+            invalid @ ConstCond::Invalid(_) => Some(invalid),
+        },
+        Expression::Unary {
+            op: UnaryOp::Negate,
+            operand,
+            ..
+        } => eval_const_num(operand).map(|n| ConstCond::Bool(-n != 0.0)),
+        Expression::Binary { lhs, op, rhs } => match op {
+            BinaryOp::And => match (eval_const_condition(lhs), eval_const_condition(rhs)) {
+                // `and` returns zero without evaluating the RHS when the LHS
+                // is falsy, but an invalid LHS is still an invalid condition.
+                (Some(ConstCond::Bool(false)), _) => Some(ConstCond::Bool(false)),
+                (Some(invalid @ ConstCond::Invalid(_)), _) => Some(invalid),
+                (Some(ConstCond::Bool(true)), Some(ConstCond::Bool(b))) => Some(ConstCond::Bool(b)),
+                (Some(ConstCond::Bool(true)), Some(invalid @ ConstCond::Invalid(_))) => {
+                    Some(invalid)
+                }
+                _ => None,
+            },
+            BinaryOp::Or => match (eval_const_condition(lhs), eval_const_condition(rhs)) {
+                // `or` returns one without evaluating the RHS when the LHS is
+                // truthy; otherwise the RHS determines the condition.
+                (Some(ConstCond::Bool(true)), _) => Some(ConstCond::Bool(true)),
+                (Some(invalid @ ConstCond::Invalid(_)), _) => Some(invalid),
+                (Some(ConstCond::Bool(false)), Some(ConstCond::Bool(b))) => {
+                    Some(ConstCond::Bool(b))
+                }
+                (Some(ConstCond::Bool(false)), Some(invalid @ ConstCond::Invalid(_))) => {
+                    Some(invalid)
+                }
+                _ => None,
+            },
+            BinaryOp::Eq => Some(ConstCond::Bool(
+                eval_const_num(lhs)? == eval_const_num(rhs)?,
+            )),
+            BinaryOp::Ne => Some(ConstCond::Bool(
+                eval_const_num(lhs)? != eval_const_num(rhs)?,
+            )),
+            BinaryOp::Lt => Some(ConstCond::Bool(eval_const_num(lhs)? < eval_const_num(rhs)?)),
+            BinaryOp::Le => Some(ConstCond::Bool(
+                eval_const_num(lhs)? <= eval_const_num(rhs)?,
+            )),
+            BinaryOp::Gt => Some(ConstCond::Bool(eval_const_num(lhs)? > eval_const_num(rhs)?)),
+            BinaryOp::Ge => Some(ConstCond::Bool(
+                eval_const_num(lhs)? >= eval_const_num(rhs)?,
+            )),
+            _ => eval_const_num(expr).map(|n| ConstCond::Bool(n != 0.0)),
+        },
+        _ => None,
+    }
+}
+
+fn check_constant_conditions(ast: &Ast, doc: &Document, out: &mut Vec<Diagnostic>) {
+    crate::ast::walk_events(ast, &mut |ev| {
+        if let WalkEvent::Stmt(st) = ev {
+            match st {
+                Statement::If(i) => match eval_const_condition(&i.condition) {
+                    Some(ConstCond::Bool(val)) => {
+                        out.push(make_diag_code(
+                            doc,
+                            i.condition.span(),
+                            DiagnosticSeverity::WARNING,
+                            format!("condition is always {val}"),
+                            CONSTANT_CONDITION,
+                        ));
+                    }
+                    Some(ConstCond::Invalid(ty)) => {
+                        out.push(make_diag_code(
+                            doc,
+                            i.condition.span(),
+                            DiagnosticSeverity::ERROR,
+                            format!("invalid condition type '{ty}': expected a number"),
+                            CONSTANT_CONDITION,
+                        ));
+                    }
+                    None => {}
+                },
+                Statement::While(w) => match eval_const_condition(&w.condition) {
+                    // Allow `while (1)` as a deliberate loop-until-break pattern.
+                    Some(ConstCond::Bool(false)) => {
+                        out.push(make_diag_code(
+                            doc,
+                            w.condition.span(),
+                            DiagnosticSeverity::WARNING,
+                            "condition is always false".to_string(),
+                            CONSTANT_CONDITION,
+                        ));
+                    }
+                    Some(ConstCond::Invalid(ty)) => {
+                        out.push(make_diag_code(
+                            doc,
+                            w.condition.span(),
+                            DiagnosticSeverity::ERROR,
+                            format!("invalid condition type '{ty}': expected a number"),
+                            CONSTANT_CONDITION,
+                        ));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    });
 }

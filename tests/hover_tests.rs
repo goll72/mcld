@@ -386,3 +386,153 @@ fn hover_plain_let_stays_a_binding() {
     };
     assert!(text.contains("let binding"), "{text}");
 }
+
+#[test]
+fn hover_user_lambda_and_operator_include_doc_comments() {
+    let src = concat!(
+        "## [overview]\n",
+        "## Doubles the input.\n",
+        "## [parameters]\n",
+        "## x: value to double\n",
+        "let dbl = |x| x * 2\n",
+        "print dbl(3)\n",
+        "## Shift helper.\n",
+        "let nudge = operator |target, d| target\n",
+        "print nudge{1} 2\n",
+    );
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+
+    let byte = src.find("dbl(3)").unwrap();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("Doubles the input."), "{text}");
+    assert!(text.contains("value to double"), "{text}");
+
+    let byte = src.find("nudge{1}").unwrap();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("kind: operator"), "{text}");
+    assert!(text.contains("Shift helper."), "{text}");
+}
+
+#[test]
+fn hover_imported_user_module_symbol_includes_signature_and_docs() {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("mcld-hover-user-mod-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("utils.mcl");
+    let main = dir.join("main.mcl");
+    std::fs::write(
+        &lib,
+        "## [overview]\n## Adds two numbers.\n## [parameters]\n## a: left\nlet add = |a, b| a + b\n",
+    )
+    .unwrap();
+    let main_src = "import utils\nprint add(1, 2)\n";
+    std::fs::write(&main, main_src).unwrap();
+    let url = Url::from_file_path(&main).unwrap();
+    let doc = Document::new(url, main, main_src);
+    let stdlib = StdlibIndex::build();
+    let byte = main_src.find("add(1, 2)").unwrap();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("kind: function"), "{text}");
+    assert!(text.contains("signature: `|a, b|`"), "{text}");
+    assert!(text.contains("Adds two numbers."), "{text}");
+    assert!(text.contains("left"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hover_nested_user_lambda_includes_doc_comments() {
+    let src = concat!(
+        "if (1) {\n",
+        "    ## Nested helper.\n",
+        "    let nested = |x| x\n",
+        "    print nested(1)\n",
+        "}\n",
+    );
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let byte = src.find("nested(1)").unwrap();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("kind: function"), "{text}");
+    assert!(text.contains("Nested helper."), "{text}");
+}
+
+#[test]
+fn hover_parenthesized_user_lambda_and_operator_keep_metadata() {
+    let src = concat!(
+        "## Parenthesized function.\n",
+        "let f = (|x| x)\n",
+        "print f(1)\n",
+        "## Parenthesized operator.\n",
+        "let op = (operator |target, x| target)\n",
+        "print op{1} 2\n",
+    );
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+
+    let byte = src.find("f(1)").unwrap();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("kind: function"), "{text}");
+    assert!(text.contains("signature: `|x|`"), "{text}");
+    assert!(text.contains("Parenthesized function."), "{text}");
+
+    let byte = src.find("op{1}").unwrap();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("kind: operator"), "{text}");
+    assert!(text.contains("Parenthesized operator."), "{text}");
+}
+
+#[test]
+fn hover_imported_destructured_export_has_docs() {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "mcld-hover-destructured-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("utils.mcl");
+    let main = dir.join("main.mcl");
+    std::fs::write(&lib, "## Pair values.\nlet [a, b] = [1, 2]\n").unwrap();
+    let main_src = "import utils\nprint a\n";
+    std::fs::write(&main, main_src).unwrap();
+    let url = Url::from_file_path(&main).unwrap();
+    let doc = Document::new(url, main, main_src);
+    let stdlib = StdlibIndex::build();
+    let byte = main_src.find("print a").unwrap() + "print ".len();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("kind: let binding"), "{text}");
+    assert!(text.contains("Pair values."), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -223,7 +223,10 @@ fn severity_for(code: &str) -> DiagnosticSeverity {
         | "mcld/play-context"
         | "mcld/default-lvalue-ref"
         | "mcld/assign-target" => DiagnosticSeverity::ERROR,
-        "mcld/expression-unused" | "mcld/unreachable" => DiagnosticSeverity::WARNING,
+        "mcld/expression-unused"
+        | "mcld/unreachable"
+        | "mcld/unknown-attribute"
+        | "mcld/constant-condition" => DiagnosticSeverity::WARNING,
         "mcld/unused" | "mcld/unused-import" | "mcld/redundant-parens" => DiagnosticSeverity::HINT,
         _ => DiagnosticSeverity::HINT,
     }

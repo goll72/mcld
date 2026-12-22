@@ -596,7 +596,7 @@ impl Builder<'_> {
                         has_default: a.default.is_some(),
                     })
                     .collect();
-                let is_operator = matches!(value, Expression::Operator(_));
+                let is_operator = crate::ast::value_is_operator(value);
                 let signature = if is_operator {
                     crate::ast::operator_call_signature(name, lambda)
                 } else {

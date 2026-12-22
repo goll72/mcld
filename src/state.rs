@@ -4,13 +4,38 @@
 use async_lsp::lsp_types::Url;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::document::Document;
 use crate::stdlib::StdlibIndex;
 
 /// One open document, shared with every request handler.
-pub type SharedDoc = Arc<tokio::sync::RwLock<Document>>;
+///
+/// LSP notification handlers are synchronous, so document mutation must be
+/// possible without awaiting a lock. A plain `RwLock` gives `didChange` the
+/// same ordering guarantees as `didOpen`'s synchronous registration. The
+/// lock is only held for the actual document operation; async state locks
+/// remain separate.
+#[derive(Clone)]
+pub struct SharedDoc(Arc<RwLock<Document>>);
+
+impl SharedDoc {
+    fn new(doc: Document) -> Self {
+        Self(Arc::new(RwLock::new(doc)))
+    }
+
+    pub fn read(&self) -> RwLockReadGuard<'_, Document> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn write(&self) -> RwLockWriteGuard<'_, Document> {
+        self.0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 pub struct State {
     pub stdlib: StdlibIndex,
@@ -41,10 +66,11 @@ impl State {
 /// `didChange` gives the spawned task time to run). Registering inside the
 /// handler makes the ordering deterministic.
 ///
-/// Per-document access still goes through an async `RwLock`, so readers
-/// (hover/tokens/…) never block the executor; the map lock itself is only
-/// ever held for the length of a hash lookup, never across an `await`.
-/// Lock order everywhere is `state` → document.
+/// Per-document access uses a plain `RwLock`: notification handlers can
+/// mutate documents synchronously, while request handlers take short read
+/// guards. The map lock itself is only ever held for the length of a hash
+/// lookup, never across an `await`. Lock order everywhere is `state` →
+/// document.
 #[derive(Default)]
 pub struct Docs {
     inner: Mutex<HashMap<Url, SharedDoc>>,
@@ -65,7 +91,7 @@ impl Docs {
     /// Register a document and return its handle. Replaces any previous
     /// document for the same URI (a re-`didOpen` of a changed file).
     pub fn insert(&self, uri: Url, doc: Document) -> SharedDoc {
-        let shared = Arc::new(tokio::sync::RwLock::new(doc));
+        let shared = SharedDoc::new(doc);
         self.map().insert(uri, shared.clone());
         shared
     }

@@ -405,6 +405,7 @@ impl<'a> CompletionContext<'a> {
         let prefix = prefix_before(self.doc, byte);
         let mut items = self.member_items();
         items.extend(self.local_items());
+        items.extend(self.user_module_items(&prefix));
         items.extend(self.stdlib_items());
         // Deterministic client-side ordering: sortText drives it; dedup by
         // label keeps a symbol listed once.
@@ -419,7 +420,8 @@ impl<'a> CompletionContext<'a> {
             );
             ka.cmp(&kb)
         });
-        items.dedup_by(|a, b| a.label == b.label);
+        let mut seen = std::collections::HashSet::new();
+        items.retain(|item| seen.insert(item.label.clone()));
         items
             .into_iter()
             .filter(|i| i.label.starts_with(&prefix))
@@ -522,11 +524,19 @@ impl<'a> CompletionContext<'a> {
         // 2. User modules: files under the roots, named relative to the
         //    document's directory (the way an import spells a sibling module).
         for (name, path) in self.user_modules() {
+            let docs = crate::imports::module_docs(&path);
+            let documentation = Some(match docs {
+                Some(md) => Documentation::MarkupContent(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: md,
+                }),
+                None => Documentation::String(path.display().to_string()),
+            });
             out.push(CompletionItem {
                 label: name.clone(),
                 kind: Some(CompletionItemKind::MODULE),
                 detail: Some("module".to_string()),
-                documentation: Some(Documentation::String(path.display().to_string())),
+                documentation,
                 sort_text: Some(format!("2{name}")),
                 text_edit: Some(CompletionTextEdit::Edit(edit(name))),
                 ..Default::default()
@@ -579,10 +589,83 @@ impl<'a> CompletionContext<'a> {
         out
     }
 
+    /// Symbols exported by imported user modules. Metadata is collected in
+    /// one pass per module, including signatures and preceding doc comments.
+    fn user_module_items(&self, prefix: &str) -> Vec<CompletionItem> {
+        let mut out = Vec::new();
+        let analysis = self.doc.analysis(&self.state.stdlib);
+        let imported_modules = analysis.imported_modules();
+        for import in self.doc.imports(&self.state.stdlib) {
+            let crate::imports::ImportInfo { symbols, path, .. } = import;
+            let Some(path) = path else {
+                continue;
+            };
+            let exported: std::collections::HashSet<&str> =
+                symbols.iter().map(String::as_str).collect();
+            for (name, meta) in crate::imports::module_symbols_meta(&path) {
+                if !name.starts_with(prefix) || !exported.contains(name.as_str()) {
+                    continue;
+                }
+                // Match hover/goto resolution: an imported stdlib symbol
+                // wins over a user export with the same name. If the stdlib
+                // module is not imported, the user item remains ahead of the
+                // stdlib auto-import candidate during deduplication.
+                if self.state.stdlib.lookup(&name).is_some_and(|sym| {
+                    imported_modules
+                        .iter()
+                        .any(|module| module.as_str() == sym.module)
+                }) {
+                    continue;
+                }
+                let crate::imports::UserSymbolMeta {
+                    signature,
+                    is_operator,
+                    docs,
+                    kind_label,
+                    ..
+                } = meta;
+                let (kind, detail) = if let Some(signature) = signature {
+                    (
+                        if is_operator {
+                            CompletionItemKind::OPERATOR
+                        } else {
+                            CompletionItemKind::FUNCTION
+                        },
+                        signature,
+                    )
+                } else {
+                    let kind = match kind_label {
+                        "mesh binding" => CompletionItemKind::CLASS,
+                        "param binding" => CompletionItemKind::PROPERTY,
+                        _ => CompletionItemKind::VARIABLE,
+                    };
+                    (kind, kind_label.to_string())
+                };
+                let documentation = docs.as_ref().and_then(|docs| docs.to_markdown()).map(|md| {
+                    Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: md,
+                    })
+                });
+                out.push(CompletionItem {
+                    label: name.clone(),
+                    kind: Some(kind),
+                    detail: Some(detail),
+                    documentation,
+                    sort_text: Some(format!("1{name}")),
+                    filter_text: Some(name),
+                    ..Default::default()
+                });
+            }
+        }
+        out
+    }
+
     fn local_items(&self) -> Vec<CompletionItem> {
         // only definitions visible at the cursor (scope + order).
         let analysis = self.doc.analysis(&self.state.stdlib);
         let byte = position_to_byte(&self.doc.rope, self.position);
+        let text = self.doc.text();
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for d in analysis.definitions_visible_at(byte) {
@@ -609,10 +692,26 @@ impl<'a> CompletionContext<'a> {
                         format!("{:?}", d.kind),
                     ),
                 };
+                let documentation = if !d.is_builtin {
+                    crate::stdlib::docs::decl_stmt_start(&self.doc.ast, d.span)
+                        .and_then(|start| {
+                            crate::stdlib::docs::extract_preceding(&text, &self.doc.comments, start)
+                        })
+                        .and_then(|docs| docs.to_markdown())
+                        .map(|md| {
+                            Documentation::MarkupContent(MarkupContent {
+                                kind: MarkupKind::Markdown,
+                                value: md,
+                            })
+                        })
+                } else {
+                    None
+                };
                 out.push(CompletionItem {
                     label: d.name.clone(),
                     kind: Some(kind),
                     detail: Some(detail),
+                    documentation,
                     sort_text: Some(format!("0{:0>4}", out.len())),
                     filter_text: Some(d.name.clone()),
                     ..Default::default()

@@ -471,3 +471,105 @@ fn import_module_completion_filters_by_prefix() {
         "std.mesh must be filtered: {labels:?}"
     );
 }
+
+#[test]
+fn completion_local_definition_includes_user_docs() {
+    let src = "## Doubles the input.\nlet dbl = |x| x * 2\nprint dbl\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let byte = src.find("print dbl").unwrap() + "print ".len();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let items = complete::CompletionContext::new(&State::new(stdlib), &doc, pos).provide();
+    let item = items.iter().find(|i| i.label == "dbl").expect("local dbl");
+    let documentation = item.documentation.as_ref().expect("documentation");
+    let text = match documentation {
+        async_lsp::lsp_types::Documentation::MarkupContent(markup) => markup.value.as_str(),
+        async_lsp::lsp_types::Documentation::String(text) => text.as_str(),
+    };
+    assert!(text.contains("Doubles the input."), "{text}");
+}
+
+#[test]
+fn completion_imported_exports_and_module_docs_are_structured() {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("mcld-completion-docs-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("utils.mcl");
+    let main = dir.join("main.mcl");
+    std::fs::write(
+        &lib,
+        concat!(
+            "## [overview]\n",
+            "## Module summary.\n",
+            "## [description]\n",
+            "## Module description.\n",
+            "## [parameters]\n",
+            "## x: input value\n",
+            "## [options]\n",
+            "## important: true\n",
+            "## [example]\n",
+            "## ```\n",
+            "## add(1)\n",
+            "## ```\n",
+            "let add = |x| x\n",
+            "let [left, right] = [1, 2]\n",
+        ),
+    )
+    .unwrap();
+    let url = Url::from_file_path(&main).unwrap();
+    let state = State::new(StdlibIndex::build());
+    let documentation_text = |item: &async_lsp::lsp_types::CompletionItem| match item
+        .documentation
+        .as_ref()
+        .expect("documentation")
+    {
+        async_lsp::lsp_types::Documentation::MarkupContent(markup) => markup.value.clone(),
+        async_lsp::lsp_types::Documentation::String(text) => text.clone(),
+    };
+
+    let expression_src = "import utils\nprint \n";
+    let expression_doc = Document::new(url.clone(), main.clone(), expression_src);
+    let byte = expression_src.find("print ").unwrap() + "print ".len();
+    let pos = byte_offset_to_position(&expression_doc.rope, byte);
+    let items = complete::CompletionContext::new(&state, &expression_doc, pos).provide();
+    let add = items
+        .iter()
+        .find(|i| i.label == "add")
+        .expect("imported add");
+    let text = documentation_text(add);
+    assert!(text.contains("Module summary."), "{text}");
+    assert!(text.contains("input value"), "{text}");
+    assert!(text.contains("**Options:**"), "{text}");
+    assert!(text.contains("important"), "{text}");
+    assert!(text.contains("add(1)"), "{text}");
+    assert!(
+        !text.contains("[overview]") && !text.contains("[parameters]"),
+        "{text}"
+    );
+    assert!(
+        items.iter().any(|i| i.label == "left"),
+        "destructured exports should be completed: {:?}",
+        items.iter().map(|i| &i.label).collect::<Vec<_>>()
+    );
+
+    let import_src = "import \n";
+    let import_doc = Document::new(url, main, import_src);
+    let byte = import_src.find("import ").unwrap() + "import ".len();
+    let pos = byte_offset_to_position(&import_doc.rope, byte);
+    let items = complete::CompletionContext::new(&state, &import_doc, pos).provide();
+    let module = items
+        .iter()
+        .find(|i| i.label == "utils")
+        .expect("utils module");
+    let text = documentation_text(module);
+    assert!(text.contains("Module summary."), "{text}");
+    assert!(text.contains("Module description."), "{text}");
+    assert!(
+        !text.contains("[overview]") && !text.contains("[description]"),
+        "{text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -52,6 +52,8 @@ struct LiveDocumentState {
     playback: Option<live::Playback>,
 }
 
+type SemanticTokensCache = HashMap<lsp_types::Url, Vec<(String, Vec<lsp_types::SemanticToken>)>>;
+
 /// State shared between request handlers and the live-bridge tasks.
 struct Shared {
     docs: Arc<Docs>,
@@ -69,6 +71,10 @@ struct Shared {
     live_tx: Mutex<Option<mpsc::UnboundedSender<live::BridgeCommand>>>,
     /// Whether the client opted into dynamic watched-file registration.
     watch_registration: AtomicBool,
+    /// Monotonic counter for semantic-token `resultId` values.
+    next_tokens_id: AtomicU64,
+    /// Recent full semantic-token streams per URI (bounded) for delta diffs.
+    semantic_tokens_cache: Mutex<SemanticTokensCache>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -170,25 +176,22 @@ impl Shared {
         *slot = Some(command_tx);
     }
 
-    async fn publish_diagnostics(&self, url: lsp_types::Url) {
-        let Some(shared_doc) = self.docs.get(&url) else {
-            return;
-        };
-        let (doc_version, path, text) = {
-            let doc = shared_doc.read().await;
-            (doc.version, doc.path.clone(), doc.text())
-        };
-        let client_version = lock(&self.client_versions).get(&url).copied();
-
+    fn merge_live_diagnostics(
+        &self,
+        url: &lsp_types::Url,
+        doc_version: i32,
+        path: &Path,
+        text: &str,
+    ) -> Vec<lsp_types::Diagnostic> {
         let mut diagnostics = Vec::new();
-        if let Some(cached) = lock(&self.local_diagnostics).get(&url) {
+        if let Some(cached) = lock(&self.local_diagnostics).get(url) {
             if cached.doc_version == doc_version {
                 diagnostics.extend(cached.diagnostics.iter().cloned());
             }
         }
 
-        let hash = live::content_hash(&text);
-        let path_key = live::normalize_path(&path);
+        let hash = live::content_hash(text);
+        let path_key = live::normalize_path(path);
         let live_state = lock(&self.live_documents).get(&path_key).map(|entry| {
             (
                 entry
@@ -211,6 +214,57 @@ impl Shared {
                 diagnostics.extend(transcript.iter().map(transcript_to_lsp));
             }
         }
+        diagnostics
+    }
+
+    fn record_semantic_tokens(
+        &self,
+        url: &lsp_types::Url,
+        tokens: Vec<lsp_types::SemanticToken>,
+    ) -> String {
+        const MAX_CACHED_VERSIONS: usize = 4;
+        let result_id = self
+            .next_tokens_id
+            .fetch_add(1, Ordering::Relaxed)
+            .to_string();
+        let mut cache = lock(&self.semantic_tokens_cache);
+        let entries = cache.entry(url.clone()).or_default();
+        entries.push((result_id.clone(), tokens));
+        if entries.len() > MAX_CACHED_VERSIONS {
+            let excess = entries.len() - MAX_CACHED_VERSIONS;
+            entries.drain(0..excess);
+        }
+        result_id
+    }
+
+    fn previous_semantic_tokens(
+        &self,
+        url: &lsp_types::Url,
+        previous_result_id: &str,
+    ) -> Option<Vec<lsp_types::SemanticToken>> {
+        let cache = lock(&self.semantic_tokens_cache);
+        cache
+            .get(url)?
+            .iter()
+            .find(|(id, _)| id == previous_result_id)
+            .map(|(_, tokens)| tokens.clone())
+    }
+
+    async fn publish_diagnostics(&self, url: lsp_types::Url, expected_version: Option<i32>) {
+        let Some(shared_doc) = self.docs.get(&url) else {
+            return;
+        };
+        // Keep the read guard through notification. If an edit wins the race,
+        // this task simply leaves publication to the task for the new version.
+        let doc = shared_doc.read();
+        if expected_version.is_some_and(|version| doc.version != version) {
+            return;
+        }
+        let doc_version = doc.version;
+        let path = doc.path.clone();
+        let text = doc.text();
+        let client_version = lock(&self.client_versions).get(&url).copied();
+        let diagnostics = self.merge_live_diagnostics(&url, doc_version, &path, &text);
 
         let params = lsp_types::PublishDiagnosticsParams {
             uri: url,
@@ -260,7 +314,7 @@ impl Shared {
         let mut matching = Vec::new();
         for (uri, shared_doc) in candidates {
             let matches = {
-                let doc = shared_doc.read().await;
+                let doc = shared_doc.read();
                 live::content_hash(&doc.text()) == sync.content_hash
             };
             if matches {
@@ -277,7 +331,7 @@ impl Shared {
         }
         self.store_live(key, note);
         for uri in matching {
-            self.publish_diagnostics(uri).await;
+            self.publish_diagnostics(uri, None).await;
         }
     }
 
@@ -431,18 +485,20 @@ fn refresh_workspace_paths(
         // forget cached import metadata and re-lint every open document.
         let st = state.read().await;
         for (url, shared_doc) in docs.entries() {
-            let mut doc = shared_doc.write().await;
-            doc.invalidate_imports();
-            let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
-            lock(&server.local_diagnostics).insert(
-                url.clone(),
-                CachedLocalDiagnostics {
-                    doc_version: doc.version,
-                    diagnostics,
-                },
-            );
-            drop(doc);
-            server.publish_diagnostics(url).await;
+            let doc_version = {
+                let mut doc = shared_doc.write();
+                doc.invalidate_imports();
+                let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
+                lock(&server.local_diagnostics).insert(
+                    url.clone(),
+                    CachedLocalDiagnostics {
+                        doc_version: doc.version,
+                        diagnostics,
+                    },
+                );
+                doc.version
+            };
+            server.publish_diagnostics(url, Some(doc_version)).await;
         }
     });
 }
@@ -572,6 +628,52 @@ fn semantic_tokens_for<'a>(st: &'a State, doc: &'a Document) -> Vec<lsp_types::S
     crate::semantic_tokens::build_semantic_tokens(&doc.ast, &text, &st.stdlib, &analysis, &syntax)
 }
 
+/// Deterministic `resultId` for pull diagnostics based on document version
+/// and the serialized diagnostics payload.
+fn diagnostics_result_id(doc_version: i32, diagnostics: &[lsp_types::Diagnostic]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let payload = serde_json::to_vec(diagnostics).unwrap_or_default();
+    for b in payload {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{doc_version}-{hash:016x}")
+}
+
+/// Minimal single-span `SemanticTokensEdit` diff between `old` and `new`
+/// token streams (`start` and `delete_count` are in `u32` elements, 5 per token).
+fn compute_semantic_token_edits(
+    old: &[lsp_types::SemanticToken],
+    new: &[lsp_types::SemanticToken],
+) -> Vec<lsp_types::SemanticTokensEdit> {
+    let mut prefix = 0usize;
+    let min_len = old.len().min(new.len());
+    while prefix < min_len && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    if prefix == old.len() && prefix == new.len() {
+        return Vec::new();
+    }
+    let mut suffix = 0usize;
+    while suffix < old.len() - prefix
+        && suffix < new.len() - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let delete_tokens = old.len() - prefix - suffix;
+    let insert_slice = &new[prefix..new.len() - suffix];
+    vec![lsp_types::SemanticTokensEdit {
+        start: (prefix * 5) as u32,
+        delete_count: (delete_tokens * 5) as u32,
+        data: if insert_slice.is_empty() {
+            None
+        } else {
+            Some(insert_slice.to_vec())
+        },
+    }]
+}
+
 impl Backend {
     pub fn new(stdlib: StdlibIndex, client: ClientSocket) -> Self {
         let docs = Arc::new(Docs::default());
@@ -585,6 +687,8 @@ impl Backend {
             live_documents_list: Mutex::new(Vec::new()),
             live_tx: Mutex::new(None),
             watch_registration: AtomicBool::new(false),
+            next_tokens_id: AtomicU64::new(1),
+            semantic_tokens_cache: Mutex::new(HashMap::new()),
         });
         Self {
             state,
@@ -673,11 +777,20 @@ impl LanguageServer for Backend {
                                 work_done_progress_options: Default::default(),
                                 legend: semantic_tokens_legend::legend(),
                                 range: Some(true),
-                                full: Some(lsp_types::SemanticTokensFullOptions::Bool(true)),
-                                ..Default::default()
+                                full: Some(lsp_types::SemanticTokensFullOptions::Delta {
+                                    delta: Some(true),
+                                }),
                             },
                         ),
                     ),
+                    diagnostic_provider: Some(lsp_types::DiagnosticServerCapabilities::Options(
+                        lsp_types::DiagnosticOptions {
+                            identifier: Some("mcld".to_string()),
+                            inter_file_dependencies: true,
+                            workspace_diagnostics: false,
+                            work_done_progress_options: Default::default(),
+                        },
+                    )),
                     signature_help_provider: Some(lsp_types::SignatureHelpOptions {
                         trigger_characters: Some(vec!["(".into(), ",".into()]),
                         retrigger_characters: Some(vec![")".into()]),
@@ -875,6 +988,7 @@ impl LanguageServer for Backend {
         // the first edit. See `crate::state::Docs`.
         let path = crate::parse::document_path(&url);
         let document = Document::new(url.clone(), path.clone(), &text);
+        let doc_version = document.version;
         docs.insert(url.clone(), document);
         lock(&server.client_versions).insert(url.clone(), client_version);
         server.send_live(live::BridgeCommand::DidOpen {
@@ -886,37 +1000,40 @@ impl LanguageServer for Backend {
             let Some(doc_shared) = docs.get(&url) else {
                 return;
             };
-            let doc = doc_shared.read().await;
-            let doc_version = doc.version;
-            let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
-            tracing::debug!(
-                uri = %url,
-                version = client_version,
-                diagnostics = diagnostics.len(),
-                codes = %diagnostics
-                    .iter()
-                    .map(|d| d
-                        .code
-                        .as_ref()
-                        .map(|c| match c {
-                                lsp_types::NumberOrString::Number(n) => n.to_string(),
-                                lsp_types::NumberOrString::String(s) => s.clone(),
-                            })
-                        .unwrap_or_else(|| "?".into()))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                "publishDiagnostics"
-            );
-            lock(&server.local_diagnostics).insert(
-                url.clone(),
-                CachedLocalDiagnostics {
-                    doc_version,
-                    diagnostics,
-                },
-            );
-            drop(doc);
+            {
+                let doc = doc_shared.read();
+                if doc.version != doc_version {
+                    return;
+                }
+                let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
+                tracing::debug!(
+                    uri = %url,
+                    version = client_version,
+                    diagnostics = diagnostics.len(),
+                    codes = %diagnostics
+                        .iter()
+                        .map(|d| d
+                            .code
+                            .as_ref()
+                            .map(|c| match c {
+                                    lsp_types::NumberOrString::Number(n) => n.to_string(),
+                                    lsp_types::NumberOrString::String(s) => s.clone(),
+                                })
+                            .unwrap_or_else(|| "?".into()))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    "publishDiagnostics"
+                );
+                lock(&server.local_diagnostics).insert(
+                    url.clone(),
+                    CachedLocalDiagnostics {
+                        doc_version,
+                        diagnostics,
+                    },
+                );
+            }
             drop(st);
-            server.publish_diagnostics(url).await;
+            server.publish_diagnostics(url, Some(doc_version)).await;
         });
         ControlFlow::Continue(())
     }
@@ -945,14 +1062,16 @@ impl LanguageServer for Backend {
             );
         }
         lock(&server.client_versions).insert(url.clone(), client_version);
-        tokio::spawn(async move {
-            // Lock order is always state -> document (see crate::state::Docs).
-            let st = state.read().await;
+
+        // Apply and reparse synchronously. A notification handler cannot
+        // await, and deferring this work lets the next request (notably a
+        // semantic-token delta) observe the previous document version.
+        let changed_version = {
             let Some(doc_shared) = docs.get(&url) else {
                 tracing::warn!(uri = %url, "didChange for an unknown document");
-                return;
+                return ControlFlow::Continue(());
             };
-            let mut doc = doc_shared.write().await;
+            let mut doc = doc_shared.write();
             let known_before = doc.version;
             for change in changes {
                 match change {
@@ -971,51 +1090,71 @@ impl LanguageServer for Backend {
                 }
             }
             doc.reparse();
-            let version = doc.version;
-            if version == known_before {
+            if doc.version == known_before {
                 // A no-op didChange (nothing applied, nothing pending): the
                 // document is unchanged, so do not re-publish.
-                return;
+                None
+            } else {
+                tracing::debug!(
+                    uri = %url,
+                    doc_version_before = known_before,
+                    doc_version_after = doc.version,
+                    "reparsed"
+                );
+                server.send_live(live::BridgeCommand::DidChange {
+                    path: doc.path.clone(),
+                    text: doc.text(),
+                });
+                Some(doc.version)
             }
-            tracing::debug!(
-                uri = %url,
-                doc_version_before = known_before,
-                doc_version_after = doc.version,
-                "reparsed"
-            );
-            server.send_live(live::BridgeCommand::DidChange {
-                path: doc.path.clone(),
-                text: doc.text(),
-            });
-            let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
-            tracing::debug!(
-                uri = %url,
-                version = client_version,
-                diagnostics = diagnostics.len(),
-                codes = %diagnostics
-                    .iter()
-                    .map(|d| d
-                        .code
-                        .as_ref()
-                        .map(|c| match c {
-                                lsp_types::NumberOrString::Number(n) => n.to_string(),
-                                lsp_types::NumberOrString::String(s) => s.clone(),
-                            })
-                        .unwrap_or_else(|| "?".into()))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                "publishDiagnostics"
-            );
-            lock(&server.local_diagnostics).insert(
-                url.clone(),
-                CachedLocalDiagnostics {
-                    doc_version: doc.version,
-                    diagnostics,
-                },
-            );
-            drop(doc);
+        };
+        let Some(doc_version) = changed_version else {
+            return ControlFlow::Continue(());
+        };
+
+        // Diagnostics are comparatively expensive, so keep them off the
+        // notification path. Requests always read the synchronously updated
+        // document, regardless of when this task gets scheduled.
+        tokio::spawn(async move {
+            // Lock order is always state -> document (see crate::state::Docs).
+            let st = state.read().await;
+            let Some(doc_shared) = docs.get(&url) else {
+                return;
+            };
+            {
+                let doc = doc_shared.read();
+                if doc.version != doc_version {
+                    return;
+                }
+                let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
+                tracing::debug!(
+                    uri = %url,
+                    version = client_version,
+                    diagnostics = diagnostics.len(),
+                    codes = %diagnostics
+                        .iter()
+                        .map(|d| d
+                            .code
+                            .as_ref()
+                            .map(|c| match c {
+                                    lsp_types::NumberOrString::Number(n) => n.to_string(),
+                                    lsp_types::NumberOrString::String(s) => s.clone(),
+                                })
+                            .unwrap_or_else(|| "?".into()))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    "publishDiagnostics"
+                );
+                lock(&server.local_diagnostics).insert(
+                    url.clone(),
+                    CachedLocalDiagnostics {
+                        doc_version: doc.version,
+                        diagnostics,
+                    },
+                );
+            }
             drop(st);
-            server.publish_diagnostics(url).await;
+            server.publish_diagnostics(url, Some(doc_version)).await;
         });
         ControlFlow::Continue(())
     }
@@ -1029,6 +1168,7 @@ impl LanguageServer for Backend {
         self.docs.remove(&url);
         lock(&self.shared.local_diagnostics).remove(&url);
         lock(&self.shared.client_versions).remove(&url);
+        lock(&self.shared.semantic_tokens_cache).remove(&url);
         self.shared.send_live(live::BridgeCommand::DidClose {
             path: crate::parse::document_path(&url),
         });
@@ -1069,7 +1209,7 @@ impl LanguageServer for Backend {
                 tracing::warn!(uri = %uri, "completion for an unknown document");
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             tracing::debug!(
                 uri = %uri,
                 doc_version = doc.version,
@@ -1107,7 +1247,7 @@ impl LanguageServer for Backend {
                 tracing::warn!(uri = %uri, "hover for an unknown document");
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             tracing::debug!(uri = %uri, doc_version = doc.version, "hover: document known");
             let result = hover::hover(&st.stdlib, &doc, position);
             tracing::debug!(
@@ -1141,7 +1281,7 @@ impl LanguageServer for Backend {
                 );
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             tracing::debug!(
                 uri = %pos_params.text_document.uri,
                 doc_version = doc.version,
@@ -1169,10 +1309,10 @@ impl LanguageServer for Backend {
         Box::pin(async move {
             let st = state.read().await;
             let open = docs.entries();
-            let mut locked: Vec<(lsp_types::Url, tokio::sync::RwLockReadGuard<'_, Document>)> =
+            let mut locked: Vec<(lsp_types::Url, std::sync::RwLockReadGuard<'_, Document>)> =
                 Vec::with_capacity(open.len());
             for (u, shared) in &open {
-                locked.push((u.clone(), shared.read().await));
+                locked.push((u.clone(), shared.read()));
             }
             let Some((_, doc)) = locked.iter().find(|(u, _)| u == &uri) else {
                 return Ok(None);
@@ -1207,7 +1347,7 @@ impl LanguageServer for Backend {
             let Some(shared) = docs.get(&text_document.uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             let cursor_byte = crate::positions::position_to_byte(&doc.rope, range.start);
             let ctx = crate::code_actions::Context {
                 diagnostics: &context.diagnostics,
@@ -1236,8 +1376,12 @@ impl LanguageServer for Backend {
             let Some(shared) = docs.get(&uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
-            let symbols = crate::document_symbols::build_document_symbols(&doc.ast, &doc.rope);
+            let doc = shared.read();
+            let symbols = crate::document_symbols::build_document_symbols_with_comments(
+                &doc.ast,
+                &doc.rope,
+                &doc.comments,
+            );
             Ok(Some(lsp_types::DocumentSymbolResponse::Nested(symbols)))
         })
     }
@@ -1254,10 +1398,10 @@ impl LanguageServer for Backend {
             // Snapshot the open documents and lock each one: the registry's
             // own lock is never held across an await.
             let open = docs.entries();
-            let mut locked: Vec<(lsp_types::Url, tokio::sync::RwLockReadGuard<'_, Document>)> =
+            let mut locked: Vec<(lsp_types::Url, std::sync::RwLockReadGuard<'_, Document>)> =
                 Vec::new();
             for (uri, shared) in &open {
-                locked.push((uri.clone(), shared.read().await));
+                locked.push((uri.clone(), shared.read()));
             }
             let borrowed: Vec<(&lsp_types::Url, &Document)> =
                 locked.iter().map(|(uri, doc)| (uri, &**doc)).collect();
@@ -1271,12 +1415,84 @@ impl LanguageServer for Backend {
         })
     }
 
+    fn document_diagnostic(
+        &mut self,
+        params: lsp_types::DocumentDiagnosticParams,
+    ) -> BoxFuture<'static, Result<lsp_types::DocumentDiagnosticReportResult, Self::Error>> {
+        let state = self.state.clone();
+        let docs = self.docs.clone();
+        let server = self.shared.clone();
+        let uri = params.text_document.uri;
+        let previous_result_id = params.previous_result_id;
+        Box::pin(async move {
+            let st = state.read().await;
+            let Some(shared) = docs.get(&uri) else {
+                return Ok(lsp_types::DocumentDiagnosticReportResult::Report(
+                    lsp_types::DocumentDiagnosticReport::Full(
+                        lsp_types::RelatedFullDocumentDiagnosticReport {
+                            related_documents: None,
+                            full_document_diagnostic_report:
+                                lsp_types::FullDocumentDiagnosticReport {
+                                    result_id: None,
+                                    items: Vec::new(),
+                                },
+                        },
+                    ),
+                ));
+            };
+            let doc = shared.read();
+            let doc_version = doc.version;
+            let path = doc.path.clone();
+            let text = doc.text();
+            let has_fresh_local = lock(&server.local_diagnostics)
+                .get(&uri)
+                .is_some_and(|c| c.doc_version == doc_version);
+            if !has_fresh_local {
+                let local = crate::lints::compute(&doc, &st.stdlib, &st.root);
+                lock(&server.local_diagnostics).insert(
+                    uri.clone(),
+                    CachedLocalDiagnostics {
+                        doc_version,
+                        diagnostics: local,
+                    },
+                );
+            }
+            let diagnostics = server.merge_live_diagnostics(&uri, doc_version, &path, &text);
+            let result_id = diagnostics_result_id(doc_version, &diagnostics);
+            drop(doc);
+            drop(st);
+            if previous_result_id.as_deref() == Some(result_id.as_str()) {
+                return Ok(lsp_types::DocumentDiagnosticReportResult::Report(
+                    lsp_types::DocumentDiagnosticReport::Unchanged(
+                        lsp_types::RelatedUnchangedDocumentDiagnosticReport {
+                            related_documents: None,
+                            unchanged_document_diagnostic_report:
+                                lsp_types::UnchangedDocumentDiagnosticReport { result_id },
+                        },
+                    ),
+                ));
+            }
+            Ok(lsp_types::DocumentDiagnosticReportResult::Report(
+                lsp_types::DocumentDiagnosticReport::Full(
+                    lsp_types::RelatedFullDocumentDiagnosticReport {
+                        related_documents: None,
+                        full_document_diagnostic_report: lsp_types::FullDocumentDiagnosticReport {
+                            result_id: Some(result_id),
+                            items: diagnostics,
+                        },
+                    },
+                ),
+            ))
+        })
+    }
+
     fn semantic_tokens_full(
         &mut self,
         params: lsp_types::SemanticTokensParams,
     ) -> BoxFuture<'static, Result<Option<lsp_types::SemanticTokensResult>, Self::Error>> {
         let state = self.state.clone();
         let docs = self.docs.clone();
+        let server = self.shared.clone();
         let uri = params.text_document.uri;
         tracing::info!(uri = %uri, "semanticTokens/full request");
         Box::pin(async move {
@@ -1285,9 +1501,10 @@ impl LanguageServer for Backend {
                 tracing::warn!(uri = %uri, "semanticTokens/full for an unknown document");
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             tracing::debug!(uri = %uri, doc_version = doc.version, "semanticTokens/full: document known");
             let tokens = semantic_tokens_for(&st, &doc);
+            let result_id = server.record_semantic_tokens(&uri, tokens.clone());
             tracing::debug!(
                 uri = %uri,
                 doc_version = doc.version,
@@ -1296,7 +1513,44 @@ impl LanguageServer for Backend {
             );
             Ok(Some(lsp_types::SemanticTokensResult::Tokens(
                 lsp_types::SemanticTokens {
-                    result_id: None,
+                    result_id: Some(result_id),
+                    data: tokens,
+                },
+            )))
+        })
+    }
+
+    fn semantic_tokens_full_delta(
+        &mut self,
+        params: lsp_types::SemanticTokensDeltaParams,
+    ) -> BoxFuture<'static, Result<Option<lsp_types::SemanticTokensFullDeltaResult>, Self::Error>>
+    {
+        let state = self.state.clone();
+        let docs = self.docs.clone();
+        let server = self.shared.clone();
+        let uri = params.text_document.uri;
+        let previous_result_id = params.previous_result_id;
+        Box::pin(async move {
+            let st = state.read().await;
+            let Some(shared) = docs.get(&uri) else {
+                return Ok(None);
+            };
+            let doc = shared.read();
+            let tokens = semantic_tokens_for(&st, &doc);
+            let previous = server.previous_semantic_tokens(&uri, &previous_result_id);
+            let result_id = server.record_semantic_tokens(&uri, tokens.clone());
+            if let Some(prev) = previous {
+                let edits = compute_semantic_token_edits(&prev, &tokens);
+                return Ok(Some(lsp_types::SemanticTokensFullDeltaResult::TokensDelta(
+                    lsp_types::SemanticTokensDelta {
+                        result_id: Some(result_id),
+                        edits,
+                    },
+                )));
+            }
+            Ok(Some(lsp_types::SemanticTokensFullDeltaResult::Tokens(
+                lsp_types::SemanticTokens {
+                    result_id: Some(result_id),
                     data: tokens,
                 },
             )))
@@ -1318,7 +1572,7 @@ impl LanguageServer for Backend {
                 tracing::warn!(uri = %uri, "semanticTokens/range for an unknown document");
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             tracing::debug!(
                 uri = %uri,
                 doc_version = doc.version,
@@ -1359,7 +1613,7 @@ impl LanguageServer for Backend {
             let Some(shared) = docs.get(&pos_params.text_document.uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             let result =
                 crate::signature_help::signature_help(&st.stdlib, &doc, pos_params.position);
             Ok(result)
@@ -1379,7 +1633,7 @@ impl LanguageServer for Backend {
             let Some(shared) = docs.get(&uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             let hints = crate::inlay_hints::inlay_hints(&st.stdlib, &doc, range);
             Ok(Some(hints))
         })
@@ -1400,10 +1654,10 @@ impl LanguageServer for Backend {
             }
             let st = state.read().await;
             let open = docs.entries();
-            let mut locked: Vec<(lsp_types::Url, tokio::sync::RwLockReadGuard<'_, Document>)> =
+            let mut locked: Vec<(lsp_types::Url, std::sync::RwLockReadGuard<'_, Document>)> =
                 Vec::with_capacity(open.len());
             for (u, shared) in &open {
-                locked.push((u.clone(), shared.read().await));
+                locked.push((u.clone(), shared.read()));
             }
             let Some((_, doc)) = locked.iter().find(|(u, _)| u == &uri) else {
                 return Ok(None);
@@ -1432,10 +1686,10 @@ impl LanguageServer for Backend {
         Box::pin(async move {
             let st = state.read().await;
             let open = docs.entries();
-            let mut locked: Vec<(lsp_types::Url, tokio::sync::RwLockReadGuard<'_, Document>)> =
+            let mut locked: Vec<(lsp_types::Url, std::sync::RwLockReadGuard<'_, Document>)> =
                 Vec::with_capacity(open.len());
             for (u, shared) in &open {
-                locked.push((u.clone(), shared.read().await));
+                locked.push((u.clone(), shared.read()));
             }
             let Some((_, doc)) = locked.iter().find(|(u, _)| u == &uri) else {
                 return Ok(None);
@@ -1465,7 +1719,7 @@ impl LanguageServer for Backend {
             let Some(shared) = docs.get(&pos_params.text_document.uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             Ok(crate::highlight::document_highlight(
                 &st.stdlib,
                 &doc,
@@ -1484,7 +1738,7 @@ impl LanguageServer for Backend {
             let Some(shared) = docs.get(&uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             Ok(Some(crate::folding::folding_ranges(&doc)))
         })
     }
@@ -1500,7 +1754,7 @@ impl LanguageServer for Backend {
             let Some(shared) = docs.get(&uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
+            let doc = shared.read();
             Ok(Some(crate::selection_range::selection_ranges(
                 &doc, &positions,
             )))

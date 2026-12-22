@@ -268,3 +268,47 @@ fn rename_preserves_ref_and_stateful_sigils() {
     assert_eq!(ref_edit.range.start.character, 11);
     assert_eq!(ref_edit.range.end.character, 17);
 }
+
+#[test]
+fn folding_ranges_split_comment_blocks_and_fold_imports() {
+    use async_lsp::lsp_types::FoldingRangeKind;
+    let src = concat!(
+        "import std.math\n",
+        "import std.mesh\n",
+        "## doc 1\n",
+        "## doc 2\n",
+        "let a = 1\n",
+        "## doc 3\n",
+        "## doc 4\n",
+        "let b = 2\n",
+        "# note 1\n",
+        "# note 2\n",
+        "let c = 3\n",
+    );
+    let doc = doc_for(src);
+    let ranges = mcld::folding::folding_ranges(&doc);
+    assert!(
+        ranges.iter().any(|r| {
+            r.kind == Some(FoldingRangeKind::Imports) && r.start_line == 0 && r.end_line == 1
+        }),
+        "imports group folds: {ranges:?}"
+    );
+    assert!(
+        ranges.iter().any(|r| {
+            r.kind == Some(FoldingRangeKind::Comment) && r.start_line == 2 && r.end_line == 3
+        }),
+        "first doc block folds independently: {ranges:?}"
+    );
+    assert!(
+        ranges.iter().any(|r| {
+            r.kind == Some(FoldingRangeKind::Comment) && r.start_line == 5 && r.end_line == 6
+        }),
+        "second doc block folds independently: {ranges:?}"
+    );
+    assert!(
+        ranges.iter().any(|r| {
+            r.kind == Some(FoldingRangeKind::Comment) && r.start_line == 8 && r.end_line == 9
+        }),
+        "ordinary multi-line # comment block folds: {ranges:?}"
+    );
+}

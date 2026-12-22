@@ -384,35 +384,27 @@ pub fn operator_call_sites<'a>(ast: &'a Ast, name: &str) -> Vec<Span> {
 }
 
 pub fn lambda_at_span<'a>(ast: &'a Ast, span: Span) -> Option<&'a Lambda> {
-    fn stmt_lambda<'a>(st: &'a Statement, span: Span) -> Option<&'a Lambda> {
-        match st {
-            Statement::Let(l) => match &l.name {
-                Pattern::Identifier { span: ns, .. } if *ns == span => value_lambda(&l.value),
-                _ => None,
-            },
-            Statement::Var(v) => match &v.name {
-                Pattern::Identifier { span: ns, .. } if *ns == span => value_lambda(&v.value),
-                _ => None,
-            },
-            _ => None,
+    let mut found = None;
+    crate::ast::walk_events(ast, &mut |event| {
+        if found.is_some() {
+            return;
         }
-    }
-    for item in &ast.items {
-        match item {
-            AstItem::Statement(st) => {
-                if let Some(l) = stmt_lambda(st, span) {
-                    return Some(l);
-                }
+        let crate::ast::WalkEvent::Stmt(st) = event else {
+            return;
+        };
+        let (pattern, value) = match st {
+            Statement::Let(l) => (&l.name, &l.value),
+            Statement::Var(v) => (&v.name, &v.value),
+            _ => return,
+        };
+        if let Pattern::Identifier {
+            span: name_span, ..
+        } = pattern
+        {
+            if *name_span == span {
+                found = value_lambda(value);
             }
-            AstItem::Slide(s) => {
-                for st in &s.statements {
-                    if let Some(l) = stmt_lambda(st, span) {
-                        return Some(l);
-                    }
-                }
-            }
-            AstItem::Import(_) => {}
         }
-    }
-    None
+    });
+    found
 }

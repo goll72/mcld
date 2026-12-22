@@ -146,6 +146,129 @@ fn argument_count_validation_local_and_stdlib() {
 }
 
 #[test]
+fn unknown_attribute_and_constant_condition_lints() {
+    let diags = |src: &str| {
+        let path = "/tmp/quality_lints.mcl";
+        let url = Url::from_file_path(std::path::Path::new(path)).unwrap();
+        let doc = Document::new(url, std::path::PathBuf::from(path), src);
+        let stdlib = StdlibIndex::build();
+        lints::compute(&doc, &stdlib, &None)
+    };
+
+    // Unknown attribute on labeled call binding & direct call expression.
+    let d = diags("import std.mesh\nlet c = Circle(radius: 1)\nprint c.radius\nprint c.bogus\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("no labeled argument 'bogus'")),
+        "{d:?}"
+    );
+    assert!(
+        !d.iter()
+            .any(|x| x.message.contains("no labeled argument 'radius'")),
+        "{d:?}"
+    );
+
+    // Chained labeled operator call unions labels with target labels.
+    let d = diags(
+        "import std.mesh\nlet c = shift{delta: 1r} Circle(radius: 1)\nprint c.delta\nprint c.radius\nprint c.missing\n",
+    );
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("no labeled argument 'missing'")),
+        "{d:?}"
+    );
+    assert!(
+        !d.iter()
+            .any(|x| x.message.contains("no labeled argument 'delta'")
+                || x.message.contains("no labeled argument 'radius'")),
+        "{d:?}"
+    );
+
+    // Operator chains can also target a named binding with known labels.
+    let d = diags(
+        "import std.mesh\nlet c = Circle(radius: 1)\nlet shifted = shift{delta: 1r} c\nprint shifted.missing\n",
+    );
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("no labeled argument 'missing'")),
+        "named operator target should retain its labels: {d:?}"
+    );
+    let d = diags(
+        "import std.mesh\nlet c = Circle(radius: 1)\nlet shifted = shift c\nprint shifted.missing\n",
+    );
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("no labeled argument 'missing'")),
+        "unlabeled operator falls through to a closed target: {d:?}"
+    );
+
+    // Unlabeled call result is opaque: no false positive.
+    let d = diags("import std.mesh\nlet c = Circle(1)\nprint c.anything\n");
+    assert!(
+        !d.iter().any(|x| x.message.contains("no labeled argument")),
+        "{d:?}"
+    );
+
+    // Reassigned var with opaque RHS invalidates closed attribute set.
+    let d = diags("import std.mesh\nvar c = Circle(radius: 1)\nc = Circle(2)\nprint c.other\n");
+    assert!(
+        !d.iter().any(|x| x.message.contains("no labeled argument")),
+        "{d:?}"
+    );
+
+    // Constant conditions.
+    let d = diags("if (0) {\n    print 1\n}\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("condition is always false")),
+        "{d:?}"
+    );
+    let d = diags("if (2 > 1) {\n    print 1\n}\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("condition is always true")),
+        "{d:?}"
+    );
+    let d = diags("if (nil) {\n    print 1\n}\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("invalid condition type 'nil'")),
+        "{d:?}"
+    );
+    let d = diags("if (not nil) {\n    print 1\n}\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("invalid condition type 'nil'")),
+        "not must preserve an invalid constant condition: {d:?}"
+    );
+    let d = diags("if (0 or nil) {\n    print 1\n}\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("invalid condition type 'nil'")),
+        "or must evaluate a needed invalid RHS: {d:?}"
+    );
+    let d = diags("if (0 and nil) {\n    print 1\n}\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("condition is always false"))
+            && !d.iter().any(|x| x.message.contains("invalid condition")),
+        "or/and short-circuiting must not diagnose an unevaluated RHS: {d:?}"
+    );
+
+    let d = diags("while (0) {\n    print 1\n}\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("condition is always false")),
+        "{d:?}"
+    );
+    let d = diags("while (1) {\n    break\n}\n");
+    assert!(
+        !d.iter().any(|x| x.message.contains("condition is always")),
+        "while (1) should be allowed as an intentional loop: {d:?}"
+    );
+}
+
+#[test]
 fn prelude_globals_are_known_without_imports() {
     // `camera` and `background` are implicit top-level params defined by the
     // reference compiler's prelude; assigning/referencing them is valid.

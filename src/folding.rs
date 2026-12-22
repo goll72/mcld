@@ -1,21 +1,43 @@
 //! Folding ranges: slides, lambda bodies, block/anim bodies,
 //! if/else branches, loop bodies, multi-line list/map literals, multi-line
-//! call argument lists and doc-comment blocks. All ranges already exist in
-//! the AST (or, for comments, in the comment list).
+//! call argument lists, contiguous doc/line comment blocks, and import groups.
+//! All ranges already exist in the AST (or, for comments, in the comment list).
 
 use crate::ast::*;
 use crate::document::Document;
 use crate::positions::byte_range_to_lsp;
-use async_lsp::lsp_types::FoldingRange;
+use async_lsp::lsp_types::{FoldingRange, FoldingRangeKind};
 
 /// Folding ranges for a document, sorted by start position.
 pub fn folding_ranges(doc: &Document) -> Vec<FoldingRange> {
     let mut out: Vec<FoldingRange> = Vec::new();
+    let mut import_run: Option<(usize, usize)> = None;
     for item in &doc.ast.items {
         match item {
-            AstItem::Import(_) => {}
-            AstItem::Statement(st) => fold_stmt(st, doc, &mut out),
+            AstItem::Import(imp) => match import_run {
+                None => import_run = Some((imp.span.start, imp.span.end)),
+                Some((s, _)) => import_run = Some((s, imp.span.end)),
+            },
+            AstItem::Statement(st) => {
+                if let Some((s, e)) = import_run.take() {
+                    push(
+                        &mut out,
+                        doc,
+                        Span::new(s, e),
+                        Some(FoldingRangeKind::Imports),
+                    );
+                }
+                fold_stmt(st, doc, &mut out);
+            }
             AstItem::Slide(s) => {
+                if let Some((start, end)) = import_run.take() {
+                    push(
+                        &mut out,
+                        doc,
+                        Span::new(start, end),
+                        Some(FoldingRangeKind::Imports),
+                    );
+                }
                 push(&mut out, doc, s.span, None);
                 for st in &s.statements {
                     fold_stmt(st, doc, &mut out);
@@ -23,22 +45,57 @@ pub fn folding_ranges(doc: &Document) -> Vec<FoldingRange> {
             }
         }
     }
-    // Doc-comment blocks fold as one unit.
-    let mut block: Option<(usize, usize)> = None;
+    if let Some((s, e)) = import_run {
+        push(
+            &mut out,
+            doc,
+            Span::new(s, e),
+            Some(FoldingRangeKind::Imports),
+        );
+    }
+
+    // Contiguous comment blocks fold as one unit (separating doc-comment
+    // blocks from ordinary `#` comment blocks and splitting across code).
+    let text = doc.text();
+    let mut comment_run: Option<(bool, usize, usize)> = None;
     for c in &doc.comments {
-        if !c.is_doc {
-            continue;
-        }
-        match block {
-            None => block = Some((c.span.start, c.span.end)),
-            Some((s, _)) => block = Some((s, c.span.end)),
+        match comment_run {
+            Some((is_doc, start, prev_end))
+                if is_doc == c.is_doc && only_whitespace_between(&text, prev_end, c.span.start) =>
+            {
+                comment_run = Some((is_doc, start, c.span.end));
+            }
+            Some((_, start, end)) => {
+                push(
+                    &mut out,
+                    doc,
+                    Span::new(start, end),
+                    Some(FoldingRangeKind::Comment),
+                );
+                comment_run = Some((c.is_doc, c.span.start, c.span.end));
+            }
+            None => {
+                comment_run = Some((c.is_doc, c.span.start, c.span.end));
+            }
         }
     }
-    if let Some((start, end)) = block {
-        push(&mut out, doc, Span::new(start, end), None);
+    if let Some((_, start, end)) = comment_run {
+        push(
+            &mut out,
+            doc,
+            Span::new(start, end),
+            Some(FoldingRangeKind::Comment),
+        );
     }
+
     out.sort_by_key(|r| (r.start_line, r.start_character.unwrap_or(0)));
     out
+}
+
+fn only_whitespace_between(source: &str, from: usize, to: usize) -> bool {
+    source
+        .get(from..to)
+        .is_some_and(|s| s.bytes().all(|b| b.is_ascii_whitespace()))
 }
 
 fn push(

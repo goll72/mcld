@@ -69,6 +69,15 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
                     let sym = sym.clone();
                     return Some(with_range(hover_for_stdlib_symbol(&sym), range));
                 }
+                // Imported user-module export: show signature + doc block.
+                let imports = doc.imports(stdlib);
+                if let Some(info) = crate::imports::module_exporting(&imports, &hit.name) {
+                    if let Some(path) = info.path.as_deref() {
+                        if let Some(meta) = crate::imports::module_symbol_meta(path, &hit.name) {
+                            return Some(with_range(hover_for_user_export(&hit.name, meta), range));
+                        }
+                    }
+                }
                 return Some(with_range(
                     Hover {
                         contents: HoverContents::Markup(MarkupContent {
@@ -434,6 +443,9 @@ fn hover_for_stdlib_call(
             }
         }
     }
+    if let Some(overview) = &sym.docs.overview {
+        md.push_str(&format!("\n{overview}\n"));
+    }
     if let Some(desc) = &sym.docs.description {
         md.push_str(&format!("\n{desc}\n"));
     }
@@ -465,10 +477,13 @@ fn hover_for_definition(d: &analysis::Definition, doc: &Document) -> Hover {
             };
         }
     }
-    // A `let f = |…|` binding is a function: present it like a stdlib
-    // function (kind + signature + parameters) instead of a plain binding.
+    // A `let f = |…|` binding is a function/operator: present it like a stdlib
+    // symbol (kind + signature + parameters + preceding `##` doc block).
+    let text = doc.text();
+    let user_docs = crate::stdlib::docs::decl_stmt_start(&doc.ast, d.span)
+        .and_then(|start| crate::stdlib::docs::extract_preceding(&text, &doc.comments, start));
     if let Some(lambda) = crate::cursor::lambda_at_span(&doc.ast, d.span) {
-        return hover_for_lambda(d, lambda);
+        return hover_for_lambda(d, lambda, user_docs.as_ref());
     }
     let kind = match d.kind {
         analysis::DefKind::Let => "let binding",
@@ -477,20 +492,34 @@ fn hover_for_definition(d: &analysis::Definition, doc: &Document) -> Hover {
         analysis::DefKind::Param => "param binding",
         analysis::DefKind::Arg => "lambda argument",
     };
+    let mut md = format!("**{}**\nkind: {kind}", d.name);
+    if let Some(docs) = user_docs.as_ref() {
+        append_docs_markdown(&mut md, docs);
+    }
     Hover {
         contents: HoverContents::Markup(MarkupContent {
             kind: MarkupKind::Markdown,
-            value: format!("**{}**\nkind: {kind}", d.name),
+            value: md,
         }),
         range: None,
     }
 }
 
-fn hover_for_lambda(d: &analysis::Definition, lambda: &Lambda) -> Hover {
+fn hover_for_lambda(
+    d: &analysis::Definition,
+    lambda: &Lambda,
+    docs: Option<&crate::stdlib::Docs>,
+) -> Hover {
     let mut md = format!("**{}**\n", d.name);
-    md.push_str("kind: function\n");
-    let sig = crate::ast::lambda_signature(lambda);
-    md.push_str(&format!("\nsignature: `{sig}`\n"));
+    if d.is_operator {
+        md.push_str("kind: operator\n");
+        let sig = crate::ast::operator_call_signature(&d.name, lambda);
+        md.push_str(&format!("\nsignature: `{sig}`\n"));
+    } else {
+        md.push_str("kind: function\n");
+        let sig = crate::ast::lambda_signature(lambda);
+        md.push_str(&format!("\nsignature: `{sig}`\n"));
+    }
     if !lambda.args.is_empty() {
         md.push_str("\n**Parameters:**\n");
         for a in &lambda.args {
@@ -500,8 +529,15 @@ fn hover_for_lambda(d: &analysis::Definition, lambda: &Lambda) -> Hover {
                 .as_ref()
                 .map(|d| format!(" = {}", crate::ast::literal_default_text(d)))
                 .unwrap_or_default();
-            md.push_str(&format!("  `{ref_mark}{}{default}`\n", a.name));
+            let param_doc = docs
+                .and_then(|ds| ds.parameters.iter().find(|(n, _)| n == &a.name))
+                .map(|(_, desc)| format!(" — {desc}"))
+                .unwrap_or_default();
+            md.push_str(&format!("  `{ref_mark}{}{default}`{param_doc}\n", a.name));
         }
+    }
+    if let Some(docs) = docs {
+        append_docs_body_markdown(&mut md, docs);
     }
     Hover {
         contents: HoverContents::Markup(MarkupContent {
@@ -509,6 +545,57 @@ fn hover_for_lambda(d: &analysis::Definition, lambda: &Lambda) -> Hover {
             value: md,
         }),
         range: None,
+    }
+}
+
+fn hover_for_user_export(name: &str, meta: crate::imports::UserSymbolMeta) -> Hover {
+    let mut md = format!("**{name}**\nkind: {}\n", meta.kind_label);
+    if let Some(sig) = &meta.signature {
+        md.push_str(&format!("\nsignature: `{sig}`\n"));
+    }
+    if !meta.params.is_empty() {
+        md.push_str("\n**Parameters:**\n");
+        for p in &meta.params {
+            let ref_mark = if p.is_reference { "&" } else { "" };
+            let param_doc = meta
+                .docs
+                .as_ref()
+                .and_then(|ds| ds.parameters.iter().find(|(n, _)| n == &p.name))
+                .map(|(_, desc)| format!(" — {desc}"))
+                .unwrap_or_default();
+            md.push_str(&format!("  `{ref_mark}{}`{param_doc}\n", p.name));
+        }
+    }
+    if let Some(docs) = meta.docs.as_ref() {
+        append_docs_body_markdown(&mut md, docs);
+    }
+    Hover {
+        contents: HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: md,
+        }),
+        range: None,
+    }
+}
+
+fn append_docs_markdown(md: &mut String, docs: &crate::stdlib::Docs) {
+    if let Some(rendered) = docs.to_markdown() {
+        md.push_str(&format!("\n\n{rendered}"));
+    }
+}
+
+fn append_docs_body_markdown(md: &mut String, docs: &crate::stdlib::Docs) {
+    if let Some(o) = &docs.overview {
+        md.push_str(&format!("\n{o}\n"));
+    }
+    if let Some(d) = &docs.description {
+        md.push_str(&format!("\n{d}\n"));
+    }
+    if let Some(options) = docs.options_markdown() {
+        md.push_str(&format!("\n{options}\n"));
+    }
+    for ex in &docs.examples {
+        md.push_str(&format_example(ex));
     }
 }
 

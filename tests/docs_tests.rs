@@ -146,3 +146,54 @@ fn stdlib_docs_still_extract() {
         .collect();
     assert!(!important.is_empty(), "important flags still detected");
 }
+
+#[test]
+fn plain_doc_comment_attaches_as_overview() {
+    let src = "## Compute the square.\nlet sq = |x| x * x\n";
+    let (comments, ast) = analyze(src);
+    let docs = extract(src, &comments, &decls(&ast));
+    let sq = docs.get("sq").expect("sq has plain doc overview");
+    assert_eq!(sq.overview.as_deref(), Some("Compute the square."));
+}
+
+#[test]
+fn plain_text_before_overview_header_is_preserved() {
+    let src = "## Plain introduction.\n## [overview]\n## Explicit summary.\nlet f = |x| x\n";
+    let (comments, ast) = analyze(src);
+    let docs = extract(src, &comments, &decls(&ast));
+    let f = docs.get("f").expect("f has docs");
+    assert_eq!(
+        f.overview.as_deref(),
+        Some("Plain introduction.\nExplicit summary.")
+    );
+}
+
+#[test]
+fn unknown_doc_section_is_ignored() {
+    let src = "## [overview]\n## Visible.\n## [internal]\n## hidden\nlet f = |x| x\n";
+    let (comments, ast) = analyze(src);
+    let docs = extract(src, &comments, &decls(&ast));
+    let f = docs.get("f").expect("f has docs");
+    assert_eq!(f.overview.as_deref(), Some("Visible."));
+    assert!(!f.to_markdown().unwrap().contains("hidden"));
+}
+
+#[test]
+fn module_docs_mixed_leading_comments_are_structured() {
+    let source = "# Copyright\n## [overview]\n## Module summary.\nlet f = |x| x\n";
+    let docs = mcld::imports::module_docs_from_source(source).expect("module docs");
+    assert!(docs.contains("Module summary."), "{docs}");
+    assert!(!docs.contains("[overview]"), "{docs}");
+}
+
+#[test]
+fn trailing_doc_comment_does_not_attach_to_next_declaration() {
+    let src = "let value = 1 ## trailing comment\nlet f = |x| x\n";
+    let (comments, ast) = analyze(src);
+    let docs = extract(src, &comments, &decls(&ast));
+    assert!(
+        docs.get("f").is_none(),
+        "a trailing comment must not document the following declaration: {:?}",
+        docs.keys().collect::<Vec<_>>()
+    );
+}

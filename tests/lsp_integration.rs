@@ -171,6 +171,8 @@ async fn full_handshake_open_change_and_requests() {
     assert!(caps["completionProvider"].is_object());
     assert!(caps["signatureHelpProvider"].is_object());
     assert!(caps["semanticTokensProvider"].is_object());
+    assert_eq!(caps["semanticTokensProvider"]["full"]["delta"], true);
+    assert!(caps["diagnosticProvider"].is_object());
     let code_action_kinds = caps["codeActionProvider"]["codeActionKinds"]
         .as_array()
         .expect("code action kinds advertised");
@@ -969,4 +971,132 @@ async fn inlay_hints_rename_validation_and_file_events() {
     let _ = request(&mut stdin, &mut stdout, 4, "shutdown", json!(null)).await;
     notify(&mut stdin, "exit", json!(null)).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pull_diagnostics_and_semantic_token_deltas() {
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let _ = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({"capabilities": {}}),
+    )
+    .await;
+    notify(&mut stdin, "initialized", json!({})).await;
+
+    let uri = Url::parse("file:///tmp/mcld-pull-delta.mcl").unwrap();
+    notify(
+        &mut stdin,
+        "textDocument/didOpen",
+        serde_json::to_value(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: uri.clone(),
+                language_id: "monocurl".into(),
+                version: 1,
+                text: "let x = 1\nprint x\n".into(),
+            },
+        })
+        .unwrap(),
+    )
+    .await;
+
+    // 1. Pull diagnostics: first full report returns resultId, repeat returns unchanged.
+    let pull1 = request(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": uri}}),
+    )
+    .await;
+    assert_eq!(pull1["result"]["kind"], "full", "{pull1:?}");
+    let diag_id = pull1["result"]["resultId"]
+        .as_str()
+        .expect("diagnostic resultId")
+        .to_string();
+
+    let pull2 = request(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": uri}, "previousResultId": diag_id}),
+    )
+    .await;
+    assert_eq!(pull2["result"]["kind"], "unchanged", "{pull2:?}");
+    assert_eq!(pull2["result"]["resultId"], diag_id);
+
+    // 2. Semantic tokens full returns resultId.
+    let full = request(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": uri}}),
+    )
+    .await;
+    let tok_id = full["result"]["resultId"]
+        .as_str()
+        .expect("semantic tokens resultId")
+        .to_string();
+
+    // Unchanged delta returns empty edits.
+    let delta_same = request(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "textDocument/semanticTokens/full/delta",
+        json!({"textDocument": {"uri": uri}, "previousResultId": tok_id}),
+    )
+    .await;
+    assert_eq!(delta_same["result"]["edits"], json!([]), "{delta_same:?}");
+    let tok_id2 = delta_same["result"]["resultId"]
+        .as_str()
+        .expect("delta resultId")
+        .to_string();
+
+    // After edit, delta returns non-empty edits.
+    notify(
+        &mut stdin,
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"text": "let x = 1\nlet y = 2\nprint x + y\n"}]
+        }),
+    )
+    .await;
+    let delta_changed = request(
+        &mut stdin,
+        &mut stdout,
+        6,
+        "textDocument/semanticTokens/full/delta",
+        json!({"textDocument": {"uri": uri}, "previousResultId": tok_id2}),
+    )
+    .await;
+    let edits = delta_changed["result"]["edits"]
+        .as_array()
+        .expect("edits array");
+    assert!(
+        !edits.is_empty(),
+        "expected non-empty token delta: {edits:?}"
+    );
+
+    // Unknown previousResultId falls back to full data.
+    let delta_miss = request(
+        &mut stdin,
+        &mut stdout,
+        7,
+        "textDocument/semanticTokens/full/delta",
+        json!({"textDocument": {"uri": uri}, "previousResultId": "unknown-id"}),
+    )
+    .await;
+    assert!(
+        delta_miss["result"]["data"].is_array(),
+        "unknown id falls back to full tokens: {delta_miss:?}"
+    );
+
+    let _ = request(&mut stdin, &mut stdout, 8, "shutdown", json!(null)).await;
+    notify(&mut stdin, "exit", json!(null)).await;
 }

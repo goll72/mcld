@@ -130,3 +130,13 @@ fn document_symbols_slides_contain_statements() {
     assert_eq!(names, vec!["a", "b"]);
     let _ = StdlibIndex::build;
 }
+
+#[test]
+fn document_symbols_include_doc_summary_in_detail() {
+    let src = "## Doubles its argument.\nlet dbl = |x| x * 2\n";
+    let doc = doc_for(src);
+    let symbols =
+        document_symbols::build_document_symbols_with_comments(&doc.ast, &doc.rope, &doc.comments);
+    let detail = symbols[0].detail.as_deref().unwrap_or("");
+    assert!(detail.contains("Doubles its argument."), "{detail}");
+}
