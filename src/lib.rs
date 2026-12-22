@@ -18,6 +18,7 @@ pub mod highlight;
 pub mod hover;
 pub mod imports;
 pub mod lints;
+pub mod live;
 pub mod parens;
 pub mod parse;
 pub mod positions;

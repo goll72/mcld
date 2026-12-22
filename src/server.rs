@@ -2,26 +2,278 @@
 //! Notification handlers return `ControlFlow` and spawn async work onto the
 //! tokio runtime; request handlers return boxed async futures.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_lsp::lsp_types::{self as lsp_types, notification, request};
 use async_lsp::{ClientSocket, LanguageServer};
 use futures::future::BoxFuture;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 
 use crate::complete::CompletionContext;
 use crate::document::Document;
 use crate::hover;
+use crate::live;
 use crate::semantic_tokens_legend;
-use crate::state::State;
+use crate::state::{Docs, SharedDoc, State};
 use crate::stdlib::StdlibIndex;
+
+/// Cached local lint diagnostics for one open document version.
+struct CachedLocalDiagnostics {
+    doc_version: i32,
+    diagnostics: Vec<lsp_types::Diagnostic>,
+}
+
+/// Latest values the running Monocurl app reported for one path.
+#[derive(Default)]
+struct LiveDocumentState {
+    diagnostics: Option<live::DiagnosticsChanged>,
+    transcript: Option<live::TranscriptChanged>,
+}
+
+/// State shared between request handlers and the live-bridge tasks.
+struct Shared {
+    docs: Arc<Docs>,
+    client: ClientSocket,
+    /// Local diagnostics by URI, for combining with app diagnostics.
+    local_diagnostics: Mutex<HashMap<lsp_types::Url, CachedLocalDiagnostics>>,
+    /// Last LSP document version seen from the editor (for publish version).
+    client_versions: Mutex<HashMap<lsp_types::Url, i32>>,
+    /// App diagnostics/transcript keyed by normalized path.
+    live_documents: Mutex<HashMap<PathBuf, LiveDocumentState>>,
+    /// Commands to forward to the app; `None` until the bridge is started (or
+    /// when it is disabled).
+    live_tx: Mutex<Option<mpsc::UnboundedSender<live::BridgeCommand>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Shared {
+    fn send_live(&self, command: live::BridgeCommand) {
+        if let Some(tx) = lock(&self.live_tx).as_ref() {
+            let _ = tx.send(command);
+        }
+    }
+
+    /// Start the background live-bridge task once the LSP session has
+    /// initialized. Keeps `Shared` weakly referenced from the update task so
+    /// dropping the backend closes the command channel and stops reconnecting.
+    fn start_live(self: &Arc<Self>) {
+        if !live::enabled() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let mut slot = lock(&self.live_tx);
+        if slot.is_some() {
+            return;
+        }
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (update_tx, mut update_rx) = mpsc::unbounded_channel();
+        let shared = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(notification) = update_rx.recv().await {
+                let Some(shared) = shared.upgrade() else {
+                    break;
+                };
+                shared.apply_live(notification).await;
+            }
+        });
+        live::spawn(
+            command_rx,
+            Arc::new(move |notification| {
+                let _ = update_tx.send(notification);
+            }),
+        );
+        *slot = Some(command_tx);
+    }
+
+    async fn publish_diagnostics(&self, url: lsp_types::Url) {
+        let Some(shared_doc) = self.docs.get(&url) else {
+            return;
+        };
+        let (doc_version, path, text) = {
+            let doc = shared_doc.read().await;
+            (doc.version, doc.path.clone(), doc.text())
+        };
+        let client_version = lock(&self.client_versions).get(&url).copied();
+
+        let mut diagnostics = Vec::new();
+        if let Some(cached) = lock(&self.local_diagnostics).get(&url) {
+            if cached.doc_version == doc_version {
+                diagnostics.extend(cached.diagnostics.iter().cloned());
+            }
+        }
+
+        let hash = live::content_hash(&text);
+        let path_key = live::normalize_path(&path);
+        let live_state = lock(&self.live_documents).get(&path_key).map(|entry| {
+            (
+                entry
+                    .diagnostics
+                    .as_ref()
+                    .filter(|changed| changed.sync.content_hash == hash)
+                    .map(|changed| changed.diagnostics.clone()),
+                entry
+                    .transcript
+                    .as_ref()
+                    .filter(|changed| changed.sync.content_hash == hash)
+                    .map(|changed| changed.transcript.clone()),
+            )
+        });
+        if let Some((app_diagnostics, transcript)) = live_state {
+            if let Some(app_diagnostics) = app_diagnostics {
+                diagnostics.extend(app_diagnostics.iter().map(live_diagnostic_to_lsp));
+            }
+            if let Some(transcript) = transcript {
+                diagnostics.extend(transcript.iter().filter_map(transcript_to_lsp));
+            }
+        }
+
+        let params = lsp_types::PublishDiagnosticsParams {
+            uri: url,
+            diagnostics,
+            version: client_version,
+        };
+        let _ = self
+            .client
+            .notify::<notification::PublishDiagnostics>(params);
+    }
+
+    /// Apply an app notification, dropping stale updates whose content hash
+    /// does not match the open editor buffer.
+    async fn apply_live(&self, note: live::LiveNotification) {
+        let (path, sync) = match &note {
+            live::LiveNotification::Diagnostics(changed) => (&changed.path, &changed.sync),
+            live::LiveNotification::Transcript(changed) => (&changed.path, &changed.sync),
+        };
+        let key = live::normalize_path(path);
+        let candidates: Vec<(lsp_types::Url, SharedDoc)> = self
+            .docs
+            .entries()
+            .into_iter()
+            .filter(|(uri, _)| live::normalize_path(&crate::parse::document_path(uri)) == key)
+            .collect();
+
+        if candidates.is_empty() {
+            // Remember state for a document the editor has not opened (yet).
+            self.store_live(key, note);
+            return;
+        }
+
+        let mut matching = Vec::new();
+        for (uri, shared_doc) in candidates {
+            let matches = {
+                let doc = shared_doc.read().await;
+                live::content_hash(&doc.text()) == sync.content_hash
+            };
+            if matches {
+                matching.push(uri);
+            }
+        }
+        if matching.is_empty() {
+            tracing::debug!(
+                path = %path.display(),
+                text_version = sync.text_version,
+                "dropping stale live notification"
+            );
+            return;
+        }
+        self.store_live(key, note);
+        for uri in matching {
+            self.publish_diagnostics(uri).await;
+        }
+    }
+
+    fn store_live(&self, key: PathBuf, note: live::LiveNotification) {
+        let mut state = lock(&self.live_documents);
+        let entry = state.entry(key).or_default();
+        match note {
+            live::LiveNotification::Diagnostics(changed) => entry.diagnostics = Some(changed),
+            live::LiveNotification::Transcript(changed) => entry.transcript = Some(changed),
+        }
+    }
+}
+
+fn live_range(range: &live::Range) -> lsp_types::Range {
+    lsp_types::Range {
+        start: lsp_types::Position {
+            line: range.start.line as u32,
+            character: range.start.character as u32,
+        },
+        end: lsp_types::Position {
+            line: range.end.line as u32,
+            character: range.end.character as u32,
+        },
+    }
+}
+
+fn live_diagnostic_to_lsp(diagnostic: &live::Diagnostic) -> lsp_types::Diagnostic {
+    let mut message = String::new();
+    if diagnostic.title.is_empty() {
+        message.push_str(&diagnostic.message);
+    } else if diagnostic.message.is_empty() {
+        message.push_str(&diagnostic.title);
+    } else {
+        message.push_str(&diagnostic.title);
+        message.push_str(": ");
+        message.push_str(&diagnostic.message);
+    }
+    if let Some(hint) = &diagnostic.hint {
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        message.push_str("hint: ");
+        message.push_str(hint);
+    }
+
+    lsp_types::Diagnostic {
+        range: live_range(&diagnostic.range),
+        severity: Some(match diagnostic.severity {
+            live::Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
+            live::Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
+        }),
+        code: Some(lsp_types::NumberOrString::String(
+            match diagnostic.source {
+                live::DiagnosticSource::Compile => "compile",
+                live::DiagnosticSource::Runtime => "runtime",
+            }
+            .to_string(),
+        )),
+        code_description: None,
+        source: Some("monocurl".to_string()),
+        message,
+        related_information: None,
+        tags: None,
+        data: None,
+    }
+}
+
+fn transcript_to_lsp(entry: &live::TranscriptEntry) -> Option<lsp_types::Diagnostic> {
+    let range = entry.range.as_ref()?;
+    Some(lsp_types::Diagnostic {
+        range: live_range(range),
+        severity: Some(lsp_types::DiagnosticSeverity::INFORMATION),
+        code: Some(lsp_types::NumberOrString::String("transcript".into())),
+        code_description: None,
+        source: Some("monocurl".to_string()),
+        message: entry.text.clone(),
+        related_information: None,
+        tags: None,
+        data: None,
+    })
+}
 
 pub struct Backend {
     state: Arc<RwLock<State>>,
     /// Same registry as `state.docs`, kept here so notification handlers can
     /// register/unregister documents without awaiting (see `state::Docs`).
-    docs: Arc<crate::state::Docs>,
+    docs: Arc<Docs>,
+    shared: Arc<Shared>,
     client: ClientSocket,
 }
 
@@ -58,10 +310,20 @@ fn semantic_tokens_for<'a>(st: &'a State, doc: &'a Document) -> Vec<lsp_types::S
 
 impl Backend {
     pub fn new(stdlib: StdlibIndex, client: ClientSocket) -> Self {
-        let docs = Arc::new(crate::state::Docs::default());
+        let docs = Arc::new(Docs::default());
+        let state = Arc::new(RwLock::new(State::new(stdlib)));
+        let shared = Arc::new(Shared {
+            docs: docs.clone(),
+            client: client.clone(),
+            local_diagnostics: Mutex::new(HashMap::new()),
+            client_versions: Mutex::new(HashMap::new()),
+            live_documents: Mutex::new(HashMap::new()),
+            live_tx: Mutex::new(None),
+        });
         Self {
-            state: Arc::new(RwLock::new(State::new(stdlib))),
+            state,
             docs,
+            shared,
             client,
         }
     }
@@ -161,6 +423,8 @@ impl LanguageServer for Backend {
     }
 
     fn initialized(&mut self, _params: lsp_types::InitializedParams) -> Self::NotifyResult {
+        // Connect to a running Monocurl app (if any) in the background.
+        self.shared.start_live();
         // Background path-only workspace scan: never blocks the initialize
         // handshake, never holds the state lock while walking, and does not
         // parse file contents until workspace symbols ask for them.
@@ -212,6 +476,7 @@ impl LanguageServer for Backend {
     fn did_open(&mut self, params: lsp_types::DidOpenTextDocumentParams) -> Self::NotifyResult {
         let state = self.state.clone();
         let docs = self.docs.clone();
+        let server = self.shared.clone();
         let url = params.text_document.uri;
         let text = params.text_document.text;
         // Echo the client's own document version. Strict clients (Helix)
@@ -220,7 +485,6 @@ impl LanguageServer for Backend {
         // counter is unrelated to the client's, so publishing it makes such
         // clients drop every notification.
         let client_version = params.text_document.version;
-        let client = self.client.clone();
         tracing::info!(
             uri = %url,
             version = client_version,
@@ -234,14 +498,20 @@ impl LanguageServer for Backend {
         // no document and answer with no tokens, i.e. no highlighting until
         // the first edit. See `crate::state::Docs`.
         let path = crate::parse::document_path(&url);
-        let document = Document::new(url.clone(), path, &text);
+        let document = Document::new(url.clone(), path.clone(), &text);
         docs.insert(url.clone(), document);
+        lock(&server.client_versions).insert(url.clone(), client_version);
+        server.send_live(live::BridgeCommand::DidOpen {
+            path,
+            text: text.clone(),
+        });
         tokio::spawn(async move {
             let st = state.read().await;
-            let Some(shared) = docs.get(&url) else {
+            let Some(doc_shared) = docs.get(&url) else {
                 return;
             };
-            let doc = shared.read().await;
+            let doc = doc_shared.read().await;
+            let doc_version = doc.version;
             let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
             tracing::debug!(
                 uri = %url,
@@ -261,12 +531,16 @@ impl LanguageServer for Backend {
                     .join(","),
                 "publishDiagnostics"
             );
-            let params = lsp_types::PublishDiagnosticsParams {
-                uri: url,
-                diagnostics,
-                version: Some(client_version),
-            };
-            let _ = client.notify::<notification::PublishDiagnostics>(params);
+            lock(&server.local_diagnostics).insert(
+                url.clone(),
+                CachedLocalDiagnostics {
+                    doc_version,
+                    diagnostics,
+                },
+            );
+            drop(doc);
+            drop(st);
+            server.publish_diagnostics(url).await;
         });
         ControlFlow::Continue(())
     }
@@ -274,12 +548,12 @@ impl LanguageServer for Backend {
     fn did_change(&mut self, params: lsp_types::DidChangeTextDocumentParams) -> Self::NotifyResult {
         let state = self.state.clone();
         let docs = self.docs.clone();
+        let server = self.shared.clone();
         let url = params.text_document.uri;
         // Echo the client's document version (see did_open): the version in
         // the notification is the one the client will compare against.
         let client_version = params.text_document.version;
         let changes = params.content_changes;
-        let client = self.client.clone();
         tracing::info!(
             uri = %url,
             version = client_version,
@@ -294,14 +568,15 @@ impl LanguageServer for Backend {
                 "didChange event"
             );
         }
+        lock(&server.client_versions).insert(url.clone(), client_version);
         tokio::spawn(async move {
             // Lock order is always state -> document (see crate::state::Docs).
             let st = state.read().await;
-            let Some(shared) = docs.get(&url) else {
+            let Some(doc_shared) = docs.get(&url) else {
                 tracing::warn!(uri = %url, "didChange for an unknown document");
                 return;
             };
-            let mut doc = shared.write().await;
+            let mut doc = doc_shared.write().await;
             let known_before = doc.version;
             for change in changes {
                 match change {
@@ -332,6 +607,10 @@ impl LanguageServer for Backend {
                 doc_version_after = doc.version,
                 "reparsed"
             );
+            server.send_live(live::BridgeCommand::DidChange {
+                path: doc.path.clone(),
+                text: doc.text(),
+            });
             let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
             tracing::debug!(
                 uri = %url,
@@ -351,12 +630,16 @@ impl LanguageServer for Backend {
                     .join(","),
                 "publishDiagnostics"
             );
-            let params = lsp_types::PublishDiagnosticsParams {
-                uri: url,
-                diagnostics,
-                version: Some(client_version),
-            };
-            let _ = client.notify::<notification::PublishDiagnostics>(params);
+            lock(&server.local_diagnostics).insert(
+                url.clone(),
+                CachedLocalDiagnostics {
+                    doc_version: doc.version,
+                    diagnostics,
+                },
+            );
+            drop(doc);
+            drop(st);
+            server.publish_diagnostics(url).await;
         });
         ControlFlow::Continue(())
     }
@@ -368,6 +651,11 @@ impl LanguageServer for Backend {
         // Synchronous, for the same reason as `did_open`: a later
         // `didOpen` of the same file must not find the stale document.
         self.docs.remove(&url);
+        lock(&self.shared.local_diagnostics).remove(&url);
+        lock(&self.shared.client_versions).remove(&url);
+        self.shared.send_live(live::BridgeCommand::DidClose {
+            path: crate::parse::document_path(&url),
+        });
         tokio::spawn(async move {
             let params = lsp_types::PublishDiagnosticsParams {
                 uri: url,

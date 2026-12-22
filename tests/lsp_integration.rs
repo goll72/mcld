@@ -114,6 +114,7 @@ fn spawn_mcld() -> (
             "MCLD_STDLIB_DIR",
             std::env::temp_dir().join("mcld-integration-stdlib"),
         )
+        .env("MONOCURL_LIVE", "0")
         .kill_on_drop(true)
         .spawn()
         .expect("spawn mcld");
@@ -537,6 +538,7 @@ async fn logs_never_corrupt_stdout_jsonrpc_frames() {
             "MCLD_STDLIB_DIR",
             std::env::temp_dir().join("mcld-integration-stdlib"),
         )
+        .env("MONOCURL_LIVE", "0")
         .kill_on_drop(true)
         .spawn()
         .expect("spawn mcld");
