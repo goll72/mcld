@@ -563,11 +563,16 @@ impl<'a> CompletionContext<'a> {
         let mut candidates: Vec<std::path::PathBuf> = self.state.workspace.paths();
         if candidates.is_empty() {
             for root in &roots {
-                candidates.extend(walk_modules(root));
+                candidates.extend(crate::imports::walk_modules(root));
             }
         }
         for path in candidates {
-            push_module(&path, &doc_dir, &mut seen, &mut out);
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(name) = crate::imports::module_name_for_path(&self.doc.path, &path) {
+                out.push((name, path));
+            }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup_by(|a, b| a.0 == b.0);
@@ -652,47 +657,7 @@ impl<'a> CompletionContext<'a> {
     /// Byte offset where a new import line goes: the end of the leading
     /// import block (or the start of the first other statement).
     fn import_insert_byte(&self) -> usize {
-        let mut insert = 0usize;
-        for item in &self.doc.ast.items {
-            match item {
-                crate::ast::AstItem::Import(imp) => {
-                    insert = insert.max(imp.span.end);
-                }
-                crate::ast::AstItem::Statement(st) => {
-                    let start = match st {
-                        Statement::Expression(_)
-                        | Statement::Break(_)
-                        | Statement::Continue(_)
-                        | Statement::Import(_) => usize::MAX,
-                        _ => st.span().start,
-                    };
-                    if start != usize::MAX {
-                        // First non-import statement: the import goes right
-                        // before it (imports must precede all statements in
-                        // the grammar). When leading imports were seen,
-                        // `insert` already holds their end — keep it.
-                        if insert == 0 {
-                            insert = start;
-                        }
-                        break;
-                    }
-                }
-                crate::ast::AstItem::Slide(s) => {
-                    if insert == 0 {
-                        insert = s.span.start;
-                    }
-                    break;
-                }
-            }
-        }
-        // When `insert` is the end of the last import, it sits just before
-        // that import's terminating newline: step over the blank space so
-        // the new import lands on its own line.
-        let bytes = self.doc.text();
-        while insert < bytes.len() && (bytes.as_bytes()[insert] as char).is_whitespace() {
-            insert += 1;
-        }
-        insert
+        crate::imports::import_insert_byte(&self.doc.ast, &self.doc.text())
     }
 
     fn direction_suffix_items(&self) -> Vec<CompletionItem> {
@@ -937,74 +902,4 @@ fn prefix_before(doc: &Document, byte: usize) -> String {
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
     chars.into_iter().rev().collect()
-}
-
-/// A bounded walk of `root` for `.mcl`/`.mcs` files, skipping the same
-/// directories the workspace index skips (VCS dirs, build output, hidden
-/// directories). Used when the workspace scan has not run.
-fn walk_modules(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        if visited >= crate::workspace::MAX_FILES {
-            break;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        children.sort();
-        for path in children {
-            if path.is_dir() {
-                let skip = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with('.') || crate::workspace::SKIP_DIRS.contains(&n))
-                    .unwrap_or(false);
-                if !skip {
-                    stack.push(path);
-                }
-            } else if visited < crate::workspace::MAX_FILES {
-                visited += 1;
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("mcl") || e.eq_ignore_ascii_case("mcs"))
-                    .unwrap_or(false);
-                if ext {
-                    out.push(path);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Name a module file the way a Monocurl import spells it: the path
-/// relative to the document's directory, with `.` separators (`lib/foo.mcl`
-/// → `lib.foo`).
-fn push_module(
-    path: &std::path::Path,
-    doc_dir: &Option<std::path::PathBuf>,
-    seen: &mut std::collections::HashSet<std::path::PathBuf>,
-    out: &mut Vec<(String, std::path::PathBuf)>,
-) {
-    if !seen.insert(path.to_path_buf()) {
-        return;
-    }
-    let Some(dir) = doc_dir else { return };
-    let Ok(rel) = path.strip_prefix(dir) else {
-        return;
-    };
-    let stem = rel.with_extension("");
-    let name = stem
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join(".");
-    if name.is_empty() {
-        return;
-    }
-    out.push((name, path.to_path_buf()));
 }

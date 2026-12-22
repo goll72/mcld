@@ -206,19 +206,48 @@ pub struct TranscriptChanged {
     pub transcript: Vec<TranscriptEntry>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentsChanged {
+    pub documents: Vec<DocumentSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackChanged {
+    pub path: PathBuf,
+    pub playback: Playback,
+}
+
 /// A notification from the app that the language server cares about.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum LiveNotification {
     Diagnostics(DiagnosticsChanged),
     Transcript(TranscriptChanged),
+    Documents(DocumentsChanged),
+    Playback(PlaybackChanged),
 }
 
-/// Edits the language server forwards to the app.
+/// Edits and requests the language server forwards to the app.
 #[derive(Debug)]
 pub enum BridgeCommand {
-    DidOpen { path: PathBuf, text: String },
-    DidChange { path: PathBuf, text: String },
-    DidClose { path: PathBuf },
+    DidOpen {
+        path: PathBuf,
+        text: String,
+    },
+    DidChange {
+        path: PathBuf,
+        text: String,
+    },
+    DidClose {
+        path: PathBuf,
+    },
+    /// Forward an arbitrary live-protocol request and resolve its response.
+    Request {
+        method: String,
+        params: Value,
+        respond: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -348,26 +377,7 @@ impl Conn {
     }
 
     async fn send_request(&mut self, method: &str, params: Value) -> Result<u64, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let line = format!(
-            "{}\n",
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            })
-        );
-        self.writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|error| format!("writing {method}: {error}"))?;
-        self.writer
-            .flush()
-            .await
-            .map_err(|error| format!("flushing {method}: {error}"))?;
-        Ok(id)
+        write_jsonrpc_request(&mut self.writer, &mut self.next_id, method, params).await
     }
 
     async fn read_value(&mut self) -> Result<Value, String> {
@@ -487,7 +497,12 @@ async fn connect_to(instance: &Instance) -> Result<(Conn, Vec<Value>), ConnectEr
         .send_request(
             "subscribe",
             serde_json::to_value(SubscribeParams {
-                topics: Some(vec!["diagnostics".into(), "transcript".into()]),
+                topics: Some(vec![
+                    "diagnostics".into(),
+                    "transcript".into(),
+                    "documents".into(),
+                    "playback".into(),
+                ]),
                 paths: None,
             })
             .map_err(|error| error.to_string())?,
@@ -520,7 +535,43 @@ fn apply_command(
             tracked.remove(&path);
             None
         }
+        BridgeCommand::Request {
+            method, respond, ..
+        } => {
+            let _ = respond.send(Err(format!(
+                "not connected to Monocurl app (request '{method}')"
+            )));
+            None
+        }
     }
+}
+
+async fn write_jsonrpc_request(
+    writer: &mut OwnedWriteHalf,
+    next_id: &mut u64,
+    method: &str,
+    params: Value,
+) -> Result<u64, String> {
+    let id = *next_id;
+    *next_id += 1;
+    let line = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+    );
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|error| format!("writing {method}: {error}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|error| format!("flushing {method}: {error}"))?;
+    Ok(id)
 }
 
 async fn send_command(
@@ -561,6 +612,18 @@ async fn send_command(
         .map_err(|error| format!("flushing {method}: {error}"))
 }
 
+fn response_result(value: &Value) -> Result<Value, String> {
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("request failed");
+        let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
+        return Err(format!("{message} (code {code})"));
+    }
+    Ok(value.get("result").cloned().unwrap_or(Value::Null))
+}
+
 fn handle_incoming(value: Value, update: &Arc<dyn Fn(LiveNotification) + Send + Sync>) {
     if let Some(method) = value.get("method").and_then(Value::as_str) {
         let params = value.get("params").cloned().unwrap_or(Value::Null);
@@ -577,8 +640,23 @@ fn handle_incoming(value: Value, update: &Arc<dyn Fn(LiveNotification) + Send + 
                     tracing::warn!(%error, "invalid transcript/changed notification");
                 }
             },
+            "documents/changed" => match serde_json::from_value::<DocumentsChanged>(params) {
+                Ok(notification) => update(LiveNotification::Documents(notification)),
+                Err(error) => {
+                    tracing::warn!(%error, "invalid documents/changed notification");
+                }
+            },
+            "playback/changed" => match serde_json::from_value::<PlaybackChanged>(params) {
+                Ok(notification) => update(LiveNotification::Playback(notification)),
+                Err(error) => {
+                    tracing::warn!(%error, "invalid playback/changed notification");
+                }
+            },
             other => tracing::debug!(method = other, "ignoring live notification"),
         }
+        return;
+    }
+    if value.get("id").is_none() {
         return;
     }
     if let Some(error) = value.get("error") {
@@ -635,11 +713,24 @@ async fn serve_connection(
     });
 
     let outcome = async {
+        let mut pending_requests: HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, String>>> =
+            HashMap::new();
         loop {
             tokio::select! {
                 line = line_rx.recv() => match line {
                     Some(Ok(line)) => match serde_json::from_str::<Value>(&line) {
-                        Ok(value) => handle_incoming(value, update),
+                        Ok(value) => {
+                            if let (Some(id), None) = (
+                                value.get("id").and_then(Value::as_u64),
+                                value.get("method"),
+                            ) {
+                                if let Some(respond) = pending_requests.remove(&id) {
+                                    let _ = respond.send(response_result(&value));
+                                    continue;
+                                }
+                            }
+                            handle_incoming(value, update);
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "malformed line from live app");
                         }
@@ -648,6 +739,17 @@ async fn serve_connection(
                     None => return Ok(ServeEnd::ConnectionClosed),
                 },
                 command = rx.recv() => match command {
+                    Some(BridgeCommand::Request { method, params, respond }) => {
+                        match write_jsonrpc_request(&mut writer, &mut next_id, &method, params).await {
+                            Ok(id) => {
+                                pending_requests.insert(id, respond);
+                            }
+                            Err(error) => {
+                                let _ = respond.send(Err(error.clone()));
+                                return Err(error);
+                            }
+                        }
+                    }
                     Some(command) => {
                         if let Some((path, text, changed)) = apply_command(tracked, command) {
                             send_command(&mut writer, &mut next_id, &path, &text, changed).await?;

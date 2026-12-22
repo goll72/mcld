@@ -1,6 +1,6 @@
 //! W2.2: comment-driven doc extraction.
 //!
-//! `##` lines inside strings or block comments must never attach to the
+//! `##` lines inside strings or ordinary comments must never attach to the
 //! following declaration; real doc blocks still do (parity with the old
 //! text scanner on the stdlib corpus).
 
@@ -73,19 +73,6 @@ fn doc_line_inside_multiline_string_does_not_attach() {
         docs.keys().collect::<Vec<_>>()
     );
     assert!(docs.get("s").is_none());
-}
-
-#[test]
-fn doc_line_inside_block_comment_does_not_attach() {
-    // A `##` line inside a /* */ comment is not a doc comment.
-    let src = "let s = 1\n/*\n## [overview]\n*/\nlet f = |x| x\n";
-    let (comments, ast) = analyze(src);
-    let docs = extract(src, &comments, &decls(&ast));
-    assert!(
-        docs.get("f").is_none(),
-        "block-comment content must not attach: {:?}",
-        docs.keys().collect::<Vec<_>>()
-    );
 }
 
 #[test]

@@ -24,7 +24,7 @@ fn scanner_matches_ast_on_tricky_top_level_declarations() {
         "let unit = 1\nvar state = 2\nmesh ball = Circle(1)\nparam size = 3\n",
         "let [a, [b, c]] = [1, [2, 3]]\n",
         "import foo.bar\nimport foo.mesh\nlet x = 4\n",
-        "# let fake = 1\n# also fake\n/* let also_fake = 2 */\nlet real = 3\n",
+        "# let fake = 1\n# also fake\n## let also_fake = 2\nlet real = 3\n",
         "let data = [\n  \"nodes\" -> [[1, 2]],\n  \"let\" -> \"not a declaration\",\n]\nlet next = 1\n",
         "let multi = [=[\nlet not_real = 1\nslide \"fake\"\n]=]\nlet after = 2\n",
         "let f = |x| {\n  let inner = x\n  inner\n}\nlet outer = 2\n",

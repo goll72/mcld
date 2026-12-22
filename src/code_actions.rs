@@ -12,6 +12,21 @@ use crate::ast::*;
 use crate::document::Document;
 use crate::stdlib::StdlibIndex;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    Quickfix,
+    OrganizeImports,
+}
+
+impl ActionKind {
+    fn lsp_kind(self) -> async_lsp::lsp_types::CodeActionKind {
+        match self {
+            Self::Quickfix => async_lsp::lsp_types::CodeActionKind::QUICKFIX,
+            Self::OrganizeImports => async_lsp::lsp_types::CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+        }
+    }
+}
+
 pub struct Action {
     pub title: String,
     pub start: usize,
@@ -23,6 +38,13 @@ pub struct Action {
     pub diagnostic: Option<async_lsp::lsp_types::Diagnostic>,
     /// Set for the fix of the diagnostic under the cursor.
     pub preferred: bool,
+    /// What kind of code action this is (quickfix vs. whole-file source).
+    pub kind: ActionKind,
+    /// Byte span the action should be associated with for diagnostic
+    /// matching. Defaults to the edit range when `None`; import insertions
+    /// set it to the unknown-name use so the fix is keyed to that diagnostic
+    /// even though the edit is at the top of the file.
+    pub anchor: Option<crate::ast::Span>,
 }
 
 /// Request context for `compute_with`.
@@ -38,11 +60,90 @@ pub fn compute(doc: &Document, stdlib: &StdlibIndex) -> Vec<Action> {
 }
 
 pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>) -> Vec<Action> {
-    let analysis = doc.analysis(stdlib);
+    compute_with_roots(doc, stdlib, ctx, &[])
+}
+
+/// `compute_with` with the workspace file index available for user-module
+/// import suggestions. When `workspace_paths` is empty, the document's own
+/// directory is scanned as a fallback.
+pub fn compute_with_roots(
+    doc: &Document,
+    stdlib: &StdlibIndex,
+    ctx: Option<&Context>,
+    workspace_paths: &[std::path::PathBuf],
+) -> Vec<Action> {
+    let imports = doc.imports(stdlib);
+    let analysis = doc.analysis_with_modules(stdlib, imports.clone());
     let used: HashSet<&str> = analysis.uses().iter().map(|u| u.name.as_str()).collect();
     let mutated = mutated_names(&doc.ast);
 
     let mut out = Vec::new();
+
+    // Remove unused explicit imports.
+    let import_items: Vec<&Import> = doc
+        .ast
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            AstItem::Import(imp) => Some(imp),
+            _ => None,
+        })
+        .collect();
+    for imp in &import_items {
+        let Some(info) = imports.iter().find(|info| info.module == imp.module) else {
+            continue;
+        };
+        if crate::lints::explicit_import_used(info, &analysis) {
+            continue;
+        }
+        let (start, end) = import_removal_range(doc, imp.span);
+        out.push(Action {
+            title: format!("remove unused import '{}'", imp.module),
+            start,
+            end,
+            new_text: String::new(),
+            code: Some("mcld/unused-import"),
+            diagnostic: None,
+            preferred: false,
+            kind: ActionKind::Quickfix,
+            anchor: Some(imp.span),
+        });
+    }
+
+    // Unknown name that a stdlib symbol or a user-module export can satisfy:
+    // insert the missing import at the top of the file.
+    for u in analysis.uses() {
+        if analysis.use_is_known(u) {
+            continue;
+        }
+        let module = stdlib
+            .symbol_module(&u.name)
+            .map(str::to_string)
+            .or_else(|| crate::imports::find_module_exporting(&doc.path, &u.name, workspace_paths));
+        let Some(module) = module else {
+            continue;
+        };
+        if import_items.iter().any(|imp| imp.module == module) {
+            continue;
+        }
+        let insert = crate::imports::import_insert_byte(&doc.ast, &doc.text());
+        out.push(Action {
+            title: format!("add import '{module}'"),
+            start: insert,
+            end: insert,
+            new_text: format!("import {module}\n"),
+            code: Some("mcld/unknown-name"),
+            diagnostic: None,
+            preferred: false,
+            kind: ActionKind::Quickfix,
+            anchor: Some(u.span),
+        });
+    }
+
+    // Sort and de-duplicate the leading import block.
+    if let Some(action) = organize_imports_action(&import_items) {
+        out.push(action);
+    }
 
     // var binding that is never mutated -> let.
     collect_top_statements(&doc.ast.items, &mut |st| {
@@ -60,6 +161,8 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
                     code: None,
                     diagnostic: None,
                     preferred: false,
+                    kind: ActionKind::Quickfix,
+                    anchor: None,
                 });
             }
         }
@@ -79,6 +182,8 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
                 code: Some("mcld/unused"),
                 diagnostic: None,
                 preferred: false,
+                kind: ActionKind::Quickfix,
+                anchor: None,
             });
         }
     }
@@ -106,6 +211,8 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
                                 code: None,
                                 diagnostic: None,
                                 preferred: false,
+                                kind: ActionKind::Quickfix,
+                                anchor: None,
                             });
                         }
                     }
@@ -141,6 +248,8 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
                         code: None,
                         diagnostic: None,
                         preferred: false,
+                        kind: ActionKind::Quickfix,
+                        anchor: None,
                     });
                 }
             }
@@ -159,6 +268,8 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
                 code: Some("mcld/redundant-parens"),
                 diagnostic: None,
                 preferred: false,
+                kind: ActionKind::Quickfix,
+                anchor: None,
             });
         }
     }
@@ -175,6 +286,8 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
                     code: Some("mcld/expression-unused"),
                     diagnostic: None,
                     preferred: false,
+                    kind: ActionKind::Quickfix,
+                    anchor: None,
                 });
             }
         }
@@ -186,27 +299,28 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
     let Some(ctx) = ctx else {
         return out;
     };
-    if let Some(only) = ctx.only {
-        if !only.is_empty()
-            && !only
-                .iter()
-                .any(|k| *k == async_lsp::lsp_types::CodeActionKind::QUICKFIX)
-        {
-            return Vec::new(); // we only offer quickfixes
-        }
-    }
 
     let mut selected: Vec<Action> = Vec::new();
     for mut a in out {
+        if !kind_allowed(a.kind, ctx.only) {
+            continue;
+        }
+        if a.kind == ActionKind::OrganizeImports {
+            // Source actions apply to the whole document, regardless of the
+            // requested cursor/range.
+            selected.push(a);
+            continue;
+        }
         // Quickfix: the action fixes a diagnostic with the same code whose
-        // range overlaps the action's range.
+        // range overlaps the action's anchor (the edit range by default).
+        let anchor = a.anchor.unwrap_or(crate::ast::Span::new(a.start, a.end));
         let matching = ctx
             .diagnostics
             .iter()
             .find(|d| {
                 code_of(d) == a.code
                     && a.code.is_some()
-                    && ranges_overlap(d.range, a.start, a.end, doc)
+                    && ranges_overlap(d.range, anchor.start, anchor.end, doc)
             })
             .cloned();
         if let Some(d) = matching {
@@ -236,13 +350,88 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
 fn code_of(d: &async_lsp::lsp_types::Diagnostic) -> Option<&'static str> {
     match &d.code {
         Some(async_lsp::lsp_types::NumberOrString::String(s)) => match s.as_str() {
+            "mcld/unknown-name" => Some("mcld/unknown-name"),
             "mcld/unused" => Some("mcld/unused"),
+            "mcld/unused-import" => Some("mcld/unused-import"),
             "mcld/redundant-parens" => Some("mcld/redundant-parens"),
             "mcld/expression-unused" => Some("mcld/expression-unused"),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// Whether an action of `kind` survives the request's `only` kind filter.
+/// LSP kind filtering is hierarchical: `source` includes
+/// `source.organizeImports`, while unrelated kinds (e.g. `refactor`) exclude
+/// it.
+fn kind_allowed(kind: ActionKind, only: Option<&[async_lsp::lsp_types::CodeActionKind]>) -> bool {
+    let Some(only) = only else { return true };
+    if only.is_empty() {
+        return true;
+    }
+    let action = kind.lsp_kind();
+    let action_str = action.as_str();
+    only.iter().any(|requested| {
+        let requested = requested.as_str();
+        requested.is_empty()
+            || action_str == requested
+            || action_str
+                .strip_prefix(requested)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+fn organize_imports_action(imports: &[&Import]) -> Option<Action> {
+    if imports.is_empty() {
+        return None;
+    }
+    let current: Vec<&str> = imports.iter().map(|i| i.module.as_str()).collect();
+    let mut sorted = current.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if current == sorted {
+        return None;
+    }
+    let start = imports.iter().map(|i| i.span.start).min()?;
+    let end = imports.iter().map(|i| i.span.end).max()?;
+    let new_text = sorted
+        .iter()
+        .map(|module| format!("import {module}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(Action {
+        title: "organize imports".to_string(),
+        start,
+        end,
+        new_text,
+        code: None,
+        diagnostic: None,
+        preferred: false,
+        kind: ActionKind::OrganizeImports,
+        anchor: None,
+    })
+}
+
+/// Range to delete for removing an unused import: the whole line including
+/// its terminating newline (and a trailing comment on that line), so the
+/// quickfix does not leave behind an empty line or comment fragment.
+fn import_removal_range(doc: &Document, span: crate::ast::Span) -> (usize, usize) {
+    let text = doc.text();
+    let bytes = text.as_bytes();
+    let mut end = span.end;
+    while end < bytes.len() && matches!(bytes[end], b' ' | b'\t' | b'\r') {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end] == b'#' {
+        while end < bytes.len() && bytes[end] != b'\n' {
+            end += 1;
+        }
+    }
+    if end < bytes.len() && bytes[end] == b'\n' {
+        end += 1;
+    }
+    (span.start, end)
 }
 
 fn ranges_overlap(
@@ -448,7 +637,7 @@ pub fn to_lsp_actions(
                 is_preferred: if a.preferred { Some(true) } else { None },
                 disabled: None,
                 data: None,
-                kind: Some(async_lsp::lsp_types::CodeActionKind::QUICKFIX),
+                kind: Some(a.kind.lsp_kind()),
                 diagnostics: a.diagnostic.map(|d| vec![d]),
             };
             async_lsp::lsp_types::CodeActionOrCommand::CodeAction(action)

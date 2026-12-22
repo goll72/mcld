@@ -31,6 +31,121 @@ fn required_args_before_defaults() {
 }
 
 #[test]
+fn argument_count_validation_local_and_stdlib() {
+    let diags = |src: &str| {
+        let path = "/tmp/arg_check.mcl";
+        let url = Url::from_file_path(std::path::Path::new(path)).unwrap();
+        let doc = Document::new(url, std::path::PathBuf::from(path), src);
+        let stdlib = StdlibIndex::build();
+        lints::compute(&doc, &stdlib, &None)
+    };
+
+    // Too few / too many on a local lambda.
+    let d = diags("let f = |a, b = 1| a + b\nprint f()\n");
+    assert!(
+        d.iter().any(|x| x
+            .message
+            .contains("too few arguments: expected at least 1, got 0")),
+        "{d:?}"
+    );
+    let d = diags("let f = |a, b = 1| a + b\nprint f(1, 2, 3)\n");
+    assert!(
+        d.iter().any(|x| x
+            .message
+            .contains("too many arguments: expected at most 2, got 3")),
+        "{d:?}"
+    );
+
+    // Missing required parameter when a labeled argument skips it.
+    let d = diags("let f = |a, b = 1| a + b\nprint f(b: 2)\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("missing required argument 'a'")),
+        "{d:?}"
+    );
+
+    // Duplicate parameter label (ERROR) and duplicate alias label (WARNING).
+    let d = diags("let f = |a, b = 1| a + b\nprint f(a: 1, a: 2)\n");
+    assert!(
+        d.iter().any(|x| {
+            x.message.contains("argument 'a' given more than once")
+                && x.severity == Some(async_lsp::lsp_types::DiagnosticSeverity::ERROR)
+        }),
+        "{d:?}"
+    );
+    let d = diags("let f = |a, b = 1| a + b\nprint f(foo: 1, foo: 2)\n");
+    assert!(
+        d.iter().any(|x| {
+            x.message.contains("duplicate argument label 'foo'")
+                && x.severity == Some(async_lsp::lsp_types::DiagnosticSeverity::WARNING)
+        }),
+        "{d:?}"
+    );
+
+    // Valid alias label and positional-after-labeled must NOT error.
+    let d = diags("let f = |a, b = 1| a + b\nprint f(x_arg: 2)\nprint f(b: 2, 1)\n");
+    assert!(
+        !d.iter().any(|x| x.code.as_ref().is_some_and(|c| match c {
+            async_lsp::lsp_types::NumberOrString::String(s) => s.starts_with("mcld/arg-"),
+            _ => false,
+        })),
+        "aliases and reordered labeled calls must be valid: {d:?}"
+    );
+
+    // Stdlib function and operator calls.
+    let d = diags("import std.mesh\nmesh c = Circle()\n");
+    assert!(
+        d.iter().any(|x| x
+            .message
+            .contains("too few arguments: expected at least 1, got 0")),
+        "{d:?}"
+    );
+    let d = diags("import std.mesh\nmesh c = Circle(1, 32, 99)\n");
+    assert!(
+        d.iter().any(|x| x
+            .message
+            .contains("too many arguments: expected at most 2, got 3")),
+        "{d:?}"
+    );
+    let d = diags("import std.mesh\nmesh c = Circle(rad: 0.5)\n");
+    assert!(
+        !d.iter().any(|x| x.code.as_ref().is_some_and(|c| match c {
+            async_lsp::lsp_types::NumberOrString::String(s) => s.starts_with("mcld/arg-"),
+            _ => false,
+        })),
+        "alias label on Circle must be valid: {d:?}"
+    );
+    let d = diags("import std.mesh\nmesh c = shift{} Circle(1)\n");
+    assert!(
+        d.iter().any(|x| x
+            .message
+            .contains("too few arguments for operator: expected at least 1, got 0")),
+        "{d:?}"
+    );
+    let d = diags("import std.mesh\nmesh c = shift{1r, nil, 2} Circle(1)\n");
+    assert!(
+        d.iter().any(|x| x
+            .message
+            .contains("too many arguments for operator: expected at most 2, got 3")),
+        "{d:?}"
+    );
+    let d = diags("import std.mesh\nmesh c = shift{delta: 1r, delta: 2r} Circle(1)\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("argument 'delta' given more than once")),
+        "{d:?}"
+    );
+
+    // Reference alignment follows labeled slot binding (not raw position).
+    let d = diags("param p = 1\nlet f = |&a, b| b\nprint f(b: 1, 2)\n");
+    assert!(
+        d.iter()
+            .any(|x| x.message.contains("reference arguments must be explicit")),
+        "reordered unlabeled arg bound to &a must be checked: {d:?}"
+    );
+}
+
+#[test]
 fn prelude_globals_are_known_without_imports() {
     // `camera` and `background` are implicit top-level params defined by the
     // reference compiler's prelude; assigning/referencing them is valid.
@@ -748,5 +863,162 @@ fn destructuring_assignment_to_vars_is_assignable() {
     assert!(
         !msgs.iter().any(|m| m.contains("not assignable")),
         "{msgs:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Stateful $param placement/storage, destructuring, scene and general lints
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stateful_values_in_mesh_calls_are_allowed() {
+    let msgs = messages_in(
+        "param radius = 0.36\nmesh ball = Circle(radius: $radius)\nmesh shifted = shift{d: $radius} Circle(1)\nprint ball\nprint shifted\n",
+        "mcs",
+    );
+    let stateful: Vec<_> = msgs.iter().filter(|m| m.contains("stateful")).collect();
+    assert!(stateful.is_empty(), "{stateful:?}\nall: {msgs:?}");
+}
+
+#[test]
+fn stateful_values_cannot_be_stored_in_let_var_or_param() {
+    let src = "param p = 1\nlet a = $p\nvar b = Circle(radius: $p)\nparam c = $p\nprint a\nprint b\nprint c\n";
+    let msgs = messages_in(src, "mcs");
+    let storage: Vec<_> = msgs
+        .iter()
+        .filter(|m| {
+            m.contains("Stateful values must only be assigned to meshes")
+                || m.contains("stateful values can only be assigned to mesh variables")
+        })
+        .collect();
+    assert_eq!(storage.len(), 3, "{msgs:?}");
+}
+
+#[test]
+fn stateful_mesh_initializer_requires_call_shape() {
+    let msgs = messages_in("param p = 1\nmesh m = $p\nprint m\n", "mcs");
+    assert!(
+        msgs.iter().any(|m| m.contains(
+            "stateful values must be part of a function or operator call assigned to a mesh"
+        )),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn stateful_reference_only_targets_params() {
+    let msgs = messages_in("mesh m = [1, 2]\nprint $m\n", "mcs");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("stateful reference '$m' can only target a param variable")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn stateful_values_in_print_are_rejected() {
+    let msgs = messages_in("param p = 1\nprint $p\n", "mcs");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("stateful values must be part of")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn nested_destructuring_pattern_is_flagged() {
+    let msgs = messages_in(
+        "let [a, [b, c]] = [1, [2, 3]]\nprint a\nprint b\nprint c\n",
+        "mcs",
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m == "nested destructuring patterns are not supported"),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn destructuring_arity_mismatch_flagged() {
+    let let_msgs = messages_in("let [a, b] = [1, 2, 3]\nprint a\n", "mcs");
+    assert!(
+        let_msgs
+            .iter()
+            .any(|m| m.contains("cannot assign 3 values into a list of length 2")),
+        "{let_msgs:?}"
+    );
+    let assign_msgs = messages_in(
+        "var a = 1\nvar b = 2\n[a, b] = [1, 2, 3]\nprint a\nprint b\n",
+        "mcs",
+    );
+    assert!(
+        assign_msgs
+            .iter()
+            .any(|m| m.contains("cannot assign 3 values into a list of length 2")),
+        "{assign_msgs:?}"
+    );
+    let for_msgs = messages_in("for ([a, b, c] in [[1, 2]]) { print a }\n", "mcs");
+    assert!(
+        for_msgs
+            .iter()
+            .any(|m| m.contains("cannot assign 2 values into a list of length 3")),
+        "{for_msgs:?}"
+    );
+    let enum_msgs = messages_in("for ([a, b, c] in enumerate([1, 2])) { print a }\n", "mcs");
+    assert!(
+        enum_msgs
+            .iter()
+            .any(|m| m.contains("cannot assign 2 values into a list of length 3")),
+        "{enum_msgs:?}"
+    );
+}
+
+#[test]
+fn nested_destructuring_assignment_targets_are_valid() {
+    let msgs = messages_in(
+        "var a = 1\nvar b = 2\nvar c = 3\nvar d = 4\n[c, [d, a]] = [1, [2, 3]]\nprint b\nprint c\nprint d\nprint a\n",
+        "mcs",
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| m.contains("destructuring assignment error")
+                || m.contains("nested destructuring patterns")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn parallel_animation_branches_cannot_animate_same_leader() {
+    let src = "slide \"s\"\n  mesh pair = Circle(1)\n  let move_pair = anim {\n    pair = Circle(2)\n    play Lerp(1, [&pair])\n  }\n  let same = anim {\n    pair = Circle(3)\n    play Lerp(1, [&pair])\n  }\n  play [move_pair, same]\n";
+    let msgs = messages_in(src, "mcs");
+    assert!(
+        msgs.iter().any(
+            |m| m.contains("parallel animation branches cannot animate the same leader 'pair'")
+        ),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn unreachable_statement_flagged() {
+    let msgs = messages_in("let f = |x| {\n  return x\n  print x\n}\nprint f\n", "mcs");
+    assert!(
+        msgs.iter().any(|m| m.contains("unreachable statement")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn unused_import_flagged() {
+    let msgs = messages_in("import std.math\nlet x = 1\nprint x\n", "mcs");
+    assert!(
+        msgs.iter().any(|m| m.contains("unused import 'std.math'")),
+        "{msgs:?}"
+    );
+    let used = messages_in("import std.math\nprint PI\n", "mcs");
+    assert!(
+        !used.iter().any(|m| m.contains("unused import")),
+        "{used:?}"
     );
 }

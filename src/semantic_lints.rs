@@ -4,6 +4,10 @@
 //! - duplicate identifiers in one destructuring pattern;
 //! - effect-less expression statements (`expression unused` warning);
 //! - stateful values returned from lambdas/blocks or inline lambdas;
+//! - stateful placement/storage rules and `$param` references;
+//! - destructuring validation (nested patterns and literal-list arity);
+//! - parallel animation branches animating the same leader;
+//! - unreachable statements after `return`/`break`/`continue`;
 //! - free lvalue (`&x`) references in lambda default values;
 //! - assignment targets that are not assignable.
 //!
@@ -11,10 +15,11 @@
 //! nested `param`) are handled by the parser as syntax errors; see
 //! `parse::syntax_errors`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use async_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, DiagnosticTag};
 
+use crate::analysis::{Analysis, DefKind};
 use crate::ast::*;
 use crate::document::Document;
 use crate::lints::make_diag_code;
@@ -23,8 +28,14 @@ const PARAM_CONTEXT: &str = "mcld/param-context";
 const DUPLICATE_PATTERN: &str = "mcld/duplicate-pattern";
 const EXPRESSION_UNUSED: &str = "mcld/expression-unused";
 const STATEFUL_RETURN: &str = "mcld/stateful-return";
+const STATEFUL_STORAGE: &str = "mcld/stateful-storage";
+const STATEFUL_PLACEMENT: &str = "mcld/stateful-placement";
+const STATEFUL_REFERENCE: &str = "mcld/stateful-reference";
 const DEFAULT_LVALUE_REF: &str = "mcld/default-lvalue-ref";
 const ASSIGN_TARGET: &str = "mcld/assign-target";
+const DESTRUCTURING: &str = "mcld/destructuring";
+const PARALLEL_LEADER: &str = "mcld/parallel-leader";
+const UNREACHABLE: &str = "mcld/unreachable";
 
 /// A duplicate identifier within one destructuring pattern. The span is the
 /// duplicate occurrence (the second or later one).
@@ -66,7 +77,7 @@ fn collect_duplicates(
     }
 }
 
-pub fn compute(ast: &Ast, doc: &Document) -> Vec<Diagnostic> {
+pub fn compute(ast: &Ast, doc: &Document, analysis: &Analysis) -> Vec<Diagnostic> {
     let mut out = Vec::new();
 
     for (span, name) in duplicate_patterns(ast) {
@@ -160,12 +171,1008 @@ pub fn compute(ast: &Ast, doc: &Document) -> Vec<Diagnostic> {
         }
     });
 
+    // Stateful placement/storage and `$` reference checks.
+    check_stateful(ast, doc, analysis, &mut out);
+
+    // Destructuring validation: nested patterns and literal-list arity.
+    check_destructuring(ast, doc, &mut out);
+
+    // Parallel animation branches mutating/animating the same leader.
+    check_parallel_animations(ast, doc, analysis, &mut out);
+
+    // Statements after an unconditional return/break/continue.
+    check_unreachable(ast, doc, &mut out);
+
     out
 }
 
 // ---------------------------------------------------------------------------
-// Stateful-value detection (mirrors compiler `stateful::is_stateful`)
+// Stateful placement/storage rules and `$param` references
 // ---------------------------------------------------------------------------
+
+fn check_stateful(ast: &Ast, doc: &Document, analysis: &Analysis, out: &mut Vec<Diagnostic>) {
+    // `$name` (outside `&` / plain identifier positions) must resolve to a
+    // param; params are the only leader kind usable with `$`.
+    crate::ast::for_each_expr(ast, &mut |e| {
+        if let Expression::Identifier(id) = e {
+            if let IdentifierRef::Stateful(name) = &id.name {
+                if let Some(def) = analysis.resolve(name, id.span.start) {
+                    if def.kind != DefKind::Param {
+                        out.push(make_diag_code(
+                            doc,
+                            id.span,
+                            DiagnosticSeverity::ERROR,
+                            format!(
+                                "stateful reference '${name}' can only target a param variable"
+                            ),
+                            STATEFUL_REFERENCE,
+                        ));
+                    }
+                }
+            }
+        }
+    });
+
+    let mut checker = StatefulChecker { analysis, doc, out };
+    checker.check_items(&ast.items);
+}
+
+struct StatefulChecker<'a> {
+    analysis: &'a Analysis,
+    doc: &'a Document,
+    out: &'a mut Vec<Diagnostic>,
+}
+
+impl StatefulChecker<'_> {
+    fn emit(&mut self, code: &str, span: Span, message: &str) {
+        self.out.push(make_diag_code(
+            self.doc,
+            span,
+            DiagnosticSeverity::ERROR,
+            message.to_string(),
+            code,
+        ));
+    }
+
+    fn check_items(&mut self, items: &[AstItem]) {
+        for item in items {
+            match item {
+                AstItem::Import(_) => {}
+                AstItem::Statement(st) => self.check_stmt(st),
+                AstItem::Slide(s) => self.check_stmts(&s.statements),
+            }
+        }
+    }
+
+    fn check_stmts(&mut self, stmts: &[Statement]) {
+        for st in stmts {
+            self.check_stmt(st);
+        }
+    }
+
+    fn check_stmt(&mut self, st: &Statement) {
+        match st {
+            Statement::Import(_) | Statement::Break(_) | Statement::Continue(_) => {}
+            Statement::Let(l) => {
+                if is_stateful(&l.value) {
+                    self.emit(
+                        STATEFUL_STORAGE,
+                        l.value.span(),
+                        "illegal assignment of stateful value. Stateful values must only be assigned to meshes",
+                    );
+                    self.visit_expr(&l.value, true, true);
+                } else {
+                    self.visit_expr(&l.value, false, false);
+                }
+            }
+            Statement::Var(v) => {
+                if is_stateful(&v.value) {
+                    self.emit(
+                        STATEFUL_STORAGE,
+                        v.value.span(),
+                        "illegal assignment of stateful value. Stateful values must only be assigned to meshes",
+                    );
+                    self.visit_expr(&v.value, true, true);
+                } else {
+                    self.visit_expr(&v.value, false, false);
+                }
+            }
+            Statement::Param(p) => {
+                if is_stateful(&p.value) {
+                    self.emit(
+                        STATEFUL_STORAGE,
+                        p.value.span(),
+                        "stateful values can only be assigned to mesh variables",
+                    );
+                    self.visit_expr(&p.value, true, true);
+                } else {
+                    self.visit_expr(&p.value, false, false);
+                }
+            }
+            Statement::Mesh(m) => {
+                let allowed = is_stateful(&m.value)
+                    && matches!(
+                        unparen(&m.value),
+                        Expression::Call { .. } | Expression::OperatorCall { .. }
+                    );
+                if is_stateful(&m.value) && !allowed {
+                    self.emit(
+                        STATEFUL_PLACEMENT,
+                        m.value.span(),
+                        "stateful values must be part of a function or operator call assigned to a mesh",
+                    );
+                    self.visit_expr(&m.value, false, true);
+                } else {
+                    self.visit_expr(&m.value, allowed, false);
+                }
+            }
+            Statement::Print(p) => self.check_disallowed_value(&p.value),
+            Statement::Play(p) => self.check_disallowed_value(&p.value),
+            Statement::Dot(d) => self.check_disallowed_value(&d.value),
+            Statement::Return(r) => {
+                // Returned stateful values already get a dedicated diagnostic.
+                self.visit_expr(&r.value, true, true);
+            }
+            Statement::Expression(e) => self.visit_expr(e, false, false),
+            Statement::If(i) => {
+                self.visit_expr(&i.condition, false, false);
+                self.check_stmts(&i.then);
+                if let Some(else_branch) = &i.else_branch {
+                    self.check_stmts(else_branch);
+                }
+            }
+            Statement::For(f) => {
+                self.visit_expr(&f.iterable, false, false);
+                self.check_stmts(&f.body);
+            }
+            Statement::While(w) => {
+                self.visit_expr(&w.condition, false, false);
+                self.check_stmts(&w.body);
+            }
+        }
+    }
+
+    fn check_disallowed_value(&mut self, value: &Expression) {
+        if is_stateful(value) {
+            self.emit(
+                STATEFUL_PLACEMENT,
+                value.span(),
+                "stateful values must be part of a function or operator call assigned to a mesh",
+            );
+            self.visit_expr(value, false, true);
+        } else {
+            self.visit_expr(value, false, false);
+        }
+    }
+
+    /// Visit an expression. `allow_stateful` means a stateful value is valid
+    /// in this position (inside a valid mesh call/operator call). `reported`
+    /// suppresses duplicate placement diagnostics for already-reported
+    /// stateful subexpressions while still descending into lambda/block/anim
+    /// bodies and assignment targets.
+    fn visit_expr(&mut self, e: &Expression, allow_stateful: bool, reported: bool) {
+        match e {
+            Expression::Parenthesized { inner, .. } => {
+                self.visit_expr(inner, allow_stateful, reported);
+            }
+            Expression::Identifier(_) => {
+                if !allow_stateful && !reported && is_stateful(e) {
+                    self.emit(
+                        STATEFUL_PLACEMENT,
+                        e.span(),
+                        "stateful values must be part of a function or operator call assigned to a mesh",
+                    );
+                }
+            }
+            Expression::Literal(l) => {
+                let mut reported_here = reported;
+                if !allow_stateful && !reported && is_stateful(e) {
+                    self.emit(
+                        STATEFUL_PLACEMENT,
+                        e.span(),
+                        "stateful values must be part of a function or operator call assigned to a mesh",
+                    );
+                    reported_here = true;
+                }
+                match l {
+                    Literal::List { items, .. } => {
+                        for item in items {
+                            self.visit_expr(item, allow_stateful, reported_here);
+                        }
+                    }
+                    Literal::Map { entries, .. } => {
+                        for (k, v) in entries {
+                            self.visit_expr(k, allow_stateful, reported_here);
+                            self.visit_expr(v, allow_stateful, reported_here);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Expression::Lambda(l) => {
+                for arg in &l.args {
+                    if let Some(default) = &arg.default {
+                        self.visit_expr(default, false, false);
+                    }
+                }
+                match &l.body {
+                    LambdaBody::Inline(inner) => {
+                        // Stateful inline returns have their own diagnostic.
+                        self.visit_expr(inner, true, true);
+                    }
+                    LambdaBody::Block(stmts) => self.check_stmts(stmts),
+                }
+            }
+            Expression::Operator(inner) => self.visit_expr(inner, allow_stateful, reported),
+            Expression::Block(b) => self.check_stmts(&b.body),
+            Expression::Anim(a) => self.check_stmts(&a.body),
+            Expression::Binary { lhs, rhs, .. } => {
+                let mut reported_here = reported;
+                if !allow_stateful && !reported && is_stateful(e) {
+                    self.emit(
+                        STATEFUL_PLACEMENT,
+                        e.span(),
+                        "stateful values must be part of a function or operator call assigned to a mesh",
+                    );
+                    reported_here = true;
+                }
+                self.visit_expr(lhs, allow_stateful, reported_here);
+                self.visit_expr(rhs, allow_stateful, reported_here);
+            }
+            Expression::Assignment { lhs, rhs, .. } => {
+                if is_stateful(rhs) {
+                    if assignment_target_is_mesh(lhs, self.analysis) {
+                        self.visit_expr(lhs, false, true);
+                        self.visit_expr(rhs, true, true);
+                    } else {
+                        if !reported {
+                            self.emit(
+                                STATEFUL_STORAGE,
+                                rhs.span(),
+                                "illegal assignment of stateful value. Stateful values must only be assigned to meshes",
+                            );
+                        }
+                        self.visit_expr(lhs, false, true);
+                        self.visit_expr(rhs, false, true);
+                    }
+                } else {
+                    self.visit_expr(lhs, false, true);
+                    self.visit_expr(rhs, false, reported);
+                }
+            }
+            Expression::Unary { operand, .. } => {
+                let mut reported_here = reported;
+                if !allow_stateful && !reported && is_stateful(e) {
+                    self.emit(
+                        STATEFUL_PLACEMENT,
+                        e.span(),
+                        "stateful values must be part of a function or operator call assigned to a mesh",
+                    );
+                    reported_here = true;
+                }
+                self.visit_expr(operand, allow_stateful, reported_here);
+            }
+            Expression::Subscript { base, index, .. } => {
+                let mut reported_here = reported;
+                if !allow_stateful && !reported && is_stateful(e) {
+                    self.emit(
+                        STATEFUL_PLACEMENT,
+                        e.span(),
+                        "stateful values must be part of a function or operator call assigned to a mesh",
+                    );
+                    reported_here = true;
+                }
+                self.visit_expr(base, allow_stateful, reported_here);
+                self.visit_expr(index, allow_stateful, reported_here);
+            }
+            Expression::Access { base, .. } => {
+                let mut reported_here = reported;
+                if !allow_stateful && !reported && is_stateful(e) {
+                    self.emit(
+                        STATEFUL_PLACEMENT,
+                        e.span(),
+                        "stateful values must be part of a function or operator call assigned to a mesh",
+                    );
+                    reported_here = true;
+                }
+                self.visit_expr(base, allow_stateful, reported_here);
+            }
+            Expression::Call {
+                function,
+                arguments,
+                ..
+            } => {
+                let mut reported_here = reported;
+                if !allow_stateful && !reported && is_stateful(e) {
+                    self.emit(
+                        STATEFUL_PLACEMENT,
+                        e.span(),
+                        "stateful values must be part of a function or operator call assigned to a mesh",
+                    );
+                    reported_here = true;
+                }
+                let child_allow = allow_stateful;
+                self.visit_expr(function, child_allow, reported_here);
+                for arg in arguments {
+                    self.visit_expr(&arg.value, child_allow, reported_here);
+                }
+            }
+            Expression::OperatorCall {
+                operator,
+                arguments,
+                target,
+                ..
+            } => {
+                let mut reported_here = reported;
+                if !allow_stateful && !reported && is_stateful(e) {
+                    self.emit(
+                        STATEFUL_PLACEMENT,
+                        e.span(),
+                        "stateful values must be part of a function or operator call assigned to a mesh",
+                    );
+                    reported_here = true;
+                }
+                let child_allow = allow_stateful;
+                self.visit_expr(operator, child_allow, reported_here);
+                for arg in arguments {
+                    self.visit_expr(&arg.value, child_allow, reported_here);
+                }
+                self.visit_expr(target, child_allow, reported_here);
+            }
+        }
+    }
+}
+
+fn assignment_target_is_mesh(lhs: &Expression, analysis: &Analysis) -> bool {
+    fn base_identifier(e: &Expression) -> Option<&IdentifierExpr> {
+        match unparen(e) {
+            Expression::Identifier(id) => Some(id),
+            Expression::Subscript { base, .. } => base_identifier(base),
+            Expression::Access { base, .. } => base_identifier(base),
+            _ => None,
+        }
+    }
+    let Some(id) = base_identifier(lhs) else {
+        return false;
+    };
+    let name = match &id.name {
+        IdentifierRef::Value(n) | IdentifierRef::Reference(n) | IdentifierRef::Stateful(n) => n,
+    };
+    analysis
+        .resolve(name, id.span.start)
+        .is_some_and(|d| d.kind == DefKind::Mesh)
+}
+
+// ---------------------------------------------------------------------------
+// Destructuring validation
+// ---------------------------------------------------------------------------
+
+fn check_destructuring(ast: &Ast, doc: &Document, out: &mut Vec<Diagnostic>) {
+    // Nested binding patterns are not supported by the reference parser.
+    crate::ast::walk_events(ast, &mut |ev| {
+        if let WalkEvent::Stmt(st) = ev {
+            let pattern = match st {
+                Statement::Let(l) => Some(&l.name),
+                Statement::Var(v) => Some(&v.name),
+                Statement::For(f) => Some(&f.pattern),
+                _ => None,
+            };
+            if let Some(p) = pattern {
+                check_nested_pattern(p, 0, doc, out);
+            }
+        }
+    });
+
+    // Binding arity against literal-list initializers and enumerate/literal
+    // for-loop iterables.
+    crate::ast::walk_events(ast, &mut |ev| {
+        if let WalkEvent::Stmt(st) = ev {
+            match st {
+                Statement::Let(l) => {
+                    check_pattern_arity(&l.name, &l.value, pattern_span(&l.name), doc, out);
+                }
+                Statement::Var(v) => {
+                    check_pattern_arity(&v.name, &v.value, pattern_span(&v.name), doc, out);
+                }
+                Statement::For(f) => {
+                    check_for_arity(&f.pattern, &f.iterable, doc, out);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Destructuring assignment: compare literal-list LHS and literal-list RHS
+    // recursively (nested literal-list assignment targets are valid).
+    crate::ast::for_each_expr(ast, &mut |e| {
+        if let Expression::Assignment { lhs, rhs, .. } = e {
+            if let (
+                Expression::Literal(Literal::List {
+                    items: lhs_items, ..
+                }),
+                Expression::Literal(Literal::List {
+                    items: rhs_items, ..
+                }),
+            ) = (unparen(lhs), unparen(rhs))
+            {
+                compare_destructuring_lists(lhs_items, lhs.span(), rhs_items, doc, out);
+            }
+        }
+    });
+}
+
+fn check_nested_pattern(
+    pattern: &Pattern,
+    depth: usize,
+    doc: &Document,
+    out: &mut Vec<Diagnostic>,
+) {
+    if let Pattern::List { span, items } = pattern {
+        if depth > 0 {
+            out.push(make_diag_code(
+                doc,
+                *span,
+                DiagnosticSeverity::ERROR,
+                "nested destructuring patterns are not supported".to_string(),
+                DESTRUCTURING,
+            ));
+        }
+        for item in items {
+            check_nested_pattern(item, depth + 1, doc, out);
+        }
+    }
+}
+
+fn check_pattern_arity(
+    pattern: &Pattern,
+    value: &Expression,
+    pattern_span: Span,
+    doc: &Document,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Pattern::List { items, .. } = pattern else {
+        return;
+    };
+    if let Expression::Literal(Literal::List {
+        items: rhs_items, ..
+    }) = unparen(value)
+    {
+        if items.len() != rhs_items.len() {
+            out.push(make_diag_code(
+                doc,
+                pattern_span,
+                DiagnosticSeverity::ERROR,
+                format!(
+                    "list destructuring assignment error: cannot assign {} values into a list of length {}",
+                    rhs_items.len(),
+                    items.len()
+                ),
+                DESTRUCTURING,
+            ));
+        }
+    }
+}
+
+fn check_for_arity(
+    pattern: &Pattern,
+    iterable: &Expression,
+    doc: &Document,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Pattern::List { items, .. } = pattern else {
+        return;
+    };
+    let lhs_len = items.len();
+    let mismatch = match unparen(iterable) {
+        Expression::Call { function, .. } => {
+            let is_enumerate = matches!(
+                unparen(function),
+                Expression::Identifier(IdentifierExpr {
+                    name: IdentifierRef::Value(name),
+                    ..
+                }) if name == "enumerate"
+            );
+            if is_enumerate && lhs_len != 2 {
+                Some(2usize)
+            } else {
+                None
+            }
+        }
+        Expression::Literal(Literal::List {
+            items: elements, ..
+        }) => elements.iter().find_map(|element| match unparen(element) {
+            Expression::Literal(Literal::List {
+                items: element_items,
+                ..
+            }) if element_items.len() != lhs_len => Some(element_items.len()),
+            _ => None,
+        }),
+        _ => None,
+    };
+    if let Some(rhs_len) = mismatch {
+        out.push(make_diag_code(
+            doc,
+            pattern_span(pattern),
+            DiagnosticSeverity::ERROR,
+            format!(
+                "list destructuring assignment error: cannot assign {rhs_len} values into a list of length {lhs_len}"
+            ),
+            DESTRUCTURING,
+        ));
+    }
+}
+
+fn pattern_span(pattern: &Pattern) -> Span {
+    match pattern {
+        Pattern::Identifier { span, .. } | Pattern::List { span, .. } => *span,
+    }
+}
+
+fn compare_destructuring_lists(
+    lhs_items: &[Expression],
+    lhs_span: Span,
+    rhs_items: &[Expression],
+    doc: &Document,
+    out: &mut Vec<Diagnostic>,
+) {
+    if lhs_items.len() != rhs_items.len() {
+        out.push(make_diag_code(
+            doc,
+            lhs_span,
+            DiagnosticSeverity::ERROR,
+            format!(
+                "list destructuring assignment error: cannot assign {} values into a list of length {}",
+                rhs_items.len(),
+                lhs_items.len()
+            ),
+            DESTRUCTURING,
+        ));
+        return;
+    }
+    for (lhs, rhs) in lhs_items.iter().zip(rhs_items.iter()) {
+        if let (
+            Expression::Literal(Literal::List {
+                items: lhs_inner, ..
+            }),
+            Expression::Literal(Literal::List {
+                items: rhs_inner, ..
+            }),
+        ) = (unparen(lhs), unparen(rhs))
+        {
+            compare_destructuring_lists(lhs_inner, lhs.span(), rhs_inner, doc, out);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel animation leader conflicts
+// ---------------------------------------------------------------------------
+
+fn check_parallel_animations(
+    ast: &Ast,
+    doc: &Document,
+    analysis: &Analysis,
+    out: &mut Vec<Diagnostic>,
+) {
+    // Map binding-name definition span starts to their initializer expression,
+    // so an animation branch referring to `let move = anim { ... }` can be
+    // resolved back to its body.
+    let mut initializers: HashMap<usize, &Expression> = HashMap::new();
+    crate::ast::walk_events(ast, &mut |ev| {
+        if let WalkEvent::Stmt(Statement::Let(l)) = ev {
+            if let Pattern::Identifier { span, .. } = &l.name {
+                initializers.insert(span.start, &l.value);
+            }
+        }
+    });
+
+    crate::ast::walk_events(ast, &mut |ev| {
+        let WalkEvent::Stmt(Statement::Play(p)) = ev else {
+            return;
+        };
+        let Expression::Literal(Literal::List { items, .. }) = unparen(&p.value) else {
+            return;
+        };
+        if items.len() < 2 {
+            return;
+        }
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut reported: HashSet<String> = HashSet::new();
+        for (index, branch) in items.iter().enumerate() {
+            let mut leaders = HashSet::new();
+            let mut visiting = HashSet::new();
+            collect_branch_leaders(branch, analysis, &initializers, &mut leaders, &mut visiting);
+            for leader in leaders {
+                if let Some(earlier) = seen.get(&leader) {
+                    if *earlier != index && reported.insert(leader.clone()) {
+                        out.push(make_diag_code(
+                            doc,
+                            branch.span(),
+                            DiagnosticSeverity::ERROR,
+                            format!(
+                                "parallel animation branches cannot animate the same leader '{leader}'"
+                            ),
+                            PARALLEL_LEADER,
+                        ));
+                    }
+                } else {
+                    seen.insert(leader, index);
+                }
+            }
+        }
+    });
+}
+
+fn collect_branch_leaders(
+    expr: &Expression,
+    analysis: &Analysis,
+    initializers: &HashMap<usize, &Expression>,
+    leaders: &mut HashSet<String>,
+    visiting: &mut HashSet<usize>,
+) {
+    match unparen(expr) {
+        Expression::Literal(Literal::List { items, .. }) => {
+            for item in items {
+                collect_branch_leaders(item, analysis, initializers, leaders, visiting);
+            }
+        }
+        Expression::Anim(a) => {
+            collect_statement_leaders(&a.body, analysis, initializers, leaders, visiting)
+        }
+        Expression::Block(b) => {
+            collect_statement_leaders(&b.body, analysis, initializers, leaders, visiting)
+        }
+        Expression::Identifier(id) => {
+            if let IdentifierRef::Value(name) = &id.name {
+                if let Some(def) = analysis.resolve(name, id.span.start) {
+                    if visiting.insert(def.span.start) {
+                        if let Some(value) = initializers.get(&def.span.start) {
+                            collect_branch_leaders(
+                                value,
+                                analysis,
+                                initializers,
+                                leaders,
+                                visiting,
+                            );
+                        }
+                        visiting.remove(&def.span.start);
+                    }
+                }
+            }
+        }
+        Expression::Lambda(l) => match &l.body {
+            LambdaBody::Inline(inner) => {
+                collect_branch_leaders(inner, analysis, initializers, leaders, visiting)
+            }
+            LambdaBody::Block(stmts) => {
+                if let Some(returned) = find_returned_anim(stmts) {
+                    collect_branch_leaders(returned, analysis, initializers, leaders, visiting);
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+fn find_returned_anim(stmts: &[Statement]) -> Option<&Expression> {
+    stmts.iter().find_map(|st| match st {
+        Statement::Return(r) if matches!(unparen(&r.value), Expression::Anim(_)) => {
+            Some(r.value.as_ref())
+        }
+        _ => None,
+    })
+}
+
+fn collect_statement_leaders(
+    stmts: &[Statement],
+    analysis: &Analysis,
+    initializers: &HashMap<usize, &Expression>,
+    leaders: &mut HashSet<String>,
+    visiting: &mut HashSet<usize>,
+) {
+    for st in stmts {
+        match st {
+            Statement::Import(_) | Statement::Break(_) | Statement::Continue(_) => {}
+            Statement::Let(l) => {
+                collect_expr_leaders(&l.value, analysis, initializers, leaders, visiting)
+            }
+            Statement::Var(v) => {
+                collect_expr_leaders(&v.value, analysis, initializers, leaders, visiting)
+            }
+            Statement::Mesh(m) => {
+                collect_expr_leaders(&m.value, analysis, initializers, leaders, visiting)
+            }
+            Statement::Param(p) => {
+                collect_expr_leaders(&p.value, analysis, initializers, leaders, visiting)
+            }
+            Statement::Print(p) => {
+                collect_expr_leaders(&p.value, analysis, initializers, leaders, visiting)
+            }
+            Statement::Play(p) => {
+                collect_expr_leaders(&p.value, analysis, initializers, leaders, visiting);
+                collect_leader_refs(&p.value, analysis, leaders, visiting);
+            }
+            Statement::Return(r) => {
+                collect_expr_leaders(&r.value, analysis, initializers, leaders, visiting)
+            }
+            Statement::Dot(d) => {
+                collect_expr_leaders(&d.value, analysis, initializers, leaders, visiting)
+            }
+            Statement::Expression(e) => {
+                collect_expr_leaders(e, analysis, initializers, leaders, visiting)
+            }
+            Statement::If(i) => {
+                collect_expr_leaders(&i.condition, analysis, initializers, leaders, visiting);
+                collect_statement_leaders(&i.then, analysis, initializers, leaders, visiting);
+                if let Some(else_branch) = &i.else_branch {
+                    collect_statement_leaders(
+                        else_branch,
+                        analysis,
+                        initializers,
+                        leaders,
+                        visiting,
+                    );
+                }
+            }
+            Statement::For(f) => {
+                collect_expr_leaders(&f.iterable, analysis, initializers, leaders, visiting);
+                collect_statement_leaders(&f.body, analysis, initializers, leaders, visiting);
+            }
+            Statement::While(w) => {
+                collect_expr_leaders(&w.condition, analysis, initializers, leaders, visiting);
+                collect_statement_leaders(&w.body, analysis, initializers, leaders, visiting);
+            }
+        }
+    }
+}
+
+fn collect_leader_refs(
+    expr: &Expression,
+    analysis: &Analysis,
+    leaders: &mut HashSet<String>,
+    visiting: &mut HashSet<usize>,
+) {
+    crate::ast::walk_events(
+        &Ast {
+            items: vec![AstItem::Statement(Statement::Expression(Box::new(
+                expr.clone(),
+            )))],
+        },
+        &mut |ev| {
+            if let WalkEvent::Expr(Expression::Identifier(id)) = ev {
+                if let IdentifierRef::Reference(name) = &id.name {
+                    if let Some(def) = analysis.resolve(name, id.span.start) {
+                        if matches!(def.kind, DefKind::Mesh | DefKind::Param)
+                            && visiting.insert(def.span.start)
+                        {
+                            leaders.insert(name.clone());
+                        }
+                    }
+                }
+            }
+        },
+    );
+}
+
+fn collect_expr_leaders(
+    expr: &Expression,
+    analysis: &Analysis,
+    initializers: &HashMap<usize, &Expression>,
+    leaders: &mut HashSet<String>,
+    visiting: &mut HashSet<usize>,
+) {
+    match expr {
+        Expression::Assignment { lhs, rhs, .. } => {
+            if let Some(id) = assignment_base_identifier(lhs) {
+                let name = match &id.name {
+                    IdentifierRef::Value(n)
+                    | IdentifierRef::Reference(n)
+                    | IdentifierRef::Stateful(n) => n,
+                };
+                if let Some(def) = analysis.resolve(name, id.span.start) {
+                    if matches!(def.kind, DefKind::Mesh | DefKind::Param) {
+                        leaders.insert(name.clone());
+                    }
+                }
+            }
+            collect_expr_leaders(lhs, analysis, initializers, leaders, visiting);
+            collect_expr_leaders(rhs, analysis, initializers, leaders, visiting);
+        }
+        Expression::Literal(Literal::List { items, .. }) => {
+            for item in items {
+                collect_expr_leaders(item, analysis, initializers, leaders, visiting);
+            }
+        }
+        Expression::Literal(Literal::Map { entries, .. }) => {
+            for (k, v) in entries {
+                collect_expr_leaders(k, analysis, initializers, leaders, visiting);
+                collect_expr_leaders(v, analysis, initializers, leaders, visiting);
+            }
+        }
+        Expression::Literal(_) => {}
+        Expression::Binary { lhs, rhs, .. } => {
+            collect_expr_leaders(lhs, analysis, initializers, leaders, visiting);
+            collect_expr_leaders(rhs, analysis, initializers, leaders, visiting);
+        }
+        Expression::Unary { operand, .. } => {
+            collect_expr_leaders(operand, analysis, initializers, leaders, visiting)
+        }
+        Expression::Subscript { base, index, .. } => {
+            collect_expr_leaders(base, analysis, initializers, leaders, visiting);
+            collect_expr_leaders(index, analysis, initializers, leaders, visiting);
+        }
+        Expression::Access { base, .. } => {
+            collect_expr_leaders(base, analysis, initializers, leaders, visiting)
+        }
+        Expression::Call {
+            function,
+            arguments,
+            ..
+        } => {
+            collect_expr_leaders(function, analysis, initializers, leaders, visiting);
+            for arg in arguments {
+                collect_expr_leaders(&arg.value, analysis, initializers, leaders, visiting);
+            }
+        }
+        Expression::OperatorCall {
+            operator,
+            arguments,
+            target,
+            ..
+        } => {
+            collect_expr_leaders(operator, analysis, initializers, leaders, visiting);
+            for arg in arguments {
+                collect_expr_leaders(&arg.value, analysis, initializers, leaders, visiting);
+            }
+            collect_expr_leaders(target, analysis, initializers, leaders, visiting);
+        }
+        Expression::Lambda(_) | Expression::Operator(_) => {}
+        Expression::Block(b) => {
+            collect_statement_leaders(&b.body, analysis, initializers, leaders, visiting);
+        }
+        Expression::Anim(a) => {
+            collect_statement_leaders(&a.body, analysis, initializers, leaders, visiting);
+        }
+        Expression::Parenthesized { inner, .. } => {
+            collect_expr_leaders(inner, analysis, initializers, leaders, visiting)
+        }
+        Expression::Identifier(_) => {}
+    }
+}
+
+fn assignment_base_identifier(e: &Expression) -> Option<&IdentifierExpr> {
+    match unparen(e) {
+        Expression::Identifier(id) => Some(id),
+        Expression::Subscript { base, .. } => assignment_base_identifier(base),
+        Expression::Access { base, .. } => assignment_base_identifier(base),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unreachable statements
+// ---------------------------------------------------------------------------
+
+fn check_unreachable(ast: &Ast, doc: &Document, out: &mut Vec<Diagnostic>) {
+    for item in &ast.items {
+        match item {
+            AstItem::Import(_) => {}
+            AstItem::Statement(st) => check_unreachable_stmt(st, doc, out),
+            AstItem::Slide(s) => check_unreachable_stmts(&s.statements, doc, out),
+        }
+    }
+}
+
+fn check_unreachable_stmts(stmts: &[Statement], doc: &Document, out: &mut Vec<Diagnostic>) {
+    let mut terminated = false;
+    for st in stmts {
+        if terminated {
+            out.push(make_diag_code(
+                doc,
+                st.span(),
+                DiagnosticSeverity::WARNING,
+                "unreachable statement".to_string(),
+                UNREACHABLE,
+            ));
+            continue;
+        }
+        check_unreachable_stmt(st, doc, out);
+        if matches!(
+            st,
+            Statement::Return(_) | Statement::Break(_) | Statement::Continue(_)
+        ) {
+            terminated = true;
+        }
+    }
+}
+
+fn check_unreachable_stmt(st: &Statement, doc: &Document, out: &mut Vec<Diagnostic>) {
+    match st {
+        Statement::Import(_) | Statement::Break(_) | Statement::Continue(_) => {}
+        Statement::Let(l) => check_unreachable_expr(&l.value, doc, out),
+        Statement::Var(v) => check_unreachable_expr(&v.value, doc, out),
+        Statement::Mesh(m) => check_unreachable_expr(&m.value, doc, out),
+        Statement::Param(p) => check_unreachable_expr(&p.value, doc, out),
+        Statement::Print(p) => check_unreachable_expr(&p.value, doc, out),
+        Statement::Play(p) => check_unreachable_expr(&p.value, doc, out),
+        Statement::Return(r) => check_unreachable_expr(&r.value, doc, out),
+        Statement::Dot(d) => check_unreachable_expr(&d.value, doc, out),
+        Statement::Expression(e) => check_unreachable_expr(e, doc, out),
+        Statement::If(i) => {
+            check_unreachable_expr(&i.condition, doc, out);
+            check_unreachable_stmts(&i.then, doc, out);
+            if let Some(else_branch) = &i.else_branch {
+                check_unreachable_stmts(else_branch, doc, out);
+            }
+        }
+        Statement::For(f) => {
+            check_unreachable_expr(&f.iterable, doc, out);
+            check_unreachable_stmts(&f.body, doc, out);
+        }
+        Statement::While(w) => {
+            check_unreachable_expr(&w.condition, doc, out);
+            check_unreachable_stmts(&w.body, doc, out);
+        }
+    }
+}
+
+fn check_unreachable_expr(e: &Expression, doc: &Document, out: &mut Vec<Diagnostic>) {
+    match e {
+        Expression::Lambda(l) => match &l.body {
+            LambdaBody::Inline(inner) => check_unreachable_expr(inner, doc, out),
+            LambdaBody::Block(stmts) => check_unreachable_stmts(stmts, doc, out),
+        },
+        Expression::Operator(inner) => check_unreachable_expr(inner, doc, out),
+        Expression::Block(b) => check_unreachable_stmts(&b.body, doc, out),
+        Expression::Anim(a) => check_unreachable_stmts(&a.body, doc, out),
+        Expression::Literal(Literal::List { items, .. }) => {
+            for item in items {
+                check_unreachable_expr(item, doc, out);
+            }
+        }
+        Expression::Literal(Literal::Map { entries, .. }) => {
+            for (k, v) in entries {
+                check_unreachable_expr(k, doc, out);
+                check_unreachable_expr(v, doc, out);
+            }
+        }
+        Expression::Literal(_) => {}
+        Expression::Binary { lhs, rhs, .. } | Expression::Assignment { lhs, rhs, .. } => {
+            check_unreachable_expr(lhs, doc, out);
+            check_unreachable_expr(rhs, doc, out);
+        }
+        Expression::Unary { operand, .. } => check_unreachable_expr(operand, doc, out),
+        Expression::Subscript { base, index, .. } => {
+            check_unreachable_expr(base, doc, out);
+            check_unreachable_expr(index, doc, out);
+        }
+        Expression::Access { base, .. } => check_unreachable_expr(base, doc, out),
+        Expression::Call {
+            function,
+            arguments,
+            ..
+        } => {
+            check_unreachable_expr(function, doc, out);
+            for arg in arguments {
+                check_unreachable_expr(&arg.value, doc, out);
+            }
+        }
+        Expression::OperatorCall {
+            operator,
+            arguments,
+            target,
+            ..
+        } => {
+            check_unreachable_expr(operator, doc, out);
+            for arg in arguments {
+                check_unreachable_expr(&arg.value, doc, out);
+            }
+            check_unreachable_expr(target, doc, out);
+        }
+        Expression::Parenthesized { inner, .. } => check_unreachable_expr(inner, doc, out),
+        Expression::Identifier(_) => {}
+    }
+}
 
 fn is_stateful(e: &Expression) -> bool {
     match e {

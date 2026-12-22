@@ -45,7 +45,11 @@ enum FakeCommand {
 
 enum FakeEvent {
     Ready,
-    Request { method: String, params: Value },
+    Request {
+        id: Option<Value>,
+        method: String,
+        params: Value,
+    },
     Error(String),
 }
 
@@ -96,8 +100,16 @@ impl FakeApp {
                             let Some(method) = value.get("method").and_then(Value::as_str) else {
                                 continue;
                             };
+                            let id = value.get("id").cloned();
                             let params = value.get("params").cloned().unwrap_or(Value::Null);
-                            if event_tx.send(FakeEvent::Request { method: method.to_string(), params }).is_err() {
+                            if event_tx
+                                .send(FakeEvent::Request {
+                                    id,
+                                    method: method.to_string(),
+                                    params,
+                                })
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -137,7 +149,7 @@ impl FakeApp {
         }
     }
 
-    async fn expect_request(&mut self, expected: &str) -> Value {
+    async fn expect_request_with_id(&mut self, expected: &str) -> (Value, Value) {
         loop {
             let event = tokio::time::timeout(TIMEOUT, self.events.recv())
                 .await
@@ -146,12 +158,33 @@ impl FakeApp {
             match event {
                 FakeEvent::Ready => continue,
                 FakeEvent::Error(error) => panic!("fake app error: {error}"),
-                FakeEvent::Request { method, params } => {
+                FakeEvent::Request { id, method, params } => {
                     assert_eq!(method, expected, "unexpected client request: {params}");
-                    return params;
+                    let id = id.expect("client request without id");
+                    return (id, params);
                 }
             }
         }
+    }
+
+    async fn expect_request(&mut self, expected: &str) -> Value {
+        self.expect_request_with_id(expected).await.1
+    }
+
+    fn respond(&self, id: Value, result: Value) {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }));
+    }
+
+    fn respond_error(&self, id: Value, code: i64, message: &str) {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": code, "message": message},
+        }));
     }
 
     fn send(&self, message: Value) {
@@ -238,7 +271,7 @@ async fn handshake(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    for topic in ["diagnostics", "transcript"] {
+    for topic in ["diagnostics", "transcript", "documents", "playback"] {
         if !topics.iter().any(|value| value.as_str() == Some(topic)) {
             return Err(format!("subscribe did not include {topic}: {subscribe}"));
         }
@@ -316,6 +349,15 @@ async fn lsp_request(
         json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
     )
     .await;
+    loop {
+        let message = read_lsp_message(stdout).await;
+        if message.get("id").and_then(Value::as_i64) == Some(id) {
+            return message;
+        }
+    }
+}
+
+async fn wait_lsp_response(stdout: &mut tokio::process::ChildStdout, id: i64) -> Value {
     loop {
         let message = read_lsp_message(stdout).await;
         if message.get("id").and_then(Value::as_i64) == Some(id) {
@@ -749,6 +791,246 @@ async fn live_bridge_removes_stale_discovery_files() {
     app.wait_ready().await;
 
     assert!(!stale_file.exists(), "stale discovery file was not removed");
+
+    app.close();
+    drop(stdin);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn live_bridge_execute_commands_forward_to_app() {
+    let base = unique_temp_dir("commands");
+    let live_dir = base.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let source_path = base.join("scene.mcs");
+    std::fs::write(&source_path, "print 1\n").unwrap();
+    let url = Url::from_file_path(&source_path).unwrap();
+
+    let mut app = FakeApp::start(&live_dir, 5555, now_unix_secs()).await;
+    let (_child, mut stdin, mut stdout) = spawn_mcld(&live_dir);
+    initialize_lsp(&mut stdin, &mut stdout).await;
+    app.wait_ready().await;
+
+    // documents/list round-trip.
+    write_lsp_message(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "workspace/executeCommand",
+            "params": {"command": "mcld.live.documents", "arguments": []},
+        }),
+    )
+    .await;
+    let (app_id, params) = app.expect_request_with_id("documents/list").await;
+    assert_eq!(params, json!({}));
+    app.respond(
+        app_id,
+        json!({
+            "documents": [{
+                "path": source_path,
+                "kind": "scene",
+                "active": true,
+                "dirty": false,
+            }],
+        }),
+    );
+    let response = wait_lsp_response(&mut stdout, 10).await;
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(
+        response["result"]["documents"][0]["kind"],
+        Value::String("scene".into())
+    );
+
+    // A file URI argument is converted to a filesystem path for document/open.
+    write_lsp_message(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "workspace/executeCommand",
+            "params": {"command": "mcld.live.open", "arguments": [url.to_string()]},
+        }),
+    )
+    .await;
+    let (app_id, params) = app.expect_request_with_id("document/open").await;
+    assert_eq!(
+        mcld::live::normalize_path(Path::new(params["path"].as_str().unwrap())),
+        mcld::live::normalize_path(&source_path)
+    );
+    app.respond(
+        app_id,
+        json!({
+            "path": source_path,
+            "kind": "scene",
+            "active": true,
+            "dirty": false,
+        }),
+    );
+    let response = wait_lsp_response(&mut stdout, 11).await;
+    assert!(response.get("error").is_none(), "{response}");
+
+    // Params objects pass through unchanged to playback/seek.
+    write_lsp_message(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "workspace/executeCommand",
+            "params": {
+                "command": "mcld.live.seek",
+                "arguments": [{"path": source_path, "slide": 2}],
+            },
+        }),
+    )
+    .await;
+    let (app_id, params) = app.expect_request_with_id("playback/seek").await;
+    assert_eq!(params["slide"], 2);
+    assert_eq!(
+        mcld::live::normalize_path(Path::new(params["path"].as_str().unwrap())),
+        mcld::live::normalize_path(&source_path)
+    );
+    app.respond(app_id, json!({}));
+    let response = wait_lsp_response(&mut stdout, 12).await;
+    assert!(response.get("error").is_none(), "{response}");
+
+    // App errors are reported back as LSP request errors.
+    write_lsp_message(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "workspace/executeCommand",
+            "params": {
+                "command": "mcld.live.get",
+                "arguments": [{"path": source_path}],
+            },
+        }),
+    )
+    .await;
+    let (app_id, _) = app.expect_request_with_id("document/get").await;
+    app.respond_error(app_id, -32002, "path is not open in the app");
+    let response = wait_lsp_response(&mut stdout, 13).await;
+    let error = response.get("error").expect("error response");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("path is not open")),
+        "{response}"
+    );
+
+    // Locally rejected commands never reach the app.
+    write_lsp_message(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "workspace/executeCommand",
+            "params": {"command": "mcld.live.nope", "arguments": []},
+        }),
+    )
+    .await;
+    let response = wait_lsp_response(&mut stdout, 14).await;
+    assert!(response.get("error").is_some(), "{response}");
+
+    app.close();
+    drop(stdin);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn live_bridge_tracks_notifications_and_rangeless_transcript() {
+    let base = unique_temp_dir("notifications");
+    let live_dir = base.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let source_path = base.join("scene.mcs");
+    let text = "import std.math\nprint PI\n";
+    std::fs::write(&source_path, text).unwrap();
+
+    let mut app = FakeApp::start(&live_dir, 6666, now_unix_secs()).await;
+    let (_child, mut stdin, mut stdout) = spawn_mcld(&live_dir);
+    initialize_lsp(&mut stdin, &mut stdout).await;
+    app.wait_ready().await;
+
+    let url = Url::from_file_path(&source_path).unwrap();
+    did_open(&mut stdin, &url, text).await;
+    let _ = app.expect_request("document/open").await;
+
+    // Notifications are processed in order on the bridge; the transcript
+    // publish below is therefore only visible after the earlier documents
+    // and playback notifications have been applied.
+    app.send_notification(
+        "documents/changed",
+        json!({
+            "documents": [{
+                "path": source_path,
+                "kind": "scene",
+                "active": true,
+                "dirty": true,
+            }],
+        }),
+    );
+    app.send_notification(
+        "playback/changed",
+        json!({
+            "path": source_path,
+            "playback": {
+                "status": "paused",
+                "slide": 2,
+                "time": 0.5,
+                "slideCount": 4,
+                "slides": [{"index": 1, "name": "Area", "duration": 1.7}],
+                "loading": false,
+            },
+        }),
+    );
+    app.send_notification(
+        "transcript/changed",
+        json!({
+            "path": source_path,
+            "sync": {
+                "textVersion": 1,
+                "contentHash": mcld::live::content_hash(text),
+                "settled": true,
+            },
+            "transcript": [{"text": "from an imported library", "slide": 1}],
+        }),
+    );
+    let (diagnostics, _) = wait_for_diagnostics(&mut stdout, &url, |diagnostics| {
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["message"] == "from an imported library")
+    })
+    .await;
+    let transcript = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["message"] == "from an imported library")
+        .expect("rangeless transcript entry was dropped");
+    assert_eq!(transcript["code"], "transcript");
+    assert_eq!(transcript["range"]["start"]["line"], 0);
+    assert_eq!(transcript["range"]["start"]["character"], 0);
+
+    write_lsp_message(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "workspace/executeCommand",
+            "params": {"command": "mcld.live.state", "arguments": []},
+        }),
+    )
+    .await;
+    let response = wait_lsp_response(&mut stdout, 20).await;
+    assert!(response.get("error").is_none(), "{response}");
+    let state = &response["result"];
+    assert_eq!(state["documents"][0]["active"], true);
+    assert_eq!(state["documents"][0]["dirty"], true);
+    assert_eq!(
+        mcld::live::normalize_path(Path::new(state["playback"][0]["path"].as_str().unwrap())),
+        mcld::live::normalize_path(&source_path)
+    );
+    assert_eq!(state["playback"][0]["playback"]["slide"], 2);
+    assert_eq!(state["playback"][0]["playback"]["status"], "paused");
 
     app.close();
     drop(stdin);

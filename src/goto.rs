@@ -71,6 +71,18 @@ pub fn goto_definition(
 }
 
 pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Vec<Location> {
+    goto_references_in_workspace(stdlib, doc, position, None, &[])
+}
+
+/// Scope-correct references across `doc`, any other open buffers in `open_docs`,
+/// and (when provided) all indexed files in `workspace`.
+pub fn goto_references_in_workspace(
+    stdlib: &StdlibIndex,
+    doc: &Document,
+    position: Position,
+    workspace: Option<&crate::workspace::WorkspaceIndex>,
+    open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
+) -> Vec<Location> {
     let byte = position_to_byte(&doc.rope, position);
     let analysis = doc.analysis(stdlib);
     let Some(target) = target_at(stdlib, doc, byte) else {
@@ -79,6 +91,7 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
     let mut locs = Vec::new();
     match target {
         Target::Local { def } => {
+            let def_idx = analysis.def_index_of(&def);
             if !def.is_builtin {
                 locs.push(Location {
                     uri: doc.url.clone(),
@@ -87,7 +100,6 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
             }
             // Scope-correct uses only: uses that resolve to *this*
             // definition, not every same-named use in the file.
-            let def_idx = analysis.def_index_of(&def);
             if let Some(idx) = def_idx {
                 for u in analysis.uses_of_def(idx) {
                     locs.push(Location {
@@ -96,35 +108,18 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
                     });
                 }
             }
-            // Cross-file references: a top-level (exported) binding
-            // also reports same-named uses inside imported user modules.
-            // Prelude builtins are not exported by this document.
+            // Cross-file references: a top-level (exported) binding also
+            // reports unshadowed uses in every workspace file (or open buffer)
+            // that imports this file. Prelude builtins are never exported.
             let is_exported = !def.is_builtin
                 && def_idx
                     .and_then(|i| analysis.definitions().get(i))
-                    .map(|d| d.scope_id == 0)
-                    .unwrap_or(false);
+                    .is_some_and(|d| d.scope_id == 0);
             if is_exported {
-                for info in doc.imports(stdlib) {
-                    let Some(path) = info.path.as_ref() else {
-                        continue;
-                    };
-                    let Some(module) = crate::imports::module_with_source(path) else {
-                        continue;
-                    };
-                    let uri = match async_lsp::lsp_types::Url::from_file_path(path) {
-                        Ok(u) => u,
-                        Err(_) => continue,
-                    };
-                    for span in crate::imports::use_spans(&module.ast, &def.name) {
-                        locs.push(Location {
-                            uri: uri.clone(),
-                            range: crate::positions::byte_range_to_lsp_text(
-                                &module.source,
-                                span.start..span.end,
-                            ),
-                        });
-                    }
+                let extra =
+                    collect_importer_uses(&doc.path, &def.name, stdlib, doc, workspace, open_docs);
+                for (uri, range) in extra {
+                    locs.push(Location { uri, range });
                 }
             }
         }
@@ -136,7 +131,6 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
                 if u.name != sym.name {
                     continue;
                 }
-                // Exclude uses that resolve to a local (shadowing) binding.
                 if analysis.resolve(&u.name, u.span.start).is_some() {
                     continue;
                 }
@@ -145,10 +139,13 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
                     range: byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
                 });
             }
+            for (uri, range) in collect_stdlib_workspace_uses(
+                sym.module, &sym.name, false, stdlib, doc, workspace, open_docs,
+            ) {
+                locs.push(Location { uri, range });
+            }
         }
         Target::Operator { sym } => {
-            // The definition (inside the stdlib module) plus every call
-            // site in this document, recursing into arguments and targets.
             if let Some(def) = stdlib.symbol_location(&sym) {
                 locs.push(def);
             }
@@ -158,24 +155,23 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
                     range: byte_range_to_lsp(&doc.rope, span.start..span.end),
                 });
             }
+            for (uri, range) in collect_stdlib_workspace_uses(
+                sym.module, &sym.name, true, stdlib, doc, workspace, open_docs,
+            ) {
+                locs.push(Location { uri, range });
+            }
         }
         Target::UserFile { name, path, span } => {
-            // The definition in the imported module plus every use in this
-            // document that resolves to it (shallow: name-matched, not
-            // resolving to a local).
-            if let Some(module) = crate::imports::module_with_source(&path) {
-                if let Ok(uri) = async_lsp::lsp_types::Url::from_file_path(&path) {
-                    locs.push(Location {
-                        uri,
-                        range: crate::positions::byte_range_to_lsp_text(
-                            &module.source,
-                            span.start..span.end,
-                        ),
-                    });
-                }
+            // Definition + scope-correct uses inside the defining module
+            // (preferring an open buffer if the module is currently open).
+            for (uri, range) in
+                collect_defining_module_occurrences(&path, &name, span, stdlib, open_docs)
+            {
+                locs.push(Location { uri, range });
             }
+            // Unshadowed uses in the current document.
             for u in analysis.uses() {
-                if u.name != name || analysis.resolve(&u.name, u.span.start).is_some() {
+                if u.name != name || analysis.resolve_use(u).is_some() {
                     continue;
                 }
                 locs.push(Location {
@@ -183,20 +179,23 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
                     range: byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
                 });
             }
+            // Unshadowed uses in every other open buffer / workspace file that
+            // imports the defining module.
+            for (uri, range) in
+                collect_importer_uses(&path, &name, stdlib, doc, workspace, open_docs)
+            {
+                locs.push(Location { uri, range });
+            }
         }
         Target::ModuleFile { path } => {
-            // The module file itself — the import statement is the only
-            // "reference" there is.
             if let Some(loc) = module_file_location(&path) {
                 locs.push(loc);
             }
         }
         Target::StdlibModuleFile { path, module } => {
-            // The stdlib module file itself.
             if let Some(loc) = module_file_location(&path) {
                 locs.push(loc);
             }
-            // Also include the import statement(s) in this document.
             for u in analysis.uses() {
                 if u.name == module {
                     locs.push(Location {
@@ -207,7 +206,6 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
             }
         }
         Target::Slide { span } => {
-            // Reference to the slide definition.
             locs.push(Location {
                 uri: doc.url.clone(),
                 range: byte_range_to_lsp(&doc.rope, span.start..span.end),
@@ -216,6 +214,363 @@ pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position)
     }
     dedup_and_sort(&mut locs);
     locs
+}
+
+/// Normalize a path for identity comparisons across open documents and the
+/// workspace index.
+fn canonical_path(path: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Collect the definition and scope-correct uses of exported `name` inside its
+/// defining module `def_path` (preferring an open buffer if available).
+fn collect_defining_module_occurrences(
+    def_path: &std::path::Path,
+    name: &str,
+    fallback_span: crate::ast::Span,
+    stdlib: &StdlibIndex,
+    open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
+) -> Vec<(async_lsp::lsp_types::Url, async_lsp::lsp_types::Range)> {
+    let def_canon = canonical_path(def_path);
+    let mut out = Vec::new();
+    if let Some((uri, open_doc)) = open_docs
+        .iter()
+        .find(|(_, d)| canonical_path(&d.path) == def_canon)
+    {
+        let mod_analysis = open_doc.analysis(stdlib);
+        if let Some((idx, def)) = mod_analysis
+            .definitions()
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.scope_id == 0 && !d.is_builtin && d.name == name)
+        {
+            out.push((
+                (*uri).clone(),
+                rename_range_in_rope(&open_doc.rope, def.span),
+            ));
+            for u in mod_analysis.uses_of_def(idx) {
+                out.push(((*uri).clone(), rename_range_in_rope(&open_doc.rope, u.span)));
+            }
+            return out;
+        }
+        out.push((
+            (*uri).clone(),
+            byte_range_to_lsp(&open_doc.rope, fallback_span.start..fallback_span.end),
+        ));
+        return out;
+    }
+
+    let Some(module) = crate::imports::module_with_source(def_path) else {
+        return out;
+    };
+    let Ok(uri) = async_lsp::lsp_types::Url::from_file_path(def_path) else {
+        return out;
+    };
+    let mod_imports = crate::imports::resolve_imports(def_path, &module.ast, stdlib);
+    let mod_analysis = analysis::analyze(&module.ast, stdlib, &mod_imports);
+    if let Some((idx, def)) = mod_analysis
+        .definitions()
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.scope_id == 0 && !d.is_builtin && d.name == name)
+    {
+        out.push((uri.clone(), rename_range_in_text(&module.source, def.span)));
+        for u in mod_analysis.uses_of_def(idx) {
+            out.push((uri.clone(), rename_range_in_text(&module.source, u.span)));
+        }
+    } else {
+        out.push((
+            uri,
+            crate::positions::byte_range_to_lsp_text(
+                &module.source,
+                fallback_span.start..fallback_span.end,
+            ),
+        ));
+    }
+    out
+}
+
+/// Check whether `ast` (located at `file_path`) imports `target_canon`.
+fn file_imports_module(
+    file_path: &std::path::Path,
+    ast: &crate::ast::Ast,
+    target_canon: &std::path::Path,
+    roots: &[std::path::PathBuf],
+) -> bool {
+    ast.items.iter().any(|item| {
+        if let crate::ast::AstItem::Import(imp) = item {
+            crate::imports::resolve_user_import_with_roots(file_path, &imp.module, roots)
+                .is_some_and(|p| canonical_path(&p) == target_canon)
+        } else {
+            false
+        }
+    })
+}
+
+/// Collect scope-correct (unshadowed) uses of `name` across every open buffer
+/// and workspace file that imports `def_path`, excluding `def_path` itself and
+/// `current_doc` (callers handle both explicitly).
+fn collect_importer_uses(
+    def_path: &std::path::Path,
+    name: &str,
+    stdlib: &StdlibIndex,
+    current_doc: &Document,
+    workspace: Option<&crate::workspace::WorkspaceIndex>,
+    open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
+) -> Vec<(async_lsp::lsp_types::Url, async_lsp::lsp_types::Range)> {
+    let def_canon = canonical_path(def_path);
+    let current_canon = canonical_path(&current_doc.path);
+    let roots = workspace.map(|w| w.roots()).unwrap_or_default();
+    let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    seen.insert(def_canon.clone());
+    seen.insert(current_canon);
+
+    let mut out = Vec::new();
+
+    // Open documents first (buffer contents win over disk).
+    for (uri, open_doc) in open_docs {
+        let canon = canonical_path(&open_doc.path);
+        if !seen.insert(canon) {
+            continue;
+        }
+        if !file_imports_module(&open_doc.path, &open_doc.ast, &def_canon, &roots) {
+            continue;
+        }
+        let other_analysis = open_doc.analysis(stdlib);
+        for u in other_analysis.uses() {
+            if u.name == name && other_analysis.resolve_use(u).is_none() {
+                out.push((
+                    (*uri).clone(),
+                    byte_range_to_lsp(&open_doc.rope, u.span.start..u.span.end),
+                ));
+            }
+        }
+    }
+
+    // Indexed workspace files not already open in the editor.
+    if let Some(ws) = workspace {
+        for (path, file) in ws.entries() {
+            let canon = canonical_path(&path);
+            if !seen.insert(canon) {
+                continue;
+            }
+            if !file_imports_module(&path, &file.ast, &def_canon, &roots) {
+                continue;
+            }
+            let Ok(uri) = async_lsp::lsp_types::Url::from_file_path(&path) else {
+                continue;
+            };
+            let other_imports =
+                crate::imports::resolve_imports_with_roots(&path, &file.ast, stdlib, &roots);
+            let other_analysis = analysis::analyze(&file.ast, stdlib, &other_imports);
+            for u in other_analysis.uses() {
+                if u.name == name && other_analysis.resolve_use(u).is_none() {
+                    out.push((
+                        uri.clone(),
+                        crate::positions::byte_range_to_lsp_text(
+                            &file.source,
+                            u.span.start..u.span.end,
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Collect unshadowed uses of a stdlib symbol across other open documents and
+/// indexed workspace files that import `module`.
+fn collect_stdlib_workspace_uses(
+    module: &str,
+    name: &str,
+    is_operator: bool,
+    stdlib: &StdlibIndex,
+    current_doc: &Document,
+    workspace: Option<&crate::workspace::WorkspaceIndex>,
+    open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
+) -> Vec<(async_lsp::lsp_types::Url, async_lsp::lsp_types::Range)> {
+    let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    seen.insert(canonical_path(&current_doc.path));
+    let mut out = Vec::new();
+
+    for (uri, open_doc) in open_docs {
+        if !seen.insert(canonical_path(&open_doc.path)) {
+            continue;
+        }
+        let other_analysis = open_doc.analysis(stdlib);
+        if !other_analysis
+            .imported_modules()
+            .iter()
+            .any(|m| m == module)
+        {
+            continue;
+        }
+        if is_operator {
+            for span in cursor::operator_call_sites(&open_doc.ast, name) {
+                if other_analysis.resolve(name, span.start).is_none() {
+                    out.push((
+                        (*uri).clone(),
+                        byte_range_to_lsp(&open_doc.rope, span.start..span.end),
+                    ));
+                }
+            }
+        } else {
+            for u in other_analysis.uses() {
+                if u.name == name && other_analysis.resolve_use(u).is_none() {
+                    out.push((
+                        (*uri).clone(),
+                        byte_range_to_lsp(&open_doc.rope, u.span.start..u.span.end),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(ws) = workspace {
+        let roots = ws.roots();
+        for (path, file) in ws.entries() {
+            if !seen.insert(canonical_path(&path)) {
+                continue;
+            }
+            let imports_module =
+                file.ast.items.iter().any(
+                    |item| matches!(item, crate::ast::AstItem::Import(i) if i.module == module),
+                );
+            if !imports_module {
+                continue;
+            }
+            let Ok(uri) = async_lsp::lsp_types::Url::from_file_path(&path) else {
+                continue;
+            };
+            let other_imports =
+                crate::imports::resolve_imports_with_roots(&path, &file.ast, stdlib, &roots);
+            let other_analysis = analysis::analyze(&file.ast, stdlib, &other_imports);
+            if is_operator {
+                for span in cursor::operator_call_sites(&file.ast, name) {
+                    if other_analysis.resolve(name, span.start).is_none() {
+                        out.push((
+                            uri.clone(),
+                            crate::positions::byte_range_to_lsp_text(
+                                &file.source,
+                                span.start..span.end,
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                for u in other_analysis.uses() {
+                    if u.name == name && other_analysis.resolve_use(u).is_none() {
+                        out.push((
+                            uri.clone(),
+                            crate::positions::byte_range_to_lsp_text(
+                                &file.source,
+                                u.span.start..u.span.end,
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Convert a raw AST span in a rope to an LSP range (full span, including any
+/// leading `&`/`$` sigil — callers that rename strip the sigil separately).
+fn rename_range_in_rope(rope: &ropey::Rope, span: crate::ast::Span) -> async_lsp::lsp_types::Range {
+    byte_range_to_lsp(rope, span.start..span.end)
+}
+
+fn rename_range_in_text(source: &str, span: crate::ast::Span) -> async_lsp::lsp_types::Range {
+    crate::positions::byte_range_to_lsp_text(source, span.start..span.end)
+}
+
+/// Cross-file rename target resolution for `rename` / `prepare_rename`.
+pub struct RenameTarget {
+    pub name: String,
+    /// Token under the cursor (for `prepare_rename`).
+    pub token: async_lsp::lsp_types::Range,
+    /// Every `(uri, range)` occurrence to replace (full span; `rename` strips
+    /// leading `&`/`$` sigils so reference/stateful syntax is preserved).
+    pub locations: Vec<(async_lsp::lsp_types::Url, async_lsp::lsp_types::Range)>,
+}
+
+/// Resolve a renameable target at `position`, spanning the workspace when
+/// renaming a top-level exported binding or a use of an imported user-module
+/// export. Returns `None` for non-renameable targets (stdlib, builtins,
+/// slides, attributes, module paths).
+pub fn rename_target_in_workspace(
+    stdlib: &StdlibIndex,
+    doc: &Document,
+    position: Position,
+    workspace: Option<&crate::workspace::WorkspaceIndex>,
+    open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
+) -> Option<RenameTarget> {
+    let byte = position_to_byte(&doc.rope, position);
+    let hit = cursor::resolve(&doc.ast, byte)?;
+    let target = target_at(stdlib, doc, byte)?;
+    let analysis = doc.analysis(stdlib);
+    match target {
+        Target::Local { def } => {
+            if def.is_builtin {
+                return None;
+            }
+            let def_idx = analysis.def_index_of(&def);
+            let mut locations = vec![(
+                doc.url.clone(),
+                byte_range_to_lsp(&doc.rope, def.span.start..def.span.end),
+            )];
+            if let Some(idx) = def_idx {
+                for u in analysis.uses_of_def(idx) {
+                    locations.push((
+                        doc.url.clone(),
+                        byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
+                    ));
+                }
+            }
+            let is_exported = def_idx
+                .and_then(|i| analysis.definitions().get(i))
+                .is_some_and(|d| d.scope_id == 0);
+            if is_exported {
+                locations.extend(collect_importer_uses(
+                    &doc.path, &def.name, stdlib, doc, workspace, open_docs,
+                ));
+            }
+            Some(RenameTarget {
+                name: def.name,
+                token: byte_range_to_lsp(&doc.rope, hit.span.start..hit.span.end),
+                locations,
+            })
+        }
+        Target::UserFile { name, path, span } => {
+            let mut locations =
+                collect_defining_module_occurrences(&path, &name, span, stdlib, open_docs);
+            for u in analysis.uses() {
+                if u.name == name && analysis.resolve_use(u).is_none() {
+                    locations.push((
+                        doc.url.clone(),
+                        byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
+                    ));
+                }
+            }
+            locations.extend(collect_importer_uses(
+                &path, &name, stdlib, doc, workspace, open_docs,
+            ));
+            Some(RenameTarget {
+                name,
+                token: byte_range_to_lsp(&doc.rope, hit.span.start..hit.span.end),
+                locations,
+            })
+        }
+        Target::Stdlib { .. }
+        | Target::Operator { .. }
+        | Target::ModuleFile { .. }
+        | Target::StdlibModuleFile { .. }
+        | Target::Slide { .. } => None,
+    }
 }
 
 /// Deduplicate identical locations and order deterministically (by URI,

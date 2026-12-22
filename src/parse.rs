@@ -264,9 +264,13 @@ fn collect_errors(
             }
         });
         if !covered_by_delimiter_issue {
-            let adjusted_range = adjust_range_for_newlines(rope, byte_range, comments);
-            let message = match explain_syntax_error(node, rope) {
-                Some(explanation) => format!("syntax error: {explanation}"),
+            let explanation = explain_syntax_error(node, rope);
+            let adjusted_range = match explanation.as_ref().and_then(|e| e.span.clone()) {
+                Some(span) => adjust_range_for_newlines(rope, span, comments),
+                None => adjust_range_for_newlines(rope, byte_range, comments),
+            };
+            let message = match explanation {
+                Some(explanation) => format!("syntax error: {}", explanation.message),
                 None => "syntax error".to_string(),
             };
             out.push(syntax_diagnostic(rope, adjusted_range, message));
@@ -384,15 +388,55 @@ impl RestrictedKeyword {
     }
 }
 
-fn explain_syntax_error(node: tree_sitter::Node, rope: &Rope) -> Option<&'static str> {
+const MISPLACED_IMPORT_MESSAGE: &str =
+    "import statements must appear at the top of the file, before all other statements";
+
+struct SyntaxExplanation {
+    message: &'static str,
+    /// Optional replacement range (e.g. point a misplaced-import diagnostic
+    /// at the import itself rather than the statements recovered into ERROR).
+    span: Option<std::ops::Range<usize>>,
+}
+
+impl SyntaxExplanation {
+    fn plain(message: &'static str) -> Self {
+        Self {
+            message,
+            span: None,
+        }
+    }
+}
+
+fn explain_syntax_error(node: tree_sitter::Node, rope: &Rope) -> Option<SyntaxExplanation> {
     // Comments are leaves/children of recovered errors but never the syntax
     // error itself.
     if node.kind() == "comment" {
         return None;
     }
+    // Whether a recovered `import_statement` is misplaced depends on the
+    // order of its siblings, which the containing ERROR node resolves below.
+    if node.kind() == "import_statement" {
+        return None;
+    }
+    // A bare `import` keyword token means the parser could not accept an
+    // import statement in this context. When it sits at the top of the file
+    // with no preceding statement (e.g. `import` with no module path), it is
+    // a malformed import rather than a misplaced one, so leave it to the
+    // generic syntax-error message.
+    if node.kind() == "import" {
+        if !bare_import_is_misplaced(node) {
+            return None;
+        }
+        let start = node.start_byte();
+        let end = import_span_end(rope, node.end_byte());
+        return Some(SyntaxExplanation {
+            message: MISPLACED_IMPORT_MESSAGE,
+            span: Some(start..end),
+        });
+    }
     if let Some(keyword) = RestrictedKeyword::from_node_kind(node.kind()) {
         if let Some(explanation) = keyword_explanation(keyword, node, rope) {
-            return Some(explanation);
+            return Some(SyntaxExplanation::plain(explanation));
         }
     }
     let mut cursor = node.walk();
@@ -400,6 +444,130 @@ fn explain_syntax_error(node: tree_sitter::Node, rope: &Rope) -> Option<&'static
         if let Some(explanation) = explain_syntax_error(child, rope) {
             return Some(explanation);
         }
+    }
+    // Tree-sitter recovers `statement\u{2026}\nimport\u{2026}` by wrapping the
+    // preceding statements in an ERROR node and leaving the misplaced
+    // `import_statement` either inside that node or as its next root sibling.
+    if node.is_error() {
+        if let Some(span) = misplaced_top_level_import_around(node) {
+            return Some(SyntaxExplanation {
+                message: MISPLACED_IMPORT_MESSAGE,
+                span: Some(span),
+            });
+        }
+    }
+    None
+}
+
+/// Extent of an import statement token sequence when recovery leaves the
+/// `import` keyword as an ERROR child (e.g. inside a block or slide body).
+fn import_span_end(rope: &Rope, mut end: usize) -> usize {
+    let len = rope.len_bytes();
+    while end < len {
+        let Ok(char_idx) = rope.try_byte_to_char(end) else {
+            break;
+        };
+        let Some(c) = rope.get_char(char_idx) else {
+            break;
+        };
+        if matches!(c, '\n' | ';' | '{' | '}') {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    let mut range = end..end;
+    // Trim trailing horizontal whitespace without importing text.
+    while range.start > 0 {
+        let Ok(char_idx) = rope.try_byte_to_char(range.start - 1) else {
+            break;
+        };
+        let Some(c) = rope.get_char(char_idx) else {
+            break;
+        };
+        if !matches!(c, ' ' | '\t' | '\r') {
+            break;
+        }
+        range.start -= c.len_utf8();
+    }
+    range.start
+}
+
+/// Whether a recovered bare `import` token is misplaced (nested in a block or
+/// after a preceding statement) rather than a malformed top-level import.
+fn bare_import_is_misplaced(node: tree_sitter::Node) -> bool {
+    let Some(container) = node.parent() else {
+        return false;
+    };
+    if container.kind() != "ERROR" || container.parent().is_none() {
+        return false;
+    }
+    if container.parent().map(|p| p.kind()) != Some("source_file") {
+        // Inside a block, slide body, or some other nested context.
+        return true;
+    }
+    // A preceding runtime sibling at the root means the import came after
+    // other content. Leading imports or comments are still top-of-file.
+    let mut prev = container.prev_named_sibling();
+    while let Some(sibling) = prev {
+        if !matches!(sibling.kind(), "comment" | "import_statement") {
+            return true;
+        }
+        prev = sibling.prev_named_sibling();
+    }
+    // A preceding named item parsed inside the same ERROR wrapper.
+    let mut cursor = container.walk();
+    for child in container.named_children(&mut cursor) {
+        if child.start_byte() >= node.start_byte() {
+            break;
+        }
+        if !matches!(child.kind(), "comment" | "import_statement") {
+            return true;
+        }
+    }
+    false
+}
+
+/// A misplaced top-level import recovered into or right after a source-file
+/// ERROR node: leading imports inside the ERROR can still be valid, so only
+/// imports that follow some non-import content (or the next sibling import
+/// after an ERROR that contained statements) are reported.
+fn misplaced_top_level_import_around(node: tree_sitter::Node) -> Option<std::ops::Range<usize>> {
+    if node.parent()?.kind() != "source_file" {
+        return None;
+    }
+    let mut seen_non_import = false;
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "comment" {
+            continue;
+        }
+        if child.kind() == "import_statement" {
+            if seen_non_import {
+                return Some(child.byte_range());
+            }
+        } else {
+            seen_non_import = true;
+        }
+    }
+    if !seen_non_import {
+        return None;
+    }
+    following_top_level_import(node).map(|import| import.byte_range())
+}
+
+/// The next meaningful root sibling when it is an `import_statement`; used
+/// to explain top-level imports placed after statements.
+fn following_top_level_import(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    if node.parent()?.kind() != "source_file" {
+        return None;
+    }
+    let mut sibling = node.next_named_sibling();
+    while let Some(s) = sibling {
+        if s.kind() == "comment" {
+            sibling = s.next_named_sibling();
+            continue;
+        }
+        return (s.kind() == "import_statement").then_some(s);
     }
     None
 }
@@ -548,7 +716,7 @@ pub fn document_path(url: &async_lsp::lsp_types::Url) -> PathBuf {
 // Comments
 // ---------------------------------------------------------------------------
 
-/// A comment (`# …` or `/* … */`) with its byte span. `is_doc` marks the
+/// A line comment (`# …` or `## …`) with its byte span. `is_doc` marks the
 /// `##` lines the stdlib doc format uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment {

@@ -1,63 +1,115 @@
 # mcld — Monocurl Language Server
 
-`mcld` is a language server for Monocurl, supporting Monocurl scene (`.mcs`) and
-Monocurl library (`.mcl`) files, implemented in Rust on [async-lsp](https://github.com/oxalica/async-lsp),
-using a [tree-sitter grammar](https://github.com/goll72/tree-sitter-monocurl)
-for incremental parsing and an embedded copy of the Monocurl standard library.
+`mcld` is a language server for Monocurl scene (`.mcs`) and library (`.mcl`)
+files. It is built in Rust on [async-lsp](https://github.com/oxalica/async-lsp),
+uses a [tree-sitter grammar](https://github.com/goll72/tree-sitter-monocurl) for
+incremental parsing, and embeds a copy of the Monocurl standard library.
 
 ## Usage
 
 ```sh
-# LSP server over stdio (for editor usage)
+# LSP server over stdio (for editors)
 mcld
 
-# one-shot parse + lint check of a file
+# One-shot parse and lint check of a file
 mcld check path/to/file.mcl
 ```
 
 ## Features
 
-| Capability | Notes |
-|---|---|
-| Diagnostics | syntax errors, scoped analysis (unknown names, shadowing, lambda captures, `&ref` misuse, assign-to-let, redeclaration, unused bindings, redundant parens, unresolved imports), with `mcld/*` codes, tags and did-you-mean suggestions |
-| Completion | scoped locals, every stdlib symbol (auto-inserts the missing `import`), member completion after `.`, keywords, doc-comment snippets (`## [parameters]`, …) |
-| Hover | innermost token, `range` always set, stdlib docs included |
-| Goto / references | cursor-precise, scope-correct (shadow-safe), stdlib locations point at the real declaration, cross-file navigation for imported user modules |
-| Signature help | innermost call, parameter label offsets into the label string |
-| Semantic tokens | full + range; keywords/punctuation/comments from the CST, identifiers classified via analysis + stdlib, UTF-16 columns |
-| Rename / highlight / folding / selection range | scope-correct occurrence sets |
-| Document + workspace symbols | workspace symbols scan the indexed workspace files |
-| Code actions | quickfixes keyed to diagnostics (`unused` → `_`, redundant parens, `var` → `let`, …) |
-| Incremental sync | real tree-sitter incremental reparse, nested AST cache, one analysis per keystroke |
-| Live bridge | discovers the running Monocurl app over its local JSON-RPC socket, forwards open/edited buffers for live previews, and merges app compile/runtime diagnostics and inline `print` output into `publishDiagnostics`; reconnects across app restarts |
+### Language Intelligence
 
-## Environment variables
+- **Diagnostics** — incremental syntax errors and `mcld/*` semantic lints with
+  tags and did-you-mean suggestions (see [Diagnostics](#diagnostics) below).
+- **Completion** — scoped locals, stdlib symbols (auto-inserts missing
+  `import`), member completion after `.`, keywords, and doc-comment snippets
+  (`## [parameters]`, …).
+- **Hover** — innermost token with exact ranges and rendered stdlib docs.
+- **Signature help** — innermost call with parameter label offsets.
+- **Inlay hints** — parameter-name hints for unlabeled positional arguments
+  (prefixing reference parameters with `&`), skipping already-labeled and
+  matching-name arguments.
+- **Semantic tokens** — full and range highlighting from the CST plus analysis
+  and stdlib classification, with UTF-16 columns.
 
-| Variable | Meaning |
-|---|---|
-| `RUST_LOG` | log filter (`error`, `warn`, `info`, `debug`, `trace`; default `info`) |
-| `MCLD_LOG_FILE` | append logs to this file instead of stderr |
-| `MONOCURL_ASSETS_DIR` | path to a Monocurl checkout's `assets` directory: stdlib locations then point at the real files (preferred over the embedded copies) |
-| `MCLD_STDLIB_DIR` | where the embedded stdlib is materialized (default `$XDG_RUNTIME_DIR/mcld-stdlib-<uid>` or `$TMPDIR/mcld-stdlib-<uid>`) |
-| `MONOCURL_LIVE` | set to `0` to disable connecting to the Monocurl desktop app's live bridge |
-| `MONOCURL_LIVE_DIR` | directory containing the app's discovery files (must match the value the app was started with) |
+### Navigation & Refactoring
+
+- **Go to definition & references** — scope-correct and shadow-safe; stdlib
+  locations point to real declarations, and references span defining modules,
+  open buffers, and importing workspace files.
+- **Rename** — `prepareRename` and multi-file rename for exported user-module
+  symbols, identifier/keyword validation, and `&`/`$` sigil preservation.
+- **Code actions** — quickfixes (unused bindings → `_`, redundant parens,
+  `var` → `let`, add missing stdlib/user imports, remove unused imports) plus
+  `source.organizeImports`.
+- **Symbols & structure** — document symbols, workspace symbols, document
+  highlight, folding ranges, and selection ranges.
+
+### Workspace & Sync
+
+- **Incremental sync** — tree-sitter incremental reparse, nested AST reuse
+  cache, and one cached analysis per edit.
+- **File watching & events** — handles `didChangeWatchedFiles` (with dynamic
+  registration for `**/*.mcl` and `**/*.mcs`), `didCreateFiles`,
+  `didRenameFiles`, and `didDeleteFiles` to invalidate module caches and
+  refresh open-document diagnostics.
+
+### Live Bridge
+
+`mcld` discovers a running Monocurl desktop app over its local JSON-RPC socket,
+syncs open/edited buffers for live previews, merges app compile/runtime
+diagnostics and `print` transcript entries into `publishDiagnostics`,
+reconnects across app restarts, exposes `workspace/executeCommand` actions, and
+tracks document/playback notifications. See
+[docs/live-bridge.md](docs/live-bridge.md).
+
+## Diagnostics
+
+All diagnostics emit stable `mcld/*` codes and use LSP tags (e.g.
+`UNNECESSARY`) where appropriate:
+
+- **Syntax & placement** — parse errors with explanations for restricted
+  constructs, misplaced imports, and `play` context.
+- **Names & scope** — unknown names (with suggestions), redeclarations,
+  parameter shadowing, immutable lambda captures, unused bindings, and unused
+  or unresolved imports.
+- **Calls & references** — argument count and missing required arguments,
+  duplicate parameter/alias labels, `&ref` usage and reference alignment, and
+  required-before-default lambda ordering. (Unknown call labels are valid
+  aliases in Monocurl and are intentionally not flagged.)
+- **Monocurl semantics** — assign-to-`let` and unassignable targets, stateful
+  `$param` placement/storage/return rules, destructuring restrictions and
+  literal-list arity, parallel animation leader conflicts, unreachable
+  statements, and redundant parentheses.
 
 ## Imports
 
-Monocurl imports resolve like the reference compiler: relative to the
-importing file's directory first (`foo.bar` → `foo/bar.mcl`, `.mcs` also
-accepted), then the stdlib assets directory. User modules are first-class:
-their exported names are in scope, goto/references cross file boundaries,
-and workspace symbols include them.
+Monocurl imports resolve relative to the importing file's directory first
+(`foo.bar` → `foo/bar.mcl`, `.mcs` also accepted), then the stdlib assets
+directory. User modules are first-class: exported names enter scope, call-site
+checks and inlay hints inspect their signatures, goto/references/rename cross
+file boundaries, and workspace symbols include them.
+
+## Environment Variables
+
+| Variable | Meaning |
+|---|---|
+| `RUST_LOG` | Log filter (`error`, `warn`, `info`, `debug`, `trace`; default `info`) |
+| `MCLD_LOG_FILE` | Append logs to this file instead of stderr |
+| `MONOCURL_ASSETS_DIR` | Path to a Monocurl checkout's `assets` directory (preferred over embedded stdlib copies) |
+| `MCLD_STDLIB_DIR` | Directory where the embedded stdlib is materialized (default `$XDG_RUNTIME_DIR/mcld-stdlib-<uid>` or `$TMPDIR/mcld-stdlib-<uid>`) |
+| `MONOCURL_LIVE` | Set to `0` to disable connecting to the Monocurl desktop app's live bridge |
+| `MONOCURL_LIVE_DIR` | Directory containing the app's discovery files (must match the app) |
 
 ## Development
 
 ```sh
-cargo test            # unit + integration tests (drives the real binary over stdio)
+cargo test              # unit + integration tests (drives the real binary over stdio)
 cargo check --all-targets
 cargo fmt --check
 ```
 
-The workspace scan (`workspace/didChangeWatchedFiles`) keeps an index of
-`*.mcl` / `*.mcs` files under the opened folders (skipping `target/`,
-`.git/`, hidden dirs; capped at 2000 files / 2 MB each).
+The workspace index scans `*.mcl` / `*.mcs` files under opened folders
+(skipping `target/`, `.git/`, `node_modules/`, `submodules/`, and hidden dirs;
+capped at 2000 files / 2 MB each). Files are parsed lazily and share the module
+cache with import resolution.

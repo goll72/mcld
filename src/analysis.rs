@@ -64,6 +64,15 @@ pub fn prelude_global(name: &str) -> Option<&'static PreludeGlobal> {
     PRELUDE_GLOBALS.iter().find(|g| g.name == name)
 }
 
+/// Parameter metadata recorded on function/operator definitions for call-site
+/// checks (reference alignment, arity, labels) and inlay hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamInfo {
+    pub name: String,
+    pub is_reference: bool,
+    pub has_default: bool,
+}
+
 /// A definition: a bound name, its span, enclosing scope, and order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
@@ -78,9 +87,9 @@ pub struct Definition {
     /// `op{x, y} foo`) when the binding's value is a lambda — i.e. the
     /// binding is a function, not a plain value.
     pub signature: Option<String>,
-    /// Lambda parameters `(name, is_reference)` when the binding's value
-    /// is a lambda, for call-site checks; `None` otherwise.
-    pub params: Option<Vec<(String, bool)>>,
+    /// Lambda parameters when the binding's value is a lambda, for call-site
+    /// checks and inlay hints; `None` otherwise.
+    pub params: Option<Vec<ParamInfo>>,
     /// True when the binding's lambda is wrapped in `operator |...|`.
     pub is_operator: bool,
     /// True for implicit compiler-prelude globals (`camera`, `background`):
@@ -448,7 +457,7 @@ impl Builder<'_> {
         kind: DefKind,
         span: Span,
         signature: String,
-        params: Vec<(String, bool)>,
+        params: Vec<ParamInfo>,
         is_operator: bool,
     ) {
         self.push_definition(
@@ -469,7 +478,7 @@ impl Builder<'_> {
         span: Span,
         is_reference: bool,
         signature: Option<String>,
-        params: Option<Vec<(String, bool)>>,
+        params: Option<Vec<ParamInfo>>,
         is_operator: bool,
     ) {
         let sid = self.cur_scope();
@@ -581,7 +590,11 @@ impl Builder<'_> {
                 let params = lambda
                     .args
                     .iter()
-                    .map(|a| (a.name.clone(), a.is_reference))
+                    .map(|a| ParamInfo {
+                        name: a.name.clone(),
+                        is_reference: a.is_reference,
+                        has_default: a.default.is_some(),
+                    })
                     .collect();
                 let is_operator = matches!(value, Expression::Operator(_));
                 let signature = if is_operator {

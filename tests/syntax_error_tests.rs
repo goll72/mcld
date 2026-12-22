@@ -241,12 +241,18 @@ fn unmatched_closing_delimiters_are_flagged() {
 fn delimiters_in_strings_and_comments_are_ignored() {
     let src = "let x = \"(]}\"\n\
                # ([{\n\
-               /* (] */\n\
+               ## <[{\n\
                let y = [(1 + 2), 3]\n\
                print x\n\
                print y\n";
     let diags = diagnostics(src);
     assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn block_comment_syntax_is_rejected() {
+    let diags = diagnostics("/* comment */\nlet x = 1\n");
+    assert!(!diags.is_empty(), "block comments are not valid Monocurl");
 }
 
 #[test]
@@ -262,4 +268,44 @@ fn syntax_error_ranges_trim_comment_only_tail() {
     assert_eq!(diag.range.start.character, 0);
     assert_eq!(diag.range.end.line, 0);
     assert_eq!(diag.range.end.character, "let f = |a".len() as u32);
+}
+
+#[test]
+fn misplaced_imports_explain_the_ordering_rule() {
+    const MSG: &str = "syntax error: import statements must appear at the top of the file, before all other statements";
+    for (src, import_line) in [
+        ("let x = 1\nimport std.math\nprint x\n", 1),
+        ("import std.util\nlet x = 1\nimport std.math\nprint x\n", 2),
+        ("let b = block {\n  import std.math\n  print 1\n}\n", 1),
+        ("slide \"s\"\n  print 1\nimport std.math\n", 2),
+    ] {
+        let diags = diagnostics(src);
+        let diag = diags.iter().find(|d| d.message == MSG).unwrap_or_else(|| {
+            panic!("expected misplaced-import diagnostic for {src:?}: {diags:?}")
+        });
+        assert_eq!(
+            diag.range.start.line, import_line,
+            "diagnostic should point at the misplaced import: {diag:?}"
+        );
+        assert_eq!(
+            diag.range.start.character,
+            src.lines().nth(import_line as usize).unwrap().len() as u32
+                - src
+                    .lines()
+                    .nth(import_line as usize)
+                    .unwrap()
+                    .trim_start()
+                    .len() as u32
+        );
+    }
+
+    assert!(
+        diagnostics("import std.math\nimport std.util\nlet x = 1\n").is_empty(),
+        "valid leading imports stay clean"
+    );
+
+    // A malformed import already at the top of the file is not "misplaced".
+    let diags = diagnostics("import\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "syntax error");
 }

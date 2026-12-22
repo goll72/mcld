@@ -150,7 +150,19 @@ async fn full_handshake_open_change_and_requests() {
     assert_eq!(caps["hoverProvider"], true);
     assert_eq!(caps["definitionProvider"], true);
     assert_eq!(caps["referencesProvider"], true);
-    assert_eq!(caps["renameProvider"], true);
+    assert!(
+        caps["renameProvider"] == true || caps["renameProvider"]["prepareProvider"] == true,
+        "renameProvider advertised with prepare support: {:?}",
+        caps["renameProvider"]
+    );
+    assert_eq!(caps["inlayHintProvider"], true);
+    assert!(
+        caps["workspace"]["fileOperations"]["didCreate"].is_object()
+            && caps["workspace"]["fileOperations"]["didRename"].is_object()
+            && caps["workspace"]["fileOperations"]["didDelete"].is_object(),
+        "workspace fileOperations advertised: {:?}",
+        caps["workspace"]
+    );
     assert_eq!(caps["foldingRangeProvider"], true);
     assert_eq!(caps["selectionRangeProvider"], true);
     assert_eq!(caps["documentHighlightProvider"], true);
@@ -159,6 +171,19 @@ async fn full_handshake_open_change_and_requests() {
     assert!(caps["completionProvider"].is_object());
     assert!(caps["signatureHelpProvider"].is_object());
     assert!(caps["semanticTokensProvider"].is_object());
+    let code_action_kinds = caps["codeActionProvider"]["codeActionKinds"]
+        .as_array()
+        .expect("code action kinds advertised");
+    assert!(
+        code_action_kinds.iter().any(|k| k == "quickfix"),
+        "quickfix kind advertised: {code_action_kinds:?}"
+    );
+    assert!(
+        code_action_kinds
+            .iter()
+            .any(|k| k == "source.organizeImports"),
+        "organize imports source kind advertised: {code_action_kinds:?}"
+    );
 
     notify(
         &mut stdin,
@@ -619,4 +644,329 @@ async fn logs_never_corrupt_stdout_jsonrpc_frames() {
         assert!(resp.get("result").is_some(), "{resp:?}");
         id += 1;
     }
+}
+
+#[tokio::test]
+async fn registers_watched_file_globs_when_dynamic_registration_is_supported() {
+    use async_lsp::lsp_types::{
+        DidChangeWatchedFilesClientCapabilities, WorkspaceClientCapabilities,
+    };
+
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let mut init_params = InitializeParams::default();
+    init_params.capabilities.workspace = Some(WorkspaceClientCapabilities {
+        did_change_watched_files: Some(DidChangeWatchedFilesClientCapabilities {
+            dynamic_registration: Some(true),
+            relative_pattern_support: None,
+        }),
+        ..Default::default()
+    });
+    let init = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        serde_json::to_value(init_params).unwrap(),
+    )
+    .await;
+    assert!(init.get("result").is_some(), "{init:?}");
+    let commands = init["result"]["capabilities"]["executeCommandProvider"]["commands"]
+        .as_array()
+        .expect("executeCommandProvider commands");
+    assert!(
+        commands.iter().any(|c| c == "mcld.live.open"),
+        "{commands:?}"
+    );
+    assert!(
+        commands.iter().any(|c| c == "mcld.live.capture"),
+        "{commands:?}"
+    );
+    notify(&mut stdin, "initialized", json!({})).await;
+
+    let registration = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let message = read_message(&mut stdout).await;
+            if message["method"] == "client/registerCapability" {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("client/registerCapability request");
+    let registration_id = registration["id"].clone();
+    let registration = &registration["params"]["registrations"][0];
+    assert_eq!(registration["method"], "workspace/didChangeWatchedFiles");
+    let globs: Vec<String> = registration["registerOptions"]["watchers"]
+        .as_array()
+        .expect("watchers")
+        .iter()
+        .filter_map(|watcher| watcher["globPattern"].as_str().map(str::to_string))
+        .collect();
+    assert!(globs.iter().any(|glob| glob == "**/*.mcl"), "{globs:?}");
+    assert!(globs.iter().any(|glob| glob == "**/*.mcs"), "{globs:?}");
+    write_message(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": registration_id, "result": null}),
+    )
+    .await;
+
+    notify(&mut stdin, "exit", json!(null)).await;
+}
+
+async fn wait_for_diagnostics_matching(
+    stdout: &mut tokio::process::ChildStdout,
+    uri: &Url,
+    found: impl Fn(&[Value]) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for diagnostics");
+        let message = tokio::time::timeout(remaining, read_message(stdout))
+            .await
+            .expect("timed out reading diagnostics");
+        if message["method"] != "textDocument/publishDiagnostics"
+            || message["params"]["uri"].as_str() != Some(uri.as_str())
+        {
+            continue;
+        }
+        let diagnostics = message["params"]["diagnostics"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if found(&diagnostics) {
+            return message["params"]["diagnostics"].clone();
+        }
+    }
+}
+
+#[tokio::test]
+async fn watched_file_changes_refresh_open_document_diagnostics() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcld-watch-refresh-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("lib.mcl");
+    let main = dir.join("main.mcs");
+    std::fs::write(&lib, "let helper = 1\n").unwrap();
+    let main_text = "import lib\nprint helper(1)\n";
+    std::fs::write(&main, main_text).unwrap();
+
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let init = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        serde_json::to_value(InitializeParams {
+            capabilities: ClientCapabilities::default(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(init.get("result").is_some());
+    notify(
+        &mut stdin,
+        "initialized",
+        serde_json::to_value(InitializedParams {}).unwrap(),
+    )
+    .await;
+
+    let main_uri = Url::from_file_path(&main).unwrap();
+    notify(
+        &mut stdin,
+        "textDocument/didOpen",
+        serde_json::to_value(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: main_uri.clone(),
+                language_id: "monocurl".into(),
+                version: 1,
+                text: main_text.into(),
+            },
+        })
+        .unwrap(),
+    )
+    .await;
+    let diagnostics = wait_for_diagnostics_matching(&mut stdout, &main_uri, |_| true).await;
+    assert!(
+        !diagnostics.as_array().into_iter().flatten().any(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unknown name 'helper'"))
+        }),
+        "initial diagnostics: {diagnostics:?}"
+    );
+
+    // `helper` disappears from the imported module on disk.
+    std::fs::write(&lib, "let other = 1\n").unwrap();
+    let lib_uri = Url::from_file_path(&lib).unwrap();
+    notify(
+        &mut stdin,
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": lib_uri, "type": 2}]}),
+    )
+    .await;
+    let diagnostics = wait_for_diagnostics_matching(&mut stdout, &main_uri, |diagnostics| {
+        diagnostics.iter().any(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unknown name 'helper'"))
+        })
+    })
+    .await;
+    assert!(
+        diagnostics.as_array().into_iter().flatten().any(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unknown name 'helper'"))
+        }),
+        "refreshed diagnostics: {diagnostics:?}"
+    );
+
+    notify(&mut stdin, "exit", json!(null)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn inlay_hints_rename_validation_and_file_events() {
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let dir = std::env::temp_dir().join(format!("mcld-file-ops-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("helper.mcl");
+    let renamed_lib = dir.join("helper_moved.mcl");
+    let main = dir.join("main.mcl");
+    let main_text = "import helper\nimport std.mesh\nmesh c = Circle(1.5)\nprint foo(1)\n";
+    std::fs::write(&main, main_text).unwrap();
+
+    let dir_uri = Url::from_file_path(&dir).unwrap();
+    let _ = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+            "capabilities": {},
+            "workspaceFolders": [{"uri": dir_uri, "name": "ws"}]
+        }),
+    )
+    .await;
+    notify(&mut stdin, "initialized", json!({})).await;
+
+    let main_uri = Url::from_file_path(&main).unwrap();
+    notify(
+        &mut stdin,
+        "textDocument/didOpen",
+        serde_json::to_value(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: main_uri.clone(),
+                language_id: "monocurl".into(),
+                version: 1,
+                text: main_text.into(),
+            },
+        })
+        .unwrap(),
+    )
+    .await;
+    // Initially `helper` does not exist -> unresolved import diagnostic.
+    let _ = wait_for_diagnostics_matching(&mut stdout, &main_uri, |ds| {
+        ds.iter().any(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unresolved import 'helper'"))
+        })
+    })
+    .await;
+
+    // 1. Inlay hint request for `Circle(1.5)`.
+    let hints_resp = request(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": {"uri": main_uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 10, "character": 0}}
+        }),
+    )
+    .await;
+    let hints = hints_resp["result"].as_array().expect("inlay hints array");
+    assert!(
+        hints.iter().any(|h| h["label"] == "radius:"),
+        "expected radius: inlay hint: {hints:?}"
+    );
+
+    // 2. Invalid rename identifier returns JSON-RPC error.
+    let rename_err = request(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "textDocument/rename",
+        json!({
+            "textDocument": {"uri": main_uri},
+            "position": {"line": 2, "character": 5},
+            "newName": "return"
+        }),
+    )
+    .await;
+    assert!(
+        rename_err.get("error").is_some(),
+        "keyword rename must fail with error: {rename_err:?}"
+    );
+
+    // 3. didCreateFiles refreshes diagnostics -> `helper` resolves.
+    std::fs::write(&lib, "let foo = |x| x + 1\n").unwrap();
+    let lib_uri = Url::from_file_path(&lib).unwrap();
+    notify(
+        &mut stdin,
+        "workspace/didCreateFiles",
+        json!({"files": [{"uri": lib_uri}]}),
+    )
+    .await;
+    let _ = wait_for_diagnostics_matching(&mut stdout, &main_uri, |ds| {
+        !ds.iter().any(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unresolved import 'helper'"))
+        })
+    })
+    .await;
+
+    // 4. didRenameFiles refreshes diagnostics -> `helper` is unresolved again.
+    std::fs::rename(&lib, &renamed_lib).unwrap();
+    let renamed_uri = Url::from_file_path(&renamed_lib).unwrap();
+    notify(
+        &mut stdin,
+        "workspace/didRenameFiles",
+        json!({"files": [{"oldUri": lib_uri, "newUri": renamed_uri}]}),
+    )
+    .await;
+    let _ = wait_for_diagnostics_matching(&mut stdout, &main_uri, |ds| {
+        ds.iter().any(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unresolved import 'helper'"))
+        })
+    })
+    .await;
+
+    // 5. didDeleteFiles removes the moved file cleanly without error.
+    std::fs::remove_file(&renamed_lib).unwrap();
+    notify(
+        &mut stdin,
+        "workspace/didDeleteFiles",
+        json!({"files": [{"uri": renamed_uri}]}),
+    )
+    .await;
+
+    let _ = request(&mut stdin, &mut stdout, 4, "shutdown", json!(null)).await;
+    notify(&mut stdin, "exit", json!(null)).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

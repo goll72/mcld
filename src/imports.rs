@@ -269,7 +269,7 @@ fn ident_end(source: &str, i: usize) -> Option<usize> {
     Some(end)
 }
 
-/// Skip whitespace and comments (line `#` and block `/* … */`).
+/// Skip whitespace and line comments (`#` and `##`).
 fn skip_scanner_trivia(source: &str, mut i: usize) -> usize {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -281,18 +281,6 @@ fn skip_scanner_trivia(source: &str, mut i: usize) -> usize {
             i += 1;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
-            }
-            continue;
-        }
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < len {
-                i += 2;
-            } else {
-                i = len;
             }
             continue;
         }
@@ -422,14 +410,6 @@ pub fn scan_exported_names(source: &str) -> Vec<(String, Span)> {
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = if i + 1 < len { i + 2 } else { len };
             continue;
         }
         if b == b'"' {
@@ -616,60 +596,14 @@ pub fn module_docs(path: &Path) -> Option<String> {
 }
 
 /// The first contiguous comment block of a module source, flattened to a paragraph.
-/// Accepts any comment style: `##` doc comments, `#` single-line comments,
-/// or `/* ... */` multiline comments. Stops at the first non-comment line.
-/// Returns a flattened paragraph (used for inline summaries).
+/// Accepts `##` doc comments and plain `#` line comments. Stops at the first
+/// non-comment line. Returns a flattened paragraph (used for inline summaries).
 pub fn module_docs_from_source(source: &str) -> Option<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut in_multiline = false;
-    let mut multiline_buf = String::new();
 
     for line in source.lines() {
         let trimmed = line.trim();
 
-        if in_multiline {
-            // Inside a /* ... */ block
-            if let Some(end_idx) = trimmed.find("*/") {
-                multiline_buf.push_str(&trimmed[..end_idx]);
-                in_multiline = false;
-                let body = multiline_buf.trim();
-                if !body.is_empty() {
-                    out.push(body.to_string());
-                }
-                multiline_buf.clear();
-                // Check for trailing content on the same line after */
-                let after = &trimmed[end_idx + 2..];
-                if !after.trim().is_empty() {
-                    // Treat remaining as a new line
-                    if let Some(doc) = extract_comment_line(after.trim()) {
-                        out.push(doc);
-                    }
-                }
-            } else {
-                multiline_buf.push_str(trimmed);
-                multiline_buf.push('\n');
-            }
-            continue;
-        }
-
-        // Not in multiline: check for start of comments
-        if let Some(rest) = trimmed.strip_prefix("/*") {
-            // Start of multiline comment
-            if let Some(end_idx) = rest.find("*/") {
-                // Single-line /* ... */
-                let body = rest[..end_idx].trim();
-                if !body.is_empty() {
-                    out.push(body.to_string());
-                }
-            } else {
-                in_multiline = true;
-                multiline_buf.push_str(rest.trim());
-                multiline_buf.push('\n');
-            }
-            continue;
-        }
-
-        // Single-line comments: # or ##
         if let Some(doc) = extract_comment_line(trimmed) {
             out.push(doc);
             continue;
@@ -681,14 +615,6 @@ pub fn module_docs_from_source(source: &str) -> Option<String> {
         }
         if !trimmed.is_empty() {
             break;
-        }
-    }
-
-    // Handle unclosed multiline at EOF
-    if in_multiline {
-        let body = multiline_buf.trim();
-        if !body.is_empty() {
-            out.push(body.to_string());
         }
     }
 
@@ -717,50 +643,11 @@ fn extract_comment_line(trimmed: &str) -> Option<String> {
 /// get syntax highlighted in the hover popup.
 pub fn module_docs_hover(source: &str) -> Option<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut in_multiline = false;
-    let mut multiline_buf = String::new();
     let mut in_code_fence = false;
     let mut fence_lang = String::new();
 
     for line in source.lines() {
         let trimmed = line.trim();
-
-        if in_multiline {
-            // Inside a /* ... */ block
-            if let Some(end_idx) = trimmed.find("*/") {
-                multiline_buf.push_str(&trimmed[..end_idx]);
-                in_multiline = false;
-                let body = multiline_buf.trim();
-                if !body.is_empty() {
-                    out.push(body.to_string());
-                }
-                multiline_buf.clear();
-                let after = &trimmed[end_idx + 2..];
-                if !after.trim().is_empty() {
-                    if let Some(doc) = extract_comment_line(after.trim()) {
-                        out.push(doc);
-                    }
-                }
-            } else {
-                multiline_buf.push_str(trimmed);
-                multiline_buf.push('\n');
-            }
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("/*") {
-            if let Some(end_idx) = rest.find("*/") {
-                let body = rest[..end_idx].trim();
-                if !body.is_empty() {
-                    out.push(body.to_string());
-                }
-            } else {
-                in_multiline = true;
-                multiline_buf.push_str(rest.trim());
-                multiline_buf.push('\n');
-            }
-            continue;
-        }
 
         // Check for code fence start/end
         if trimmed.starts_with("```") {
@@ -802,12 +689,6 @@ pub fn module_docs_hover(source: &str) -> Option<String> {
         }
     }
 
-    if in_multiline {
-        let body = multiline_buf.trim();
-        if !body.is_empty() {
-            out.push(body.to_string());
-        }
-    }
     if in_code_fence {
         out.push("```".to_string());
     }
@@ -818,6 +699,151 @@ pub fn module_docs_hover(source: &str) -> Option<String> {
     } else {
         Some(text)
     }
+}
+
+/// Byte offset where a new top-level `import` line goes: after the leading
+/// import block, or before the first non-import statement/slide.
+pub fn import_insert_byte(ast: &Ast, text: &str) -> usize {
+    let mut insert = 0usize;
+    for item in &ast.items {
+        match item {
+            AstItem::Import(imp) => {
+                insert = insert.max(imp.span.end);
+            }
+            AstItem::Statement(st) => {
+                let start = match st {
+                    Statement::Expression(_)
+                    | Statement::Break(_)
+                    | Statement::Continue(_)
+                    | Statement::Import(_) => usize::MAX,
+                    _ => st.span().start,
+                };
+                if start != usize::MAX {
+                    // First non-import statement: the import goes right
+                    // before it (imports must precede all statements in
+                    // the grammar). When leading imports were seen,
+                    // `insert` already holds their end — keep it.
+                    if insert == 0 {
+                        insert = start;
+                    }
+                    break;
+                }
+            }
+            AstItem::Slide(s) => {
+                if insert == 0 {
+                    insert = s.span.start;
+                }
+                break;
+            }
+        }
+    }
+    // When `insert` is the end of the last import, it sits just before
+    // that import's terminating newline: step over the blank space so
+    // the new import lands on its own line.
+    let bytes = text.as_bytes();
+    while insert < bytes.len() && (bytes[insert] as char).is_whitespace() {
+        insert += 1;
+    }
+    insert
+}
+
+/// Bounded walk of `root` for `.mcl` / `.mcs` files, skipping the same
+/// directories the workspace index skips (VCS dirs, build output, hidden
+/// directories).
+pub fn walk_modules(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        if visited >= crate::workspace::MAX_FILES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if path.is_dir() {
+                let skip = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with('.') || crate::workspace::SKIP_DIRS.contains(&n))
+                    .unwrap_or(false);
+                if !skip {
+                    stack.push(path);
+                }
+            } else if visited < crate::workspace::MAX_FILES {
+                visited += 1;
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("mcl") || e.eq_ignore_ascii_case("mcs"))
+                    .unwrap_or(false);
+                if ext {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Name a module file the way a Monocurl import spells it: the path relative
+/// to the importing document's directory, with `.` separators
+/// (`lib/foo.mcl` → `lib.foo`).
+pub fn module_name_for_path(importing_file: &Path, module_file: &Path) -> Option<String> {
+    let doc_dir = importing_file.parent()?;
+    let rel = module_file.strip_prefix(doc_dir).ok()?;
+    let stem = rel.with_extension("");
+    let name = stem
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join(".");
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Find a user module exporting `name`, returning the module path used by an
+/// `import` statement. Prefers `candidate_paths` (the workspace index) and
+/// falls back to a bounded walk of the importing document's directory.
+pub fn find_module_exporting(
+    importing_file: &Path,
+    name: &str,
+    candidate_paths: &[PathBuf],
+) -> Option<String> {
+    let mut candidates: Vec<PathBuf> = candidate_paths.to_vec();
+    if candidates.is_empty() {
+        if let Some(dir) = importing_file.parent() {
+            candidates.extend(walk_modules(dir));
+        }
+    }
+    let find_in = |paths: &[PathBuf]| -> Option<String> {
+        paths
+            .iter()
+            .filter(|p| p.as_path() != importing_file)
+            .filter_map(|p| {
+                let exports = module_exports(p)?;
+                if !exports.iter().any(|(n, _)| n == name) {
+                    return None;
+                }
+                module_name_for_path(importing_file, p)
+            })
+            .min()
+    };
+    if let Some(found) = find_in(&candidates) {
+        return Some(found);
+    }
+    if !candidate_paths.is_empty() {
+        if let Some(dir) = importing_file.parent() {
+            return find_in(&walk_modules(dir));
+        }
+    }
+    None
 }
 
 /// The module exporting `name`, for cross-file navigation.
@@ -831,6 +857,57 @@ pub fn export_span(ast: &Ast, name: &str) -> Option<Span> {
         .into_iter()
         .find(|(n, _)| n == name)
         .map(|(_, s)| s)
+}
+
+/// Callable signature `(params, is_operator)` for a top-level `let`/`var`
+/// lambda or operator binding exported by a user module. Reuses the mtime
+/// parsed cache; skips uncached files larger than 512 KB to avoid stalling
+/// diagnostics on generated data modules.
+pub fn module_callable_params(
+    path: &Path,
+    name: &str,
+) -> Option<(Vec<crate::analysis::ParamInfo>, bool)> {
+    const MAX_UNCACHED_PARSE_BYTES: u64 = 512 * 1024;
+    let is_cached = {
+        let modified = file_modified(path)?;
+        parsed_cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.get(path).map(|e| e.modified == modified))
+            .unwrap_or(false)
+    };
+    if !is_cached {
+        let size = std::fs::metadata(path).ok()?.len();
+        if size > MAX_UNCACHED_PARSE_BYTES {
+            return None;
+        }
+    }
+    let module = module_with_source(path)?;
+    for item in &module.ast.items {
+        let (pat, value) = match item {
+            AstItem::Statement(Statement::Let(l)) => (&l.name, &l.value),
+            AstItem::Statement(Statement::Var(v)) => (&v.name, &v.value),
+            _ => continue,
+        };
+        if let Pattern::Identifier { name: binding, .. } = pat {
+            if binding == name {
+                let value = crate::ast::unparen(value);
+                let lambda = crate::ast::value_lambda(value)?;
+                let is_operator = matches!(value, crate::ast::Expression::Operator(_));
+                let params = lambda
+                    .args
+                    .iter()
+                    .map(|a| crate::analysis::ParamInfo {
+                        name: a.name.clone(),
+                        is_reference: a.is_reference,
+                        has_default: a.default.is_some(),
+                    })
+                    .collect();
+                return Some((params, is_operator));
+            }
+        }
+    }
+    None
 }
 
 /// The uses of `name` in a module file, for cross-file references.

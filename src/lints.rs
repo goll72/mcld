@@ -22,6 +22,9 @@ pub fn compute(
 
     // 1. Syntax errors (always on).
     diagnostics.extend(parse::syntax_errors(&doc.rope, &doc.tree));
+    let has_play_placement_syntax_error = diagnostics
+        .iter()
+        .any(|d| d.message.contains("play can only be used"));
 
     // 2. Check for slide sections in library files (.mcl).
     if is_library_file(&doc.path) {
@@ -42,6 +45,29 @@ pub fn compute(
     // go through the document's analysis cache (one analysis
     // per version, shared with the request handlers).
     let mut analysis = doc.analysis_with_modules(stdlib, imports.clone());
+
+    // Unused explicit imports. Check against the explicit import set before
+    // stdlib symbols are auto-imported below (otherwise the auto-import would
+    // mask an unused explicit import).
+    for item in &doc.ast.items {
+        let AstItem::Import(imp) = item else {
+            continue;
+        };
+        let Some(info) = imports.iter().find(|info| info.module == imp.module) else {
+            continue; // unresolved import is reported separately
+        };
+        if !explicit_import_used(info, &analysis) {
+            let mut d = make_diag_code(
+                doc,
+                imp.span,
+                severity_for("mcld/unused-import"),
+                format!("unused import '{}'", imp.module),
+                "mcld/unused-import",
+            );
+            d.tags = Some(vec![async_lsp::lsp_types::DiagnosticTag::UNNECESSARY]);
+            diagnostics.push(d);
+        }
+    }
 
     // Auto-import stdlib modules for stdlib symbols that are referenced
     // without an explicit import (like clangd does for headers).
@@ -67,16 +93,37 @@ pub fn compute(
     if changed {
         analysis = Arc::new(analysis::analyze(&doc.ast, stdlib, &imports));
         // Store it back so subsequent handlers on this version reuse it.
-        doc.set_analysis(imports, Arc::clone(&analysis));
+        doc.set_analysis(imports.clone(), Arc::clone(&analysis));
     }
 
     // Scoped-walk diagnostics (param shadowing, arg ordering, captures)
-    // plus reference-use and ref-alignment checks.
+    // plus reference-use, ref-alignment, and argument validation checks.
     for d in analysis.diagnostics() {
         diagnostics.push(make_diag(doc, d.span, d.message.clone(), d.code));
     }
-    diagnostics.extend(crate::scope_lints::compute(&doc.ast, doc, &analysis));
-    diagnostics.extend(crate::semantic_lints::compute(&doc.ast, doc));
+    diagnostics.extend(crate::scope_lints::compute_with_context(
+        &doc.ast,
+        doc,
+        &analysis,
+        Some(stdlib),
+        Some(&imports),
+    ));
+    diagnostics.extend(crate::semantic_lints::compute(&doc.ast, doc, &analysis));
+
+    // `play` before the first slide (top-level init) is normally rejected by
+    // the parser; keep an AST-level fallback for repaired/recovered trees.
+    if !has_play_placement_syntax_error {
+        for item in &doc.ast.items {
+            if let AstItem::Statement(st @ crate::ast::Statement::Play(_)) = item {
+                diagnostics.push(make_diag(
+                    doc,
+                    st.span(),
+                    "play can only be used inside a slide or anim block".to_string(),
+                    "mcld/play-context",
+                ));
+            }
+        }
+    }
 
     // 2. Unknown identifier (Warning), with a nearest-name suggestion.
     for u in analysis.uses() {
@@ -135,6 +182,21 @@ pub fn compute(
     diagnostics
 }
 
+/// Whether an explicit import contributes at least one used symbol. A use
+/// counts when its name matches an exported symbol and it does not resolve to
+/// a local definition (i.e. the import is what provides it).
+pub(crate) fn explicit_import_used(
+    info: &crate::imports::ImportInfo,
+    analysis: &analysis::Analysis,
+) -> bool {
+    info.symbols.iter().any(|symbol| {
+        analysis
+            .uses()
+            .iter()
+            .any(|u| u.name == *symbol && analysis.resolve_use(u).is_none())
+    })
+}
+
 /// Per-code severity table: one place to look up (and later
 /// configure, e.g. `didChangeConfiguration`) the severity of each lint.
 fn severity_for(code: &str) -> DiagnosticSeverity {
@@ -146,15 +208,23 @@ fn severity_for(code: &str) -> DiagnosticSeverity {
         "mcld/assign-let" => DiagnosticSeverity::ERROR,
         "mcld/ref-syntax" => DiagnosticSeverity::ERROR,
         "mcld/arg-order" => DiagnosticSeverity::ERROR,
+        "mcld/arg-count" => DiagnosticSeverity::ERROR,
+        "mcld/arg-duplicate" => DiagnosticSeverity::ERROR,
         "mcld/unresolved-import" => DiagnosticSeverity::ERROR,
         "mcld/slide-in-library" => DiagnosticSeverity::WARNING,
         "mcld/param-context"
         | "mcld/duplicate-pattern"
         | "mcld/stateful-return"
+        | "mcld/stateful-storage"
+        | "mcld/stateful-placement"
+        | "mcld/stateful-reference"
+        | "mcld/destructuring"
+        | "mcld/parallel-leader"
+        | "mcld/play-context"
         | "mcld/default-lvalue-ref"
         | "mcld/assign-target" => DiagnosticSeverity::ERROR,
-        "mcld/expression-unused" => DiagnosticSeverity::WARNING,
-        "mcld/unused" | "mcld/redundant-parens" => DiagnosticSeverity::HINT,
+        "mcld/expression-unused" | "mcld/unreachable" => DiagnosticSeverity::WARNING,
+        "mcld/unused" | "mcld/unused-import" | "mcld/redundant-parens" => DiagnosticSeverity::HINT,
         _ => DiagnosticSeverity::HINT,
     }
 }

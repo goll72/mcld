@@ -310,3 +310,243 @@ fn expression_unused_quickfix() {
         "{fixed_diags:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Import actions
+// ---------------------------------------------------------------------------
+
+/// `mcld/unknown-name` quickfix adds the missing stdlib import at the top of
+/// the file and stays keyed to the unknown-name diagnostic.
+#[test]
+fn unknown_name_quickfix_adds_stdlib_import() {
+    let src = "let c = Circle(1)\nprint c\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let start = src.find("Circle").unwrap();
+    let diagnostics = [diag(
+        src,
+        "mcld/unknown-name",
+        start,
+        start + "Circle".len(),
+    )];
+    let c = ctx(&diagnostics, start);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let add = actions
+        .iter()
+        .find(|a| a.code == Some("mcld/unknown-name"))
+        .expect("add-import quickfix");
+    assert_eq!(add.title, "add import 'std.mesh'");
+    assert_eq!(add.new_text, "import std.mesh\n");
+    assert_eq!((add.start, add.end), (0, 0));
+    assert_eq!(add.diagnostic, Some(diagnostics[0].clone()));
+    assert!(add.preferred, "the fix is preferred at the unknown name");
+}
+
+/// An `unknown-name` diagnostic for a user-module export gets a quickfix that
+/// inserts `import <module>` for the module found relative to the document.
+#[test]
+fn unknown_name_quickfix_adds_user_module_import() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcld-import-action-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("lib.mcl"), "let helper = |x| x\n").unwrap();
+
+    let src = "let y = helper(1)\nprint y\n";
+    let path = dir.join("main.mcl");
+    let url = Url::from_file_path(&path).unwrap();
+    let doc = Document::new(url, path.clone(), src);
+    let stdlib = StdlibIndex::build();
+    let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
+    let unknown = diagnostics
+        .iter()
+        .find(|d| d.message.contains("unknown name 'helper'"))
+        .cloned()
+        .expect("unknown-name diagnostic for user symbol");
+    let start = src.find("helper").unwrap();
+    let c = ctx(&diagnostics, start);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let add = actions
+        .iter()
+        .find(|a| a.new_text.contains("import lib"))
+        .expect("add user-module import quickfix");
+    assert_eq!(add.title, "add import 'lib'");
+    assert_eq!(add.new_text, "import lib\n");
+    assert_eq!(add.code, Some("mcld/unknown-name"));
+    assert_eq!(add.diagnostic, Some(unknown));
+    assert!(add.preferred);
+
+    // Applying the edit makes the name resolve.
+    let fixed_src = format!("import lib\n{src}");
+    let fixed_path = dir.join("fixed.mcl");
+    let fixed_url = Url::from_file_path(&fixed_path).unwrap();
+    let fixed_doc = Document::new(fixed_url, fixed_path, &fixed_src);
+    let fixed_diags = mcld::lints::compute(&fixed_doc, &stdlib, &None);
+    assert!(
+        !fixed_diags
+            .iter()
+            .any(|d| d.message.contains("unknown name 'helper'")),
+        "{fixed_diags:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `mcld/unused-import` quickfix deletes the whole import line.
+#[test]
+fn unused_import_quickfix_removes_line() {
+    let src = "import std.math\nlet x = 1\nprint x\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let doc = Document::new(url.clone(), path.clone(), src);
+    let stdlib = StdlibIndex::build();
+    let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
+    let unused = diagnostics
+        .iter()
+        .find(|d| {
+            matches!(
+                &d.code,
+                Some(async_lsp::lsp_types::NumberOrString::String(c))
+                    if c == "mcld/unused-import"
+            )
+        })
+        .cloned()
+        .expect("unused-import diagnostic");
+    let c = ctx(&diagnostics, 0);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let remove = actions
+        .iter()
+        .find(|a| a.code == Some("mcld/unused-import"))
+        .expect("remove-unused-import quickfix");
+    assert_eq!(remove.title, "remove unused import 'std.math'");
+    assert_eq!(remove.new_text, "");
+    assert_eq!(remove.start, 0);
+    assert_eq!(remove.end, "import std.math\n".len());
+    assert_eq!(remove.diagnostic, Some(unused));
+    assert!(remove.preferred);
+
+    let fixed_src = &src["import std.math\n".len()..];
+    let fixed_doc = Document::new(url, path, fixed_src);
+    let fixed_diags = mcld::lints::compute(&fixed_doc, &stdlib, &None);
+    assert!(
+        !fixed_diags.iter().any(|d| matches!(&d.code,
+                Some(async_lsp::lsp_types::NumberOrString::String(c))
+                    if c == "mcld/unused-import")),
+        "{fixed_diags:?}"
+    );
+}
+
+/// `source.organizeImports` sorts and de-duplicates the leading import block.
+#[test]
+fn organize_imports_sorts_and_dedupes() {
+    let src = "import std.util\nimport std.color\nimport std.util\nlet x = 1\nprint x\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let cursor = src.find("print").unwrap();
+    let c = ctx(&[], cursor);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let org = actions
+        .iter()
+        .find(|a| a.kind == code_actions::ActionKind::OrganizeImports)
+        .expect("organize imports source action");
+    assert_eq!(org.title, "organize imports");
+    assert_eq!(org.new_text, "import std.color\nimport std.util");
+    assert_eq!(org.start, 0);
+    assert_eq!(
+        org.end,
+        "import std.util\nimport std.color\nimport std.util".len()
+    );
+    assert!(org.diagnostic.is_none());
+
+    let lsp = code_actions::to_lsp_actions(&doc, code_actions::compute(&doc, &stdlib));
+    let lsp_org = lsp
+        .iter()
+        .find_map(|a| match a {
+            async_lsp::lsp_types::CodeActionOrCommand::CodeAction(a)
+                if a.title == "organize imports" =>
+            {
+                Some(a)
+            }
+            _ => None,
+        })
+        .expect("organize imports LSP action");
+    assert_eq!(
+        lsp_org.kind,
+        Some(async_lsp::lsp_types::CodeActionKind::SOURCE_ORGANIZE_IMPORTS)
+    );
+}
+
+/// Organize-imports kind filtering: quickfix-only excludes it; `source` and
+/// `source.organizeImports` include it.
+#[test]
+fn organize_imports_respects_only_filter() {
+    let src = "import std.util\nimport std.color\nlet x = 1\nprint x\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let cursor = src.find("print").unwrap();
+
+    let quickfix = vec![async_lsp::lsp_types::CodeActionKind::QUICKFIX];
+    let c = mcld::code_actions::Context {
+        diagnostics: &[],
+        only: Some(&quickfix),
+        cursor_byte: cursor,
+    };
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    assert!(
+        actions
+            .iter()
+            .all(|a| a.kind != code_actions::ActionKind::OrganizeImports),
+        "quickfix-only request excludes source action"
+    );
+
+    for kind in [
+        async_lsp::lsp_types::CodeActionKind::SOURCE,
+        async_lsp::lsp_types::CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+    ] {
+        let only = vec![kind];
+        let c = mcld::code_actions::Context {
+            diagnostics: &[],
+            only: Some(&only),
+            cursor_byte: cursor,
+        };
+        let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.kind == code_actions::ActionKind::OrganizeImports),
+            "source request includes organize imports"
+        );
+        assert!(
+            actions
+                .iter()
+                .all(|a| a.kind == code_actions::ActionKind::OrganizeImports),
+            "source-only request excludes quickfixes"
+        );
+    }
+}
+
+/// Already-sorted, unique imports need no organize-imports action.
+#[test]
+fn organize_imports_noop_when_sorted() {
+    let src = "import std.color\nimport std.util\nlet x = 1\nprint x\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let c = ctx(&[], 0);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    assert!(
+        actions
+            .iter()
+            .all(|a| a.kind != code_actions::ActionKind::OrganizeImports),
+        "{:?}",
+        actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+    );
+}

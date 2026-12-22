@@ -249,3 +249,22 @@ fn references_and_rename_agree() {
     }
     let _ = (line_of(&doc, "let x"), line_of(&doc, "print x"));
 }
+
+#[test]
+fn rename_preserves_ref_and_stateful_sigils() {
+    let src = "param radius = 1\nmesh c = Circle($radius)\nlet f = |&x| x\nlet g = f(&radius)\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let pos = pos_at_in(&doc, "param radius", "param ".len());
+    let edit = mcld::rename::rename(&stdlib, &doc, pos, "size").expect("edit");
+    let edits = edit.changes.unwrap().remove(&doc.url).unwrap();
+    assert_eq!(edits.len(), 3, "def + $radius + &radius: {edits:?}");
+    // Edit for `$radius`: starts AFTER `$` (col 17, not 16).
+    let stateful_edit = edits.iter().find(|e| e.range.start.line == 1).unwrap();
+    assert_eq!(stateful_edit.range.start.character, 17);
+    assert_eq!(stateful_edit.range.end.character, 23);
+    // Edit for `&radius`: starts AFTER `&` (col 11, not 10).
+    let ref_edit = edits.iter().find(|e| e.range.start.line == 3).unwrap();
+    assert_eq!(ref_edit.range.start.character, 11);
+    assert_eq!(ref_edit.range.end.character, 17);
+}

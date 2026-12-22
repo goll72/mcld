@@ -246,3 +246,125 @@ fn workspace_symbols_cover_indexed_files() {
         "open buffer wins over the index"
     );
 }
+
+#[test]
+fn workspace_references_and_rename_across_importers() {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("mcld-ws-ref-ren-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let lib_path = dir.join("lib.mcl");
+    let a_path = dir.join("a.mcl");
+    let b_path = dir.join("b.mcl");
+    let unrelated_path = dir.join("unrelated.mcl");
+
+    let lib_src = "let helper = |x, y = 1| x + y\nlet local_only = |helper| helper + 1\nlet self_use = helper(2)\n";
+    let a_src = "import lib\nlet res_a = helper(10)\nlet shadow = |helper| helper\n";
+    let b_src = "import lib\nlet res_b = helper(20, 3)\n";
+    let unrelated_src = "let helper = 99\nprint helper\n";
+
+    std::fs::write(&lib_path, lib_src).unwrap();
+    std::fs::write(&a_path, a_src).unwrap();
+    std::fs::write(&b_path, b_src).unwrap();
+    std::fs::write(&unrelated_path, unrelated_src).unwrap();
+
+    let ws = mcld::workspace::WorkspaceIndex::new();
+    ws.set_roots(vec![dir.clone()]);
+    ws.scan();
+
+    let stdlib = StdlibIndex::build();
+    let lib_doc = doc_for_path(&lib_path, lib_src);
+    let a_doc = doc_for_path(&a_path, a_src);
+
+    // References from defining module reach lib.mcl (def + self_use), a.mcl, b.mcl,
+    // excluding shadowed lambda args and unrelated.mcl.
+    let lib_pos = byte_offset_to_position(&lib_doc.rope, lib_src.find("helper =").unwrap());
+    let refs = goto::goto_references_in_workspace(&stdlib, &lib_doc, lib_pos, Some(&ws), &[]);
+    let by_file = |suffix: &str| {
+        refs.iter()
+            .filter(|l| l.uri.path().ends_with(suffix))
+            .count()
+    };
+    assert_eq!(
+        by_file("/lib.mcl"),
+        2,
+        "def + self_use in lib.mcl: {refs:?}"
+    );
+    assert_eq!(
+        by_file("/a.mcl"),
+        1,
+        "only unshadowed use in a.mcl: {refs:?}"
+    );
+    assert_eq!(by_file("/b.mcl"), 1, "use in b.mcl: {refs:?}");
+    assert_eq!(by_file("/unrelated.mcl"), 0, "unrelated skipped: {refs:?}");
+
+    // References from importer a.mcl reach the exact same set.
+    let a_pos = byte_offset_to_position(&a_doc.rope, a_src.find("helper(10)").unwrap());
+    let refs_from_a = goto::goto_references_in_workspace(&stdlib, &a_doc, a_pos, Some(&ws), &[]);
+    assert_eq!(refs_from_a, refs, "references symmetric from importer");
+
+    // Multi-file rename from importer rewrites lib.mcl, a.mcl, and b.mcl.
+    assert!(
+        mcld::rename::prepare_rename_in_workspace(&stdlib, &a_doc, a_pos, Some(&ws), &[]).is_some(),
+        "imported user-module symbol is renameable"
+    );
+    let edit =
+        mcld::rename::rename_in_workspace(&stdlib, &a_doc, a_pos, "renamed_helper", Some(&ws), &[])
+            .expect("multi-file rename edit");
+    let changes = edit.changes.unwrap();
+    let count_for = |suffix: &str| {
+        changes
+            .iter()
+            .find(|(u, _)| u.path().ends_with(suffix))
+            .map(|(_, es)| es.len())
+            .unwrap_or(0)
+    };
+    assert_eq!(count_for("/lib.mcl"), 2);
+    assert_eq!(count_for("/a.mcl"), 1);
+    assert_eq!(count_for("/b.mcl"), 1);
+    assert_eq!(count_for("/unrelated.mcl"), 0);
+
+    // Invalid identifier names rejected.
+    assert!(mcld::rename::validate_new_name("").is_err());
+    assert!(mcld::rename::validate_new_name("123abc").is_err());
+    assert!(mcld::rename::validate_new_name("let").is_err());
+    assert!(mcld::rename::validate_new_name("foo-bar").is_err());
+    assert!(mcld::rename::validate_new_name("valid_name2").is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn argument_validation_for_imported_user_module() {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("mcld-user-arg-check-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let lib_path = dir.join("math_helpers.mcl");
+    let main_path = dir.join("main.mcl");
+    std::fs::write(&lib_path, "let add = |a, b = 1| a + b\n").unwrap();
+    let main_src = "import math_helpers\nprint add()\nprint add(1, 2, 3)\n";
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let doc = doc_for_path(&main_path, main_src);
+    let stdlib = StdlibIndex::build();
+    let diags = lints::compute(&doc, &stdlib, &None);
+    assert!(
+        diags.iter().any(|d| d
+            .message
+            .contains("too few arguments: expected at least 1, got 0")),
+        "{diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d
+            .message
+            .contains("too many arguments: expected at most 2, got 3")),
+        "{diags:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -17,6 +17,7 @@ pub mod goto;
 pub mod highlight;
 pub mod hover;
 pub mod imports;
+pub mod inlay_hints;
 pub mod lints;
 pub mod live;
 pub mod parens;

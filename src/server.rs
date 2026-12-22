@@ -5,11 +5,14 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use async_lsp::lsp_types::{self as lsp_types, notification, request};
-use async_lsp::{ClientSocket, LanguageServer};
+use async_lsp::{ClientSocket, ErrorCode, LanguageServer, ResponseError};
 use futures::future::BoxFuture;
+use serde_json::{json, Value};
 use tokio::sync::{mpsc, RwLock};
 
 use crate::complete::CompletionContext;
@@ -19,6 +22,21 @@ use crate::live;
 use crate::semantic_tokens_legend;
 use crate::state::{Docs, SharedDoc, State};
 use crate::stdlib::StdlibIndex;
+
+/// Commands exposed through `workspace/executeCommand`.
+const LIVE_COMMANDS: &[&str] = &[
+    "mcld.live.documents",
+    "mcld.live.open",
+    "mcld.live.get",
+    "mcld.live.close",
+    "mcld.live.play",
+    "mcld.live.pause",
+    "mcld.live.seek",
+    "mcld.live.capture",
+    "mcld.live.state",
+];
+
+const LIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Cached local lint diagnostics for one open document version.
 struct CachedLocalDiagnostics {
@@ -31,6 +49,7 @@ struct CachedLocalDiagnostics {
 struct LiveDocumentState {
     diagnostics: Option<live::DiagnosticsChanged>,
     transcript: Option<live::TranscriptChanged>,
+    playback: Option<live::Playback>,
 }
 
 /// State shared between request handlers and the live-bridge tasks.
@@ -41,11 +60,15 @@ struct Shared {
     local_diagnostics: Mutex<HashMap<lsp_types::Url, CachedLocalDiagnostics>>,
     /// Last LSP document version seen from the editor (for publish version).
     client_versions: Mutex<HashMap<lsp_types::Url, i32>>,
-    /// App diagnostics/transcript keyed by normalized path.
+    /// App diagnostics/transcript/playback keyed by normalized path.
     live_documents: Mutex<HashMap<PathBuf, LiveDocumentState>>,
+    /// Latest `documents/changed` snapshot from the app.
+    live_documents_list: Mutex<Vec<live::DocumentSummary>>,
     /// Commands to forward to the app; `None` until the bridge is started (or
     /// when it is disabled).
     live_tx: Mutex<Option<mpsc::UnboundedSender<live::BridgeCommand>>>,
+    /// Whether the client opted into dynamic watched-file registration.
+    watch_registration: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -59,6 +82,61 @@ impl Shared {
         if let Some(tx) = lock(&self.live_tx).as_ref() {
             let _ = tx.send(command);
         }
+    }
+
+    /// Forward one request to the Monocurl app and await its response.
+    async fn live_request(&self, method: &str, params: Value) -> Result<Value, ResponseError> {
+        let tx = lock(&self.live_tx).clone().ok_or_else(|| {
+            ResponseError::new(
+                ErrorCode::REQUEST_FAILED,
+                "Monocurl live bridge is disabled or not initialized",
+            )
+        })?;
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        tx.send(live::BridgeCommand::Request {
+            method: method.to_string(),
+            params,
+            respond: response_tx,
+        })
+        .map_err(|_| {
+            ResponseError::new(ErrorCode::REQUEST_FAILED, "Monocurl live bridge is stopped")
+        })?;
+        match tokio::time::timeout(LIVE_REQUEST_TIMEOUT, response_rx).await {
+            Ok(Ok(Ok(result))) => Ok(result),
+            Ok(Ok(Err(error))) => Err(ResponseError::new(
+                ErrorCode::REQUEST_FAILED,
+                format!("Monocurl live request '{method}' failed: {error}"),
+            )),
+            Ok(Err(_)) => Err(ResponseError::new(
+                ErrorCode::REQUEST_FAILED,
+                format!("Monocurl live request '{method}' was cancelled"),
+            )),
+            Err(_) => Err(ResponseError::new(
+                ErrorCode::REQUEST_FAILED,
+                format!("Monocurl live request '{method}' timed out"),
+            )),
+        }
+    }
+
+    /// Cached app document/playback snapshots received via notifications.
+    fn live_state_snapshot(&self) -> Value {
+        let documents = lock(&self.live_documents_list).clone();
+        let map = lock(&self.live_documents);
+        let mut playback: Vec<(String, &live::Playback)> = map
+            .iter()
+            .filter_map(|(path, state)| {
+                state
+                    .playback
+                    .as_ref()
+                    .map(|playback| (path.to_string_lossy().into_owned(), playback))
+            })
+            .collect();
+        playback.sort_by(|a, b| a.0.cmp(&b.0));
+        let playback: Vec<Value> = playback
+            .into_iter()
+            .map(|(path, playback)| json!({ "path": path, "playback": playback }))
+            .collect();
+        json!({ "documents": documents, "playback": playback })
     }
 
     /// Start the background live-bridge task once the LSP session has
@@ -130,7 +208,7 @@ impl Shared {
                 diagnostics.extend(app_diagnostics.iter().map(live_diagnostic_to_lsp));
             }
             if let Some(transcript) = transcript {
-                diagnostics.extend(transcript.iter().filter_map(transcript_to_lsp));
+                diagnostics.extend(transcript.iter().map(transcript_to_lsp));
             }
         }
 
@@ -147,9 +225,23 @@ impl Shared {
     /// Apply an app notification, dropping stale updates whose content hash
     /// does not match the open editor buffer.
     async fn apply_live(&self, note: live::LiveNotification) {
+        match note {
+            live::LiveNotification::Documents(changed) => {
+                *lock(&self.live_documents_list) = changed.documents;
+                return;
+            }
+            live::LiveNotification::Playback(changed) => {
+                let key = live::normalize_path(&changed.path);
+                lock(&self.live_documents).entry(key).or_default().playback =
+                    Some(changed.playback);
+                return;
+            }
+            live::LiveNotification::Diagnostics(_) | live::LiveNotification::Transcript(_) => {}
+        }
         let (path, sync) = match &note {
             live::LiveNotification::Diagnostics(changed) => (&changed.path, &changed.sync),
             live::LiveNotification::Transcript(changed) => (&changed.path, &changed.sync),
+            _ => unreachable!(),
         };
         let key = live::normalize_path(path);
         let candidates: Vec<(lsp_types::Url, SharedDoc)> = self
@@ -195,6 +287,8 @@ impl Shared {
         match note {
             live::LiveNotification::Diagnostics(changed) => entry.diagnostics = Some(changed),
             live::LiveNotification::Transcript(changed) => entry.transcript = Some(changed),
+            live::LiveNotification::Playback(changed) => entry.playback = Some(changed.playback),
+            live::LiveNotification::Documents(_) => {}
         }
     }
 }
@@ -253,10 +347,26 @@ fn live_diagnostic_to_lsp(diagnostic: &live::Diagnostic) -> lsp_types::Diagnosti
     }
 }
 
-fn transcript_to_lsp(entry: &live::TranscriptEntry) -> Option<lsp_types::Diagnostic> {
-    let range = entry.range.as_ref()?;
-    Some(lsp_types::Diagnostic {
-        range: live_range(range),
+fn transcript_to_lsp(entry: &live::TranscriptEntry) -> lsp_types::Diagnostic {
+    // Transcript entries from imported libraries have no source range.
+    // Keep them rather than dropping the output, anchored at the top of the
+    // document so editors still show it in the diagnostics list.
+    let range = entry
+        .range
+        .as_ref()
+        .map(live_range)
+        .unwrap_or_else(|| lsp_types::Range {
+            start: lsp_types::Position {
+                line: 0,
+                character: 0,
+            },
+            end: lsp_types::Position {
+                line: 0,
+                character: 0,
+            },
+        });
+    lsp_types::Diagnostic {
+        range,
         severity: Some(lsp_types::DiagnosticSeverity::INFORMATION),
         code: Some(lsp_types::NumberOrString::String("transcript".into())),
         code_description: None,
@@ -265,7 +375,161 @@ fn transcript_to_lsp(entry: &live::TranscriptEntry) -> Option<lsp_types::Diagnos
         related_information: None,
         tags: None,
         data: None,
-    })
+    }
+}
+
+fn watch_glob(glob: &str) -> lsp_types::FileSystemWatcher {
+    lsp_types::FileSystemWatcher {
+        glob_pattern: lsp_types::GlobPattern::String(glob.to_string()),
+        kind: Some(
+            lsp_types::WatchKind::Create
+                | lsp_types::WatchKind::Change
+                | lsp_types::WatchKind::Delete,
+        ),
+    }
+}
+
+fn file_op_filter() -> lsp_types::FileOperationRegistrationOptions {
+    lsp_types::FileOperationRegistrationOptions {
+        filters: vec![
+            lsp_types::FileOperationFilter {
+                scheme: Some("file".to_string()),
+                pattern: lsp_types::FileOperationPattern {
+                    glob: "**/*.mcl".to_string(),
+                    matches: Some(lsp_types::FileOperationPatternKind::File),
+                    options: None,
+                },
+            },
+            lsp_types::FileOperationFilter {
+                scheme: Some("file".to_string()),
+                pattern: lsp_types::FileOperationPattern {
+                    glob: "**/*.mcs".to_string(),
+                    matches: Some(lsp_types::FileOperationPatternKind::File),
+                    options: None,
+                },
+            },
+        ],
+    }
+}
+
+fn refresh_workspace_paths(
+    state: Arc<RwLock<State>>,
+    docs: Arc<Docs>,
+    server: Arc<Shared>,
+    paths: Vec<PathBuf>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        {
+            let workspace = state.read().await.workspace.clone();
+            let invalidated = paths.clone();
+            let _ = tokio::task::spawn_blocking(move || workspace.invalidate(&invalidated)).await;
+        }
+        // Imported files may have changed, appeared, moved, or disappeared:
+        // forget cached import metadata and re-lint every open document.
+        let st = state.read().await;
+        for (url, shared_doc) in docs.entries() {
+            let mut doc = shared_doc.write().await;
+            doc.invalidate_imports();
+            let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
+            lock(&server.local_diagnostics).insert(
+                url.clone(),
+                CachedLocalDiagnostics {
+                    doc_version: doc.version,
+                    diagnostics,
+                },
+            );
+            drop(doc);
+            server.publish_diagnostics(url).await;
+        }
+    });
+}
+
+fn path_argument(value: &str) -> String {
+    if let Ok(url) = lsp_types::Url::parse(value) {
+        if let Ok(path) = url.to_file_path() {
+            return path.to_string_lossy().into_owned();
+        }
+    }
+    value.to_string()
+}
+
+/// Normalize a single executeCommand argument into live-protocol request
+/// params. A bare string is treated as `{ "path": ... }`; `file://` URIs in
+/// either `path` or `uri` are converted to filesystem paths.
+fn normalize_live_params(value: Value) -> Result<Value, ResponseError> {
+    match value {
+        Value::String(path) => Ok(json!({ "path": path_argument(&path) })),
+        Value::Object(mut map) => {
+            if let Some(path) = map.get("path").and_then(Value::as_str) {
+                let converted = path_argument(path);
+                map.insert("path".to_string(), Value::String(converted));
+            }
+            if let Some(uri) = map.remove("uri") {
+                if !map.contains_key("path") {
+                    let uri = uri.as_str().ok_or_else(|| {
+                        ResponseError::new(
+                            ErrorCode::INVALID_PARAMS,
+                            "'uri' argument must be a string",
+                        )
+                    })?;
+                    map.insert("path".to_string(), Value::String(path_argument(uri)));
+                }
+            }
+            Ok(Value::Object(map))
+        }
+        _ => Err(ResponseError::new(
+            ErrorCode::INVALID_PARAMS,
+            "command argument must be a path string or JSON object",
+        )),
+    }
+}
+
+async fn run_live_command(
+    shared: &Shared,
+    command: &str,
+    arguments: &[Value],
+) -> Result<Value, ResponseError> {
+    if command == "mcld.live.state" {
+        return Ok(shared.live_state_snapshot());
+    }
+    let method = match command {
+        "mcld.live.documents" => "documents/list",
+        "mcld.live.open" => "document/open",
+        "mcld.live.get" => "document/get",
+        "mcld.live.close" => "document/close",
+        "mcld.live.play" => "playback/play",
+        "mcld.live.pause" => "playback/pause",
+        "mcld.live.seek" => "playback/seek",
+        "mcld.live.capture" => "viewport/capture",
+        _ => {
+            return Err(ResponseError::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("unknown command '{command}'"),
+            ));
+        }
+    };
+    let params = match arguments {
+        [] => json!({}),
+        [single] => normalize_live_params(single.clone())?,
+        _ => {
+            return Err(ResponseError::new(
+                ErrorCode::INVALID_PARAMS,
+                format!(
+                    "command '{command}' takes at most one argument (a path string or params object)"
+                ),
+            ));
+        }
+    };
+    if command != "mcld.live.documents" && params.get("path").and_then(Value::as_str).is_none() {
+        return Err(ResponseError::new(
+            ErrorCode::INVALID_PARAMS,
+            format!("command '{command}' requires a 'path' argument"),
+        ));
+    }
+    shared.live_request(method, params).await
 }
 
 pub struct Backend {
@@ -318,7 +582,9 @@ impl Backend {
             local_diagnostics: Mutex::new(HashMap::new()),
             client_versions: Mutex::new(HashMap::new()),
             live_documents: Mutex::new(HashMap::new()),
+            live_documents_list: Mutex::new(Vec::new()),
             live_tx: Mutex::new(None),
+            watch_registration: AtomicBool::new(false),
         });
         Self {
             state,
@@ -341,6 +607,16 @@ impl LanguageServer for Backend {
         params: lsp_types::InitializeParams,
     ) -> BoxFuture<'static, Result<lsp_types::InitializeResult, Self::Error>> {
         let state = self.state.clone();
+        let dynamic_watch_registration = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+            .and_then(|watched| watched.dynamic_registration)
+            .unwrap_or(false);
+        self.shared
+            .watch_registration
+            .store(dynamic_watch_registration, Ordering::Relaxed);
         Box::pin(async move {
             let mut st = state.write().await;
             let mut roots: Vec<std::path::PathBuf> = Vec::new();
@@ -382,7 +658,10 @@ impl LanguageServer for Backend {
                     references_provider: Some(lsp_types::OneOf::Left(true)),
                     code_action_provider: Some(lsp_types::CodeActionProviderCapability::Options(
                         lsp_types::CodeActionOptions {
-                            code_action_kinds: Some(vec![lsp_types::CodeActionKind::QUICKFIX]),
+                            code_action_kinds: Some(vec![
+                                lsp_types::CodeActionKind::QUICKFIX,
+                                lsp_types::CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+                            ]),
                             ..Default::default()
                         },
                     )),
@@ -404,7 +683,11 @@ impl LanguageServer for Backend {
                         retrigger_characters: Some(vec![")".into()]),
                         work_done_progress_options: Default::default(),
                     }),
-                    rename_provider: Some(lsp_types::OneOf::Left(true)),
+                    rename_provider: Some(lsp_types::OneOf::Right(lsp_types::RenameOptions {
+                        prepare_provider: Some(true),
+                        work_done_progress_options: Default::default(),
+                    })),
+                    inlay_hint_provider: Some(lsp_types::OneOf::Left(true)),
                     document_highlight_provider: Some(lsp_types::OneOf::Left(true)),
                     folding_range_provider: Some(
                         lsp_types::FoldingRangeProviderCapability::Simple(true),
@@ -412,6 +695,21 @@ impl LanguageServer for Backend {
                     selection_range_provider: Some(
                         lsp_types::SelectionRangeProviderCapability::Simple(true),
                     ),
+                    execute_command_provider: Some(lsp_types::ExecuteCommandOptions {
+                        commands: LIVE_COMMANDS.iter().map(|c| c.to_string()).collect(),
+                        work_done_progress_options: Default::default(),
+                    }),
+                    workspace: Some(lsp_types::WorkspaceServerCapabilities {
+                        file_operations: Some(
+                            lsp_types::WorkspaceFileOperationsServerCapabilities {
+                                did_create: Some(file_op_filter()),
+                                did_rename: Some(file_op_filter()),
+                                did_delete: Some(file_op_filter()),
+                                ..Default::default()
+                            },
+                        ),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 server_info: Some(lsp_types::ServerInfo {
@@ -425,6 +723,30 @@ impl LanguageServer for Backend {
     fn initialized(&mut self, _params: lsp_types::InitializedParams) -> Self::NotifyResult {
         // Connect to a running Monocurl app (if any) in the background.
         self.shared.start_live();
+        // Ask the client to watch Monocurl source files when it supports
+        // dynamic registration, so edits to imported modules on disk refresh
+        // the workspace index and open-document diagnostics.
+        if self.shared.watch_registration.load(Ordering::Relaxed) {
+            let client = self.client.clone();
+            tokio::spawn(async move {
+                let options = lsp_types::DidChangeWatchedFilesRegistrationOptions {
+                    watchers: vec![watch_glob("**/*.mcl"), watch_glob("**/*.mcs")],
+                };
+                let params = lsp_types::RegistrationParams {
+                    registrations: vec![lsp_types::Registration {
+                        id: "mcld-watched-files".to_string(),
+                        method: "workspace/didChangeWatchedFiles".to_string(),
+                        register_options: Some(serde_json::to_value(options).unwrap()),
+                    }],
+                };
+                if let Err(error) = client.request::<request::RegisterCapability>(params).await {
+                    tracing::debug!(
+                        %error,
+                        "client refused watched-file registration"
+                    );
+                }
+            });
+        }
         // Background path-only workspace scan: never blocks the initialize
         // handshake, never holds the state lock while walking, and does not
         // parse file contents until workspace symbols ask for them.
@@ -444,18 +766,72 @@ impl LanguageServer for Backend {
         &mut self,
         params: lsp_types::DidChangeWatchedFilesParams,
     ) -> Self::NotifyResult {
-        let state = self.state.clone();
-        tokio::spawn(async move {
-            let paths: Vec<std::path::PathBuf> = params
-                .changes
-                .iter()
-                .filter_map(|c| c.uri.to_file_path().ok())
-                .collect();
-            if !paths.is_empty() {
-                let workspace = state.read().await.workspace.clone();
-                let _ = tokio::task::spawn_blocking(move || workspace.invalidate(&paths)).await;
+        let paths: Vec<PathBuf> = params
+            .changes
+            .iter()
+            .filter_map(|c| c.uri.to_file_path().ok())
+            .collect();
+        refresh_workspace_paths(
+            self.state.clone(),
+            self.docs.clone(),
+            self.shared.clone(),
+            paths,
+        );
+        ControlFlow::Continue(())
+    }
+
+    fn did_create_files(&mut self, params: lsp_types::CreateFilesParams) -> Self::NotifyResult {
+        let paths: Vec<PathBuf> = params
+            .files
+            .iter()
+            .filter_map(|f| lsp_types::Url::parse(&f.uri).ok()?.to_file_path().ok())
+            .collect();
+        refresh_workspace_paths(
+            self.state.clone(),
+            self.docs.clone(),
+            self.shared.clone(),
+            paths,
+        );
+        ControlFlow::Continue(())
+    }
+
+    fn did_rename_files(&mut self, params: lsp_types::RenameFilesParams) -> Self::NotifyResult {
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(params.files.len() * 2);
+        for f in &params.files {
+            if let Some(old_path) = lsp_types::Url::parse(&f.old_uri)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+            {
+                paths.push(old_path);
             }
-        });
+            if let Some(new_path) = lsp_types::Url::parse(&f.new_uri)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+            {
+                paths.push(new_path);
+            }
+        }
+        refresh_workspace_paths(
+            self.state.clone(),
+            self.docs.clone(),
+            self.shared.clone(),
+            paths,
+        );
+        ControlFlow::Continue(())
+    }
+
+    fn did_delete_files(&mut self, params: lsp_types::DeleteFilesParams) -> Self::NotifyResult {
+        let paths: Vec<PathBuf> = params
+            .files
+            .iter()
+            .filter_map(|f| lsp_types::Url::parse(&f.uri).ok()?.to_file_path().ok())
+            .collect();
+        refresh_workspace_paths(
+            self.state.clone(),
+            self.docs.clone(),
+            self.shared.clone(),
+            paths,
+        );
         ControlFlow::Continue(())
     }
 
@@ -788,13 +1164,28 @@ impl LanguageServer for Backend {
         let state = self.state.clone();
         let docs = self.docs.clone();
         let pos_params = params.text_document_position;
+        let uri = pos_params.text_document.uri;
+        let position = pos_params.position;
         Box::pin(async move {
             let st = state.read().await;
-            let Some(shared) = docs.get(&pos_params.text_document.uri) else {
+            let open = docs.entries();
+            let mut locked: Vec<(lsp_types::Url, tokio::sync::RwLockReadGuard<'_, Document>)> =
+                Vec::with_capacity(open.len());
+            for (u, shared) in &open {
+                locked.push((u.clone(), shared.read().await));
+            }
+            let Some((_, doc)) = locked.iter().find(|(u, _)| u == &uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
-            let locs = crate::goto::goto_references(&st.stdlib, &doc, pos_params.position);
+            let borrowed: Vec<(&lsp_types::Url, &Document)> =
+                locked.iter().map(|(u, d)| (u, &**d)).collect();
+            let locs = crate::goto::goto_references_in_workspace(
+                &st.stdlib,
+                doc,
+                position,
+                Some(&st.workspace),
+                &borrowed,
+            );
             Ok(Some(locs))
         })
     }
@@ -823,7 +1214,13 @@ impl LanguageServer for Backend {
                 only: context.only.as_deref(),
                 cursor_byte,
             };
-            let actions = crate::code_actions::compute_with(&doc, &st.stdlib, Some(&ctx));
+            let workspace_paths = st.workspace.paths();
+            let actions = crate::code_actions::compute_with_roots(
+                &doc,
+                &st.stdlib,
+                Some(&ctx),
+                &workspace_paths,
+            );
             let result = crate::code_actions::to_lsp_actions(&doc, actions);
             Ok(Some(result))
         })
@@ -969,6 +1366,25 @@ impl LanguageServer for Backend {
         })
     }
 
+    fn inlay_hint(
+        &mut self,
+        params: lsp_types::InlayHintParams,
+    ) -> BoxFuture<'static, Result<Option<Vec<lsp_types::InlayHint>>, Self::Error>> {
+        let state = self.state.clone();
+        let docs = self.docs.clone();
+        let uri = params.text_document.uri;
+        let range = params.range;
+        Box::pin(async move {
+            let st = state.read().await;
+            let Some(shared) = docs.get(&uri) else {
+                return Ok(None);
+            };
+            let doc = shared.read().await;
+            let hints = crate::inlay_hints::inlay_hints(&st.stdlib, &doc, range);
+            Ok(Some(hints))
+        })
+    }
+
     fn rename(
         &mut self,
         params: lsp_types::RenameParams,
@@ -979,12 +1395,29 @@ impl LanguageServer for Backend {
         let position = params.text_document_position.position;
         let new_name = params.new_name;
         Box::pin(async move {
+            if let Err(msg) = crate::rename::validate_new_name(&new_name) {
+                return Err(ResponseError::new(ErrorCode::INVALID_PARAMS, msg));
+            }
             let st = state.read().await;
-            let Some(shared) = docs.get(&uri) else {
+            let open = docs.entries();
+            let mut locked: Vec<(lsp_types::Url, tokio::sync::RwLockReadGuard<'_, Document>)> =
+                Vec::with_capacity(open.len());
+            for (u, shared) in &open {
+                locked.push((u.clone(), shared.read().await));
+            }
+            let Some((_, doc)) = locked.iter().find(|(u, _)| u == &uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
-            Ok(crate::rename::rename(&st.stdlib, &doc, position, &new_name))
+            let borrowed: Vec<(&lsp_types::Url, &Document)> =
+                locked.iter().map(|(u, d)| (u, &**d)).collect();
+            Ok(crate::rename::rename_in_workspace(
+                &st.stdlib,
+                doc,
+                position,
+                &new_name,
+                Some(&st.workspace),
+                &borrowed,
+            ))
         })
     }
 
@@ -998,12 +1431,25 @@ impl LanguageServer for Backend {
         let position = params.position;
         Box::pin(async move {
             let st = state.read().await;
-            let Some(shared) = docs.get(&uri) else {
+            let open = docs.entries();
+            let mut locked: Vec<(lsp_types::Url, tokio::sync::RwLockReadGuard<'_, Document>)> =
+                Vec::with_capacity(open.len());
+            for (u, shared) in &open {
+                locked.push((u.clone(), shared.read().await));
+            }
+            let Some((_, doc)) = locked.iter().find(|(u, _)| u == &uri) else {
                 return Ok(None);
             };
-            let doc = shared.read().await;
-            Ok(crate::rename::prepare_rename(&st.stdlib, &doc, position)
-                .map(|range| lsp_types::PrepareRenameResponse::Range(range)))
+            let borrowed: Vec<(&lsp_types::Url, &Document)> =
+                locked.iter().map(|(u, d)| (u, &**d)).collect();
+            Ok(crate::rename::prepare_rename_in_workspace(
+                &st.stdlib,
+                doc,
+                position,
+                Some(&st.workspace),
+                &borrowed,
+            )
+            .map(lsp_types::PrepareRenameResponse::Range))
         })
     }
 
@@ -1058,6 +1504,19 @@ impl LanguageServer for Backend {
             Ok(Some(crate::selection_range::selection_ranges(
                 &doc, &positions,
             )))
+        })
+    }
+
+    fn execute_command(
+        &mut self,
+        params: lsp_types::ExecuteCommandParams,
+    ) -> BoxFuture<'static, Result<Option<Value>, Self::Error>> {
+        let shared = self.shared.clone();
+        let command = params.command;
+        let arguments = params.arguments;
+        Box::pin(async move {
+            let result = run_live_command(&shared, &command, &arguments).await?;
+            Ok(Some(result))
         })
     }
 }

@@ -206,6 +206,18 @@ impl Document {
         self.analysis_cache.store(Arc::new(next));
     }
 
+    /// Forget resolved imports and cached analyses after an imported file
+    /// changed on disk, then force the next lint pass to rebuild. Bumps the
+    /// internal document version so cached diagnostics are not reused; the
+    /// editor-visible text and client document version are unchanged.
+    pub fn invalidate_imports(&mut self) {
+        self.version += 1;
+        if let Ok(mut cache) = self.imports_cache.lock() {
+            *cache = None;
+        }
+        self.analysis_cache.store(Arc::new(Vec::new()));
+    }
+
     /// Apply one LSP change event (range + replacement text) to the rope
     /// and record its `InputEdit` + delta for the next `reparse`.
     /// Ranges are interpreted against the document *as of this call*
