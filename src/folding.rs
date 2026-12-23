@@ -92,10 +92,12 @@ pub fn folding_ranges(doc: &Document) -> Vec<FoldingRange> {
     out
 }
 
+/// A comment run continues only across a single line break. A blank or
+/// whitespace-only line starts a new run instead of being folded with it.
 fn only_whitespace_between(source: &str, from: usize, to: usize) -> bool {
-    source
-        .get(from..to)
-        .is_some_and(|s| s.bytes().all(|b| b.is_ascii_whitespace()))
+    source.get(from..to).is_some_and(|s| {
+        s.bytes().all(|b| b.is_ascii_whitespace()) && s.bytes().filter(|&b| b == b'\n').count() <= 1
+    })
 }
 
 fn push(

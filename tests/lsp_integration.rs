@@ -8,48 +8,37 @@ use async_lsp::lsp_types::{
     Hover, HoverContents, InitializeParams, InitializedParams, TextDocumentItem, Url,
 };
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
-/// One framed JSON-RPC message read from a child's stdout.
-async fn read_message(stdout: &mut tokio::process::ChildStdout) -> Value {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        if let Some(msg) = try_parse(&buf) {
-            return msg;
-        }
-        let n = stdout.read(&mut chunk).await.expect("read from server");
-        if n == 0 {
-            panic!(
-                "server closed stdout; buffered: {:?}",
-                String::from_utf8_lossy(&buf)
-            );
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-}
+type TestStdout = tokio::io::BufReader<tokio::process::ChildStdout>;
 
-fn try_parse(buf: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(buf).to_string();
-    let header_end = text.find("\r\n\r\n").or_else(|| text.find("\n\n"))?;
-    let header = text[..header_end].to_ascii_lowercase();
-    let len: usize = header
-        .lines()
-        .find_map(|l| l.strip_prefix("content-length:"))
-        .map(|v| v.trim().parse().ok())
-        .flatten()?;
-    let body_start = header_end
-        + if text[header_end..].starts_with("\r\n\r\n") {
-            4
-        } else {
-            2
-        };
-    if buf.len() < body_start + len {
-        return None;
+/// One framed JSON-RPC message read from a child's stdout.
+///
+/// `BufReader` is important here: a single OS read may contain several LSP
+/// frames. Reading into a local byte vector and returning the first frame
+/// would discard the others, making the next request wait forever.
+async fn read_message<R>(stdout: &mut tokio::io::BufReader<R>) -> Value
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut content_length = None;
+    loop {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).await.expect("read LSP header");
+        assert!(n > 0, "server closed stdout while reading LSP headers");
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("content-length:") {
+            content_length = Some(value.trim().parse::<usize>().expect("Content-Length value"));
+        }
     }
-    let body = String::from_utf8_lossy(&buf[body_start..body_start + len]).to_string();
-    serde_json::from_str(&body).ok()
+    let len = content_length.expect("Content-Length header");
+    let mut body = vec![0; len];
+    stdout.read_exact(&mut body).await.expect("read LSP body");
+    serde_json::from_slice(&body).expect("valid JSON-RPC frame")
 }
 
 async fn write_message(stdin: &mut tokio::process::ChildStdin, msg: Value) {
@@ -62,7 +51,7 @@ async fn write_message(stdin: &mut tokio::process::ChildStdin, msg: Value) {
 /// Send a request and collect messages until its response arrives.
 async fn request(
     stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut tokio::process::ChildStdout,
+    stdout: &mut TestStdout,
     id: i64,
     method: &str,
     params: Value,
@@ -88,7 +77,27 @@ async fn notify(stdin: &mut tokio::process::ChildStdin, method: &str, params: Va
     .await;
 }
 
-async fn wait_for_diagnostics(stdout: &mut tokio::process::ChildStdout, uri: &Url) -> Value {
+#[tokio::test]
+async fn read_message_preserves_coalesced_frames() {
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let first = json!({"jsonrpc": "2.0", "id": 1, "result": null});
+    let second =
+        json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {}});
+    let mut framed = Vec::new();
+    for message in [&first, &second] {
+        let body = serde_json::to_vec(message).unwrap();
+        framed.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        framed.extend_from_slice(&body);
+    }
+    writer.write_all(&framed).await.unwrap();
+    drop(writer);
+
+    let mut reader = tokio::io::BufReader::new(reader);
+    assert_eq!(read_message(&mut reader).await, first);
+    assert_eq!(read_message(&mut reader).await, second);
+}
+
+async fn wait_for_diagnostics(stdout: &mut TestStdout, uri: &Url) -> Value {
     for _ in 0..100 {
         let msg = read_message(stdout).await;
         if msg["method"] == "textDocument/publishDiagnostics"
@@ -100,11 +109,7 @@ async fn wait_for_diagnostics(stdout: &mut tokio::process::ChildStdout, uri: &Ur
     panic!("no publishDiagnostics for {uri}");
 }
 
-fn spawn_mcld() -> (
-    Child,
-    tokio::process::ChildStdin,
-    tokio::process::ChildStdout,
-) {
+fn spawn_mcld() -> (Child, tokio::process::ChildStdin, TestStdout) {
     let exe = env!("CARGO_BIN_EXE_mcld");
     let mut child = Command::new(exe)
         .stdin(std::process::Stdio::piped())
@@ -119,7 +124,7 @@ fn spawn_mcld() -> (
         .spawn()
         .expect("spawn mcld");
     let stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
+    let stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
     (child, stdin, stdout)
 }
 
@@ -726,7 +731,7 @@ async fn registers_watched_file_globs_when_dynamic_registration_is_supported() {
 }
 
 async fn wait_for_diagnostics_matching(
-    stdout: &mut tokio::process::ChildStdout,
+    stdout: &mut TestStdout,
     uri: &Url,
     found: impl Fn(&[Value]) -> bool,
 ) -> Value {
@@ -1288,4 +1293,99 @@ async fn document_links_and_completion_resolve_over_lsp() {
     let _ = request(&mut stdin, &mut stdout, 7, "shutdown", json!(null)).await;
     notify(&mut stdin, "exit", json!(null)).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn formatting_capabilities_and_requests() {
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let init = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        serde_json::to_value(InitializeParams {
+            capabilities: ClientCapabilities::default(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .await;
+    let capabilities = &init["result"]["capabilities"];
+    assert_eq!(capabilities["documentFormattingProvider"], true);
+    assert_eq!(capabilities["documentRangeFormattingProvider"], true);
+    assert_eq!(
+        capabilities["documentOnTypeFormattingProvider"]["firstTriggerCharacter"],
+        "}"
+    );
+    notify(
+        &mut stdin,
+        "initialized",
+        serde_json::to_value(InitializedParams {}).unwrap(),
+    )
+    .await;
+
+    let uri = Url::parse("file:///tmp/mcld-formatting-integration.mcl").unwrap();
+    let text = "let   x=1\nprint   x\n";
+    notify(
+        &mut stdin,
+        "textDocument/didOpen",
+        serde_json::to_value(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: uri.clone(),
+                language_id: "monocurl".into(),
+                version: 1,
+                text: text.into(),
+            },
+        })
+        .unwrap(),
+    )
+    .await;
+    let options = json!({"tabSize": 4, "insertSpaces": true});
+    let full = request(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "textDocument/formatting",
+        json!({"textDocument": {"uri": uri}, "options": options}),
+    )
+    .await;
+    let full_edits = full["result"].as_array().expect("full formatting edits");
+    assert_eq!(full_edits.len(), 1, "{full_edits:?}");
+    assert_eq!(full_edits[0]["newText"], "let x = 1\nprint x\n");
+
+    let range = request(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "textDocument/rangeFormatting",
+        json!({
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 9}},
+            "options": options,
+        }),
+    )
+    .await;
+    let range_edits = range["result"].as_array().expect("range formatting edits");
+    assert!(!range_edits.is_empty(), "{range_edits:?}");
+    assert!(range_edits
+        .iter()
+        .all(|edit| edit["range"]["start"]["line"] == 0));
+
+    let on_type = request(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "textDocument/onTypeFormatting",
+        json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": 0, "character": 0},
+            "ch": "}",
+            "options": options,
+        }),
+    )
+    .await;
+    assert_eq!(on_type["result"][0]["newText"], "let x = 1\nprint x\n");
+
+    let _ = request(&mut stdin, &mut stdout, 5, "shutdown", json!(null)).await;
+    notify(&mut stdin, "exit", json!(null)).await;
 }

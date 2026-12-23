@@ -115,6 +115,20 @@ pub fn redundant_parens(ast: &Ast) -> Vec<RedundantParen> {
     out
 }
 
+/// Source-aware variant used by diagnostics and quick fixes. Parentheses
+/// which span physical lines are intentional layout delimiters, not redundant
+/// grouping parentheses, even when their contents would otherwise be removable.
+pub fn redundant_parens_with_source(ast: &Ast, source: &str) -> Vec<RedundantParen> {
+    redundant_parens(ast)
+        .into_iter()
+        .filter(|paren| {
+            source
+                .get(paren.span.start..paren.span.end)
+                .is_some_and(|text| !text.contains(['\n', '\r']))
+        })
+        .collect()
+}
+
 fn walk_stmt(st: &Statement, out: &mut Vec<RedundantParen>) {
     match st {
         Statement::Expression(e) => walk_expr(e, Ctx::Free, out),

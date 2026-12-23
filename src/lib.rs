@@ -14,6 +14,7 @@ pub mod document;
 pub mod document_links;
 pub mod document_symbols;
 pub mod folding;
+pub mod formatting;
 pub mod goto;
 pub mod highlight;
 pub mod hover;

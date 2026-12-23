@@ -190,6 +190,35 @@ fn folding_ranges_doc_comment_block() {
     );
 }
 
+#[test]
+fn folding_ranges_split_comment_blocks_at_blank_lines() {
+    use async_lsp::lsp_types::FoldingRangeKind;
+
+    let src = concat!(
+        "# one\n",
+        "# two\n",
+        "\n",
+        "# three\n",
+        "# four\n",
+        " \t\n",
+        "# five\n",
+        "# six\n",
+        "## seven\n",
+        "\n",
+        "## eight\n",
+        "## nine\n",
+    );
+    let doc = doc_for(src);
+    let ranges = mcld::folding::folding_ranges(&doc);
+    let comment_lines: Vec<(u32, u32)> = ranges
+        .iter()
+        .filter(|r| r.kind == Some(FoldingRangeKind::Comment))
+        .map(|r| (r.start_line, r.end_line))
+        .collect();
+
+    assert_eq!(comment_lines, vec![(0, 1), (3, 4), (6, 7), (10, 11)]);
+}
+
 // ---------------------------------------------------------------------------
 // selection range
 // ---------------------------------------------------------------------------

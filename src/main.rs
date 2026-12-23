@@ -1,5 +1,6 @@
 //! CLI + tokio main + async-lsp `MainLoop` bootstrap.
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use async_lsp::concurrency::ConcurrencyLayer;
@@ -27,6 +28,14 @@ enum Command {
         #[arg(value_name = "FILE")]
         file: PathBuf,
     },
+    /// Format Monocurl source files.
+    Fmt {
+        /// Rewrite files instead of printing the formatted source.
+        #[arg(short = 'i', long = "in-place")]
+        in_place: bool,
+        #[arg(value_name = "FILE", required = true)]
+        files: Vec<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -41,7 +50,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
+        Some(Command::Fmt { in_place, files }) => {
+            if let Err(msg) = run_fmt(&files, in_place) {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        }
         None => run_server().await?,
+    }
+    Ok(())
+}
+
+fn run_fmt(files: &[PathBuf], in_place: bool) -> Result<(), String> {
+    let mut formatted_files = Vec::new();
+    let mut errors = Vec::new();
+    for file in files {
+        let source = match std::fs::read_to_string(file) {
+            Ok(source) => source,
+            Err(error) => {
+                errors.push(format!("cannot read '{}': {error}", file.display()));
+                continue;
+            }
+        };
+        match mcld::formatting::format(&source) {
+            Ok(formatted) => formatted_files.push((file, source, formatted)),
+            Err(error) => {
+                errors.push(format!("cannot format '{}': {error}", file.display()));
+            }
+        }
+    }
+    // Preflight every input before changing anything. A single invalid file
+    // must not result in a partially formatted multi-file invocation.
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+
+    if in_place {
+        for (file, source, formatted) in formatted_files {
+            if formatted != source {
+                std::fs::write(file, formatted)
+                    .map_err(|error| format!("cannot write '{}': {error}", file.display()))?;
+            }
+        }
+    } else {
+        let mut stdout = std::io::stdout().lock();
+        for (_, _, formatted) in formatted_files {
+            stdout
+                .write_all(formatted.as_bytes())
+                .map_err(|error| format!("cannot write formatted output: {error}"))?;
+        }
+        stdout
+            .flush()
+            .map_err(|error| format!("cannot write formatted output: {error}"))?;
     }
     Ok(())
 }

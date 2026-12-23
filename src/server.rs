@@ -646,6 +646,51 @@ fn semantic_tokens_for<'a>(st: &'a State, doc: &'a Document) -> Vec<lsp_types::S
     crate::semantic_tokens::build_semantic_tokens(&doc.ast, &text, &st.stdlib, &analysis, &syntax)
 }
 
+fn full_document_range(doc: &Document) -> lsp_types::Range {
+    crate::positions::byte_range_to_lsp(&doc.rope, 0..doc.rope.len_bytes())
+}
+
+fn formatting_edits(
+    doc: &Document,
+    formatted: String,
+    requested_range: Option<lsp_types::Range>,
+) -> Vec<lsp_types::TextEdit> {
+    let original = doc.text();
+    if requested_range.is_none() {
+        if original == formatted {
+            return Vec::new();
+        }
+        return vec![lsp_types::TextEdit {
+            range: full_document_range(doc),
+            new_text: formatted,
+        }];
+    }
+    let requested = requested_range
+        .map(|range| {
+            let last_line = doc.rope.len_lines().saturating_sub(1);
+            let start_line = (range.start.line as usize).min(last_line);
+            let end_line = (range.end.line as usize).min(last_line);
+            let start = doc.rope.line_to_byte(start_line);
+            let end = if range.end.character == 0 {
+                doc.rope.line_to_byte(end_line)
+            } else if end_line + 1 < doc.rope.len_lines() {
+                doc.rope.line_to_byte(end_line + 1)
+            } else {
+                doc.rope.len_bytes()
+            };
+            start..end.max(start)
+        })
+        .expect("range formatting requires a range");
+    crate::formatting::diff_source(&original, &formatted)
+        .into_iter()
+        .filter(|edit| edit.range.start >= requested.start && edit.range.end <= requested.end)
+        .map(|edit| lsp_types::TextEdit {
+            range: crate::positions::byte_range_to_lsp(&doc.rope, edit.range),
+            new_text: edit.new_text,
+        })
+        .collect()
+}
+
 /// Deterministic `resultId` for pull diagnostics based on document version
 /// and the serialized diagnostics payload.
 fn diagnostics_result_id(doc_version: i32, diagnostics: &[lsp_types::Diagnostic]) -> String {
@@ -781,6 +826,14 @@ impl LanguageServer for Backend {
                         resolve_provider: Some(false),
                         work_done_progress_options: Default::default(),
                     }),
+                    document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+                    document_range_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+                    document_on_type_formatting_provider: Some(
+                        lsp_types::DocumentOnTypeFormattingOptions {
+                            first_trigger_character: "}".to_string(),
+                            more_trigger_character: Some(vec![";".to_string()]),
+                        },
+                    ),
                     references_provider: Some(lsp_types::OneOf::Left(true)),
                     code_action_provider: Some(lsp_types::CodeActionProviderCapability::Options(
                         lsp_types::CodeActionOptions {
@@ -1284,6 +1337,70 @@ impl LanguageServer for Backend {
             };
             let doc = shared.read();
             Ok(Some(crate::document_links::document_links(&st, &doc)))
+        })
+    }
+
+    fn formatting(
+        &mut self,
+        params: lsp_types::DocumentFormattingParams,
+    ) -> BoxFuture<'static, Result<Option<Vec<lsp_types::TextEdit>>, Self::Error>> {
+        let docs = self.docs.clone();
+        let uri = params.text_document.uri;
+        let options = params.options;
+        Box::pin(async move {
+            let Some(shared) = docs.get(&uri) else {
+                return Ok(None);
+            };
+            let doc = shared.read();
+            let options = crate::formatting::FormatOptions::from_lsp(&options);
+            let source = doc.text();
+            let Ok(formatted) = crate::formatting::format_with_options(&source, &options) else {
+                return Ok(Some(Vec::new()));
+            };
+            Ok(Some(formatting_edits(&doc, formatted, None)))
+        })
+    }
+
+    fn range_formatting(
+        &mut self,
+        params: lsp_types::DocumentRangeFormattingParams,
+    ) -> BoxFuture<'static, Result<Option<Vec<lsp_types::TextEdit>>, Self::Error>> {
+        let docs = self.docs.clone();
+        let uri = params.text_document.uri;
+        let range = params.range;
+        let options = params.options;
+        Box::pin(async move {
+            let Some(shared) = docs.get(&uri) else {
+                return Ok(None);
+            };
+            let doc = shared.read();
+            let options = crate::formatting::FormatOptions::from_lsp(&options);
+            let source = doc.text();
+            let Ok(formatted) = crate::formatting::format_with_options(&source, &options) else {
+                return Ok(Some(Vec::new()));
+            };
+            Ok(Some(formatting_edits(&doc, formatted, Some(range))))
+        })
+    }
+
+    fn on_type_formatting(
+        &mut self,
+        params: lsp_types::DocumentOnTypeFormattingParams,
+    ) -> BoxFuture<'static, Result<Option<Vec<lsp_types::TextEdit>>, Self::Error>> {
+        let docs = self.docs.clone();
+        let uri = params.text_document_position.text_document.uri;
+        let options = params.options;
+        Box::pin(async move {
+            let Some(shared) = docs.get(&uri) else {
+                return Ok(None);
+            };
+            let doc = shared.read();
+            let options = crate::formatting::FormatOptions::from_lsp(&options);
+            let source = doc.text();
+            let Ok(formatted) = crate::formatting::format_with_options(&source, &options) else {
+                return Ok(Some(Vec::new()));
+            };
+            Ok(Some(formatting_edits(&doc, formatted, None)))
         })
     }
 

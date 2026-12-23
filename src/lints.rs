@@ -40,6 +40,9 @@ pub fn compute_with_workspace(
 
     // 1. Syntax errors (always on).
     diagnostics.extend(parse::syntax_errors(&doc.rope, &doc.tree));
+    if !is_stdlib_document(doc, stdlib) {
+        diagnostics.extend(line_width_diagnostics(doc));
+    }
     let has_play_placement_syntax_error = diagnostics
         .iter()
         .any(|d| d.message.contains("play can only be used"));
@@ -185,7 +188,8 @@ pub fn compute_with_workspace(
     }
 
     // 7. Redundant parentheses (Hint, tagged UNNECESSARY). See crate::parens.
-    for p in crate::parens::redundant_parens(&doc.ast) {
+    let paren_source = doc.text();
+    for p in crate::parens::redundant_parens_with_source(&doc.ast, &paren_source) {
         let mut d = make_diag(
             doc,
             p.span,
@@ -198,6 +202,41 @@ pub fn compute_with_workspace(
 
     sort_diagnostics(&mut diagnostics);
     diagnostics
+}
+
+fn is_stdlib_document(doc: &Document, stdlib: &StdlibIndex) -> bool {
+    let path = canonical_path(&doc.path);
+    stdlib.modules.values().any(|module| {
+        !module.path.is_empty() && canonical_path(std::path::Path::new(&module.path)) == path
+    })
+}
+
+/// Physical-line width lint. Width is measured in Unicode scalar values, not
+/// bytes, and line endings are excluded. The formatter uses the same 120-column
+/// budget, including indentation.
+fn line_width_diagnostics(doc: &Document) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for (index, line) in doc.rope.lines().enumerate() {
+        let line_text = line.to_string();
+        let content = line_text.trim_end_matches(['\n', '\r']);
+        let width = content.chars().count();
+        if width <= crate::formatting::DEFAULT_MAX_LINE_WIDTH {
+            continue;
+        }
+        let start = doc.rope.line_to_byte(index);
+        let end = start + content.len();
+        out.push(make_diagnostic(
+            doc,
+            start..end,
+            DiagnosticSeverity::WARNING,
+            format!(
+                "line is {width} characters long (maximum {})",
+                crate::formatting::DEFAULT_MAX_LINE_WIDTH
+            ),
+            "mcld/line-too-long",
+        ));
+    }
+    out
 }
 
 /// Whether an explicit import contributes at least one used symbol. A use
@@ -220,6 +259,7 @@ pub(crate) fn explicit_import_used(
 fn severity_for(code: &str) -> DiagnosticSeverity {
     match code {
         "mcld/unknown-name" => DiagnosticSeverity::WARNING,
+        "mcld/line-too-long" => DiagnosticSeverity::WARNING,
         "mcld/redeclaration" => DiagnosticSeverity::WARNING,
         "mcld/shadow-param" => DiagnosticSeverity::ERROR,
         "mcld/lambda-capture" => DiagnosticSeverity::ERROR,

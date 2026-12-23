@@ -257,8 +257,9 @@ pub fn compute_with_roots(
     });
 
     // redundant parentheses -> strip one layer.
-    for p in crate::parens::redundant_parens(&doc.ast) {
-        let src = doc.text();
+    let paren_source = doc.text();
+    for p in crate::parens::redundant_parens_with_source(&doc.ast, &paren_source) {
+        let src = &paren_source;
         if let Some(inner) = src.get(p.span.start + 1..p.span.end.saturating_sub(1)) {
             out.push(Action {
                 title: "remove redundant parentheses".to_string(),
