@@ -147,6 +147,7 @@ async fn full_handshake_open_change_and_requests() {
     )
     .await;
     let caps = &init["result"]["capabilities"];
+    assert_eq!(caps["positionEncoding"], json!("utf-16"));
     let sync = &caps["textDocumentSync"];
     assert!(
         sync == &json!(2) || sync["kind"] == json!(2),
@@ -174,6 +175,7 @@ async fn full_handshake_open_change_and_requests() {
     assert_eq!(caps["selectionRangeProvider"], true);
     assert_eq!(caps["documentHighlightProvider"], true);
     assert_eq!(caps["documentSymbolProvider"], true);
+    assert_eq!(caps["codeLensProvider"]["resolveProvider"], false);
     assert_eq!(caps["workspaceSymbolProvider"], true);
     assert!(caps["completionProvider"].is_object());
     assert!(caps["signatureHelpProvider"].is_object());
@@ -1385,6 +1387,203 @@ async fn formatting_capabilities_and_requests() {
     )
     .await;
     assert_eq!(on_type["result"][0]["newText"], "let x = 1\nprint x\n");
+
+    let _ = request(&mut stdin, &mut stdout, 5, "shutdown", json!(null)).await;
+    notify(&mut stdin, "exit", json!(null)).await;
+}
+
+#[tokio::test]
+async fn negotiated_utf8_positions_are_used_end_to_end() {
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let init = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({"capabilities": {"general": {"positionEncodings": ["utf-8"]}}}),
+    )
+    .await;
+    assert_eq!(
+        init["result"]["capabilities"]["positionEncoding"],
+        json!("utf-8")
+    );
+    notify(&mut stdin, "initialized", json!({})).await;
+
+    let uri = Url::parse("file:///tmp/mcld-utf8-integration.mcs").unwrap();
+    let text = "let s = 1\nprint \"😀\" + s + missing\n";
+    notify(
+        &mut stdin,
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri,
+            "languageId": "monocurl",
+            "version": 1,
+            "text": text,
+        }}),
+    )
+    .await;
+    let diagnostics = wait_for_diagnostics(&mut stdout, &uri).await;
+    let unknown = diagnostics
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|diagnostic| diagnostic["code"] == json!("mcld/unknown-name"))
+        })
+        .expect("unknown-name diagnostic");
+    let second_line = text.lines().nth(1).unwrap();
+    let missing_column = second_line.rfind("missing").unwrap();
+    assert_eq!(unknown["range"]["start"]["line"], json!(1));
+    assert_eq!(
+        unknown["range"]["start"]["character"],
+        json!(missing_column)
+    );
+
+    let s_column = second_line.find(" + s +").unwrap() + 3;
+    let hover = request(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": s_column}}),
+    )
+    .await;
+    assert!(!hover["result"].is_null(), "hover: {hover:?}");
+    assert_eq!(
+        hover["result"]["range"]["start"]["character"],
+        json!(s_column)
+    );
+
+    let tokens = request(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": uri}}),
+    )
+    .await;
+    let data = tokens["result"]["data"]
+        .as_array()
+        .expect("semantic token data");
+    let values: Vec<u64> = data
+        .iter()
+        .map(|value| value.as_u64().expect("numeric semantic token"))
+        .collect();
+    assert_eq!(values.len() % 5, 0);
+    let mut line = 0u64;
+    let mut character = 0u64;
+    let mut found_s = false;
+    for token in values.chunks_exact(5) {
+        let delta_line = token[0];
+        let delta_start = token[1];
+        line += delta_line;
+        character = if delta_line == 0 {
+            character + delta_start
+        } else {
+            delta_start
+        };
+        if line == 1 && character == s_column as u64 && token[2] == 1 {
+            found_s = true;
+        }
+    }
+    assert!(found_s, "UTF-8 token for s not found in {data:?}");
+
+    let _ = request(&mut stdin, &mut stdout, 4, "shutdown", json!(null)).await;
+    notify(&mut stdin, "exit", json!(null)).await;
+}
+
+#[tokio::test]
+async fn directive_argument_delta_reconstructs_the_full_token_stream() {
+    let (_child, mut stdin, mut stdout) = spawn_mcld();
+    let _ = request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({"capabilities": {}}),
+    )
+    .await;
+    notify(&mut stdin, "initialized", json!({})).await;
+    let uri = Url::parse("file:///tmp/mcld-directive-delta.mcs").unwrap();
+    let initial = "#[suppress(\"mcld/unused\")]\nlet x = 1\n";
+    notify(
+        &mut stdin,
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri,
+            "languageId": "monocurl",
+            "version": 1,
+            "text": initial
+        }}),
+    )
+    .await;
+    let full = request(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": uri}}),
+    )
+    .await;
+    let previous_id = full["result"]["resultId"].as_str().unwrap().to_string();
+    let old_data: Vec<u64> = full["result"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_u64().unwrap())
+        .collect();
+
+    let insert = initial.find(')').unwrap();
+    notify(
+        &mut stdin,
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{
+                "range": {
+                    "start": {"line": 0, "character": insert},
+                    "end": {"line": 0, "character": insert}
+                },
+                "text": ", \"mcld/expression-unused\""
+            }]
+        }),
+    )
+    .await;
+    let delta = request(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "textDocument/semanticTokens/full/delta",
+        json!({"textDocument": {"uri": uri}, "previousResultId": previous_id}),
+    )
+    .await;
+    let edits = delta["result"]["edits"].as_array().expect("token edits");
+    let mut reconstructed = old_data;
+    for edit in edits {
+        let start = edit["start"].as_u64().unwrap() as usize;
+        let delete_count = edit["deleteCount"].as_u64().unwrap() as usize;
+        let insert: Vec<u64> = edit["data"]
+            .as_array()
+            .map(|data| data.iter().map(|value| value.as_u64().unwrap()).collect())
+            .unwrap_or_default();
+        reconstructed.splice(start..start + delete_count, insert);
+    }
+
+    let fresh = request(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": uri}}),
+    )
+    .await;
+    let fresh_data: Vec<u64> = fresh["result"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_u64().unwrap())
+        .collect();
+    assert_eq!(reconstructed, fresh_data, "delta edits: {edits:?}");
 
     let _ = request(&mut stdin, &mut stdout, 5, "shutdown", json!(null)).await;
     notify(&mut stdin, "exit", json!(null)).await;

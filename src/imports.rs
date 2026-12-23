@@ -760,9 +760,14 @@ pub fn import_insert_byte(ast: &Ast, text: &str) -> usize {
     // When `insert` is the end of the last import, it sits just before
     // that import's terminating newline: step over the blank space so
     // the new import lands on its own line.
-    let bytes = text.as_bytes();
-    while insert < bytes.len() && (bytes[insert] as char).is_whitespace() {
-        insert += 1;
+    while insert < text.len() {
+        let Some(character) = text[insert..].chars().next() else {
+            break;
+        };
+        if !character.is_whitespace() {
+            break;
+        }
+        insert += character.len_utf8();
     }
     insert
 }

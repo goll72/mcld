@@ -93,6 +93,11 @@ pub struct Definition {
     pub params: Option<Vec<ParamInfo>>,
     /// True when the binding's lambda is wrapped in `operator |...|`.
     pub is_operator: bool,
+    /// Source span of the callable lambda, including lambdas inferred through
+    /// aliases and calls. This lets hover render the actual parameter list.
+    pub lambda_span: Option<Span>,
+    /// If this callable returns another lambda, its source span.
+    pub return_lambda_span: Option<Span>,
     /// True for implicit compiler-prelude globals (`camera`, `background`):
     /// not textually declared in the document (their span is empty).
     pub is_builtin: bool,
@@ -350,13 +355,21 @@ struct Builder<'a> {
     /// use is recorded on the innermost frame only, so capture
     /// diagnostics fire exactly once.
     lambda_stack: Vec<LambdaFrame>,
-    _marker: std::marker::PhantomData<&'a ()>,
+    ast: &'a Ast,
 }
 
 /// Uses recorded inside one lambda body.
 struct LambdaFrame {
     span: Span,
     uses: Vec<Use>,
+}
+
+/// The callable shape inferred for an expression. Spans, rather than AST
+/// node IDs, remain stable across incremental AST rebuilds.
+#[derive(Debug, Clone, Copy)]
+struct InferredFunction {
+    lambda_span: Span,
+    return_lambda_span: Option<Span>,
 }
 
 pub fn analyze(
@@ -388,7 +401,7 @@ pub fn analyze(
         scope_stack: Vec::new(),
         seq: 0,
         lambda_stack: Vec::new(),
-        _marker: std::marker::PhantomData,
+        ast,
     };
     // Whole-document extent: not all statements carry spans (e.g.
     // expression statements), so derive from zero to infinity; inner
@@ -410,6 +423,8 @@ pub fn analyze(
             signature: None,
             params: None,
             is_operator: false,
+            lambda_span: None,
+            return_lambda_span: None,
             is_builtin: true,
         });
         b.analysis.scopes[root_scope].defs.push(idx);
@@ -475,6 +490,8 @@ impl Builder<'_> {
         signature: String,
         params: Vec<ParamInfo>,
         is_operator: bool,
+        lambda_span: Span,
+        return_lambda_span: Option<Span>,
     ) {
         self.push_definition(
             name,
@@ -485,6 +502,13 @@ impl Builder<'_> {
             Some(params),
             is_operator,
         );
+        let definition = self
+            .analysis
+            .definitions
+            .last_mut()
+            .expect("definition just pushed");
+        definition.lambda_span = Some(lambda_span);
+        definition.return_lambda_span = return_lambda_span;
     }
 
     fn push_definition(
@@ -510,6 +534,8 @@ impl Builder<'_> {
             signature,
             params,
             is_operator,
+            lambda_span: None,
+            return_lambda_span: None,
             is_builtin: false,
         });
         self.analysis.scopes[sid].defs.push(idx);
@@ -596,30 +622,94 @@ impl Builder<'_> {
         }
     }
 
+    /// Look up a lambda by its stable source span and infer what it returns.
+    /// Block bodies and other control flow remain unknown in this first
+    /// inference pass; inline lambda returns are the useful curried case.
+    fn function_at_span(&self, span: Span, depth: usize) -> Option<InferredFunction> {
+        if depth > 16 {
+            return None;
+        }
+        let lambda = crate::cursor::lambda_with_span(self.ast, span)?;
+        let return_lambda_span = match &lambda.body {
+            LambdaBody::Inline(inner) => self
+                .infer_expression(inner, depth + 1)
+                .map(|function| function.lambda_span),
+            LambdaBody::Block(_) => None,
+        };
+        Some(InferredFunction {
+            lambda_span: span,
+            return_lambda_span,
+        })
+    }
+
+    /// Infer only callable shapes: direct lambdas, aliases, and ordinary
+    /// calls whose callee returns a lambda. No argument substitution or
+    /// numeric/type unification is attempted.
+    fn infer_expression(&self, expr: &Expression, depth: usize) -> Option<InferredFunction> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(lambda) = crate::ast::value_lambda(expr) {
+            return self.function_at_span(lambda.span, depth + 1);
+        }
+        match crate::ast::unparen(expr) {
+            Expression::Identifier(id) => {
+                let use_ = self.analysis.uses().iter().find(|u| u.span == id.span)?;
+                let definition = self.analysis.resolve_use(use_)?;
+                let span = definition.lambda_span?;
+                self.function_at_span(span, depth + 1)
+            }
+            Expression::Call {
+                function,
+                native: false,
+                ..
+            } => {
+                let callee = self.infer_expression(function, depth + 1)?;
+                let span = callee.return_lambda_span?;
+                self.function_at_span(span, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
     /// Define a `let`/`var` binding, recording function-ness when the value
-    /// is a lambda (`let f = |a| …` behaves like a function everywhere:
-    /// hover, completion, semantic tokens).
+    /// is a lambda or an expression inferred to return one. The resulting
+    /// metadata is shared by hover, completion, semantic tokens, and call
+    /// validation.
     fn define_binding(&mut self, pattern: &Pattern, value: &Expression, kind: DefKind) {
         if let Pattern::Identifier { span, name } = pattern {
-            if let Some(lambda) = crate::ast::value_lambda(value) {
-                self.check_shadow(name, kind, *span);
-                let params = lambda
-                    .args
-                    .iter()
-                    .map(|a| ParamInfo {
-                        name: a.name.clone(),
-                        is_reference: a.is_reference,
-                        has_default: a.default.is_some(),
-                    })
-                    .collect();
-                let is_operator = crate::ast::value_is_operator(value);
-                let signature = if is_operator {
-                    crate::ast::operator_call_signature(name, lambda)
-                } else {
-                    crate::ast::lambda_signature(lambda)
-                };
-                self.define_fn(name, kind, *span, signature, params, is_operator);
-                return;
+            if let Some(inferred) = self.infer_expression(value, 0) {
+                if let Some(lambda) =
+                    crate::cursor::lambda_with_span(self.ast, inferred.lambda_span)
+                {
+                    self.check_shadow(name, kind, *span);
+                    let params = lambda
+                        .args
+                        .iter()
+                        .map(|a| ParamInfo {
+                            name: a.name.clone(),
+                            is_reference: a.is_reference,
+                            has_default: a.default.is_some(),
+                        })
+                        .collect();
+                    let is_operator = crate::ast::value_is_operator(value);
+                    let signature = if is_operator {
+                        crate::ast::operator_call_signature(name, lambda)
+                    } else {
+                        crate::ast::lambda_signature(lambda)
+                    };
+                    self.define_fn(
+                        name,
+                        kind,
+                        *span,
+                        signature,
+                        params,
+                        is_operator,
+                        inferred.lambda_span,
+                        inferred.return_lambda_span,
+                    );
+                    return;
+                }
             }
         }
         self.define_pattern(pattern, kind);

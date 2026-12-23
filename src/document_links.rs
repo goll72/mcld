@@ -4,7 +4,6 @@ use async_lsp::lsp_types::{DocumentLink, Url};
 
 use crate::ast::{AstItem, Statement};
 use crate::document::Document;
-use crate::positions::byte_range_to_lsp;
 use crate::state::State;
 
 /// Return a link for every import whose module can be resolved to a file.
@@ -36,7 +35,7 @@ pub fn document_links(state: &State, doc: &Document) -> Vec<DocumentLink> {
         };
         let span = crate::cursor::import_module_span(import);
         links.push(DocumentLink {
-            range: byte_range_to_lsp(&doc.rope, span.start..span.end),
+            range: doc.byte_range_to_lsp(span.start..span.end),
             target: Some(target),
             tooltip: None,
             data: None,

@@ -217,6 +217,13 @@ fn folding_ranges_split_comment_blocks_at_blank_lines() {
         .collect();
 
     assert_eq!(comment_lines, vec![(0, 1), (3, 4), (6, 7), (10, 11)]);
+    assert!(
+        ranges
+            .iter()
+            .filter(|r| r.kind == Some(FoldingRangeKind::Comment))
+            .all(|r| r.start_character.is_none()),
+        "comment folds must leave their first line visible: {ranges:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +306,7 @@ fn rename_preserves_ref_and_stateful_sigils() {
 }
 
 #[test]
-fn folding_ranges_split_comment_blocks_and_fold_imports() {
+fn folding_ranges_split_comment_blocks_without_folding_imports() {
     use async_lsp::lsp_types::FoldingRangeKind;
     let src = concat!(
         "import std.math\n",
@@ -317,10 +324,10 @@ fn folding_ranges_split_comment_blocks_and_fold_imports() {
     let doc = doc_for(src);
     let ranges = mcld::folding::folding_ranges(&doc);
     assert!(
-        ranges.iter().any(|r| {
-            r.kind == Some(FoldingRangeKind::Imports) && r.start_line == 0 && r.end_line == 1
-        }),
-        "imports group folds: {ranges:?}"
+        ranges
+            .iter()
+            .all(|r| r.kind != Some(FoldingRangeKind::Imports)),
+        "imports must not fold: {ranges:?}"
     );
     assert!(
         ranges.iter().any(|r| {

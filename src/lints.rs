@@ -11,7 +11,6 @@ use crate::analysis;
 use crate::ast::{Ast, AstItem, Expression};
 use crate::document::Document;
 use crate::parse;
-use crate::positions::byte_range_to_lsp;
 use crate::state::SharedDoc;
 use crate::stdlib::StdlibIndex;
 
@@ -39,7 +38,11 @@ pub fn compute_with_workspace(
     let mut diagnostics = Vec::new();
 
     // 1. Syntax errors (always on).
-    diagnostics.extend(parse::syntax_errors(&doc.rope, &doc.tree));
+    diagnostics.extend(parse::syntax_errors_with_encoding(
+        &doc.rope,
+        &doc.tree,
+        doc.position_encoding(),
+    ));
     if !is_stdlib_document(doc, stdlib) {
         diagnostics.extend(line_width_diagnostics(doc));
     }
@@ -199,6 +202,34 @@ pub fn compute_with_workspace(
         d.tags = Some(vec![async_lsp::lsp_types::DiagnosticTag::UNNECESSARY]);
         diagnostics.push(d);
     }
+
+    // Directives are a separate diagnostic layer: validate them first, then
+    // filter ordinary lint results using the same target spans.  Keeping the
+    // directive diagnostics out of the suppression pass ensures that a bad
+    // `suppress` directive cannot hide its own error.
+    let directive_set = crate::directives::collect(doc);
+    diagnostics.retain(|diagnostic| {
+        let Some(code) = diagnostic.code.as_ref().and_then(|code| match code {
+            async_lsp::lsp_types::NumberOrString::String(code) => Some(code.as_str()),
+            _ => None,
+        }) else {
+            return true;
+        };
+        let span = crate::ast::Span::new(
+            doc.position_to_byte(diagnostic.range.start),
+            doc.position_to_byte(diagnostic.range.end),
+        );
+        !directive_set.is_suppressed(code, span)
+    });
+    diagnostics.extend(directive_set.diagnostics().into_iter().map(|error| {
+        make_diag_code(
+            doc,
+            error.span,
+            DiagnosticSeverity::WARNING,
+            error.message,
+            error.code,
+        )
+    }));
 
     sort_diagnostics(&mut diagnostics);
     diagnostics
@@ -360,7 +391,7 @@ fn make_diagnostic(
     code: &str,
 ) -> Diagnostic {
     Diagnostic {
-        range: byte_range_to_lsp(&doc.rope, range),
+        range: doc.byte_range_to_lsp(range),
         severity: Some(severity),
         code: Some(async_lsp::lsp_types::NumberOrString::String(
             code.to_string(),
@@ -502,10 +533,7 @@ fn redeclaration(
                         Some(vec![async_lsp::lsp_types::DiagnosticRelatedInformation {
                             location: async_lsp::lsp_types::Location {
                                 uri: doc.url.clone(),
-                                range: byte_range_to_lsp(
-                                    &doc.rope,
-                                    first.span.start..first.span.end,
-                                ),
+                                range: doc.byte_range_to_lsp(first.span.start..first.span.end),
                             },
                             message: "first declaration here".to_string(),
                         }]);

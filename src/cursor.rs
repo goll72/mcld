@@ -387,6 +387,22 @@ pub fn operator_call_sites<'a>(ast: &'a Ast, name: &str) -> Vec<Span> {
     out
 }
 
+/// Find any lambda by its source span, including nested/returned lambdas.
+pub fn lambda_with_span<'a>(ast: &'a Ast, span: Span) -> Option<&'a Lambda> {
+    let mut found = None;
+    crate::ast::walk_events(ast, &mut |event| {
+        if found.is_some() {
+            return;
+        }
+        if let crate::ast::WalkEvent::Expr(Expression::Lambda(lambda)) = event {
+            if lambda.span == span {
+                found = Some(lambda);
+            }
+        }
+    });
+    found
+}
+
 pub fn lambda_at_span<'a>(ast: &'a Ast, span: Span) -> Option<&'a Lambda> {
     let mut found = None;
     crate::ast::walk_events(ast, &mut |event| {

@@ -140,8 +140,9 @@ pub fn compute_with_roots(
         });
     }
 
-    // Sort and de-duplicate the leading import block.
-    if let Some(action) = organize_imports_action(&import_items) {
+    // Sort and de-duplicate each blank-line-delimited import group while
+    // preserving comments and group separators.
+    if let Some(action) = organize_imports_action(doc, &import_items) {
         out.push(action);
     }
 
@@ -307,8 +308,18 @@ pub fn compute_with_roots(
             continue;
         }
         if a.kind == ActionKind::OrganizeImports {
-            // Source actions apply to the whole document, regardless of the
-            // requested cursor/range.
+            // Unlike a range-less source request, an editor code-action
+            // request is offered only while the cursor is on an import
+            // statement. In particular, do not use the edit's whole-region
+            // span here: comments and blank lines between imports do not
+            // count as import-statement context.
+            if ctx.cursor_byte != usize::MAX
+                && !import_items.iter().any(|import| {
+                    import.span.start <= ctx.cursor_byte && ctx.cursor_byte <= import.span.end
+                })
+            {
+                continue;
+            }
             selected.push(a);
             continue;
         }
@@ -383,24 +394,36 @@ fn kind_allowed(kind: ActionKind, only: Option<&[async_lsp::lsp_types::CodeActio
     })
 }
 
-fn organize_imports_action(imports: &[&Import]) -> Option<Action> {
+fn organize_imports_action(doc: &Document, imports: &[&Import]) -> Option<Action> {
     if imports.is_empty() {
         return None;
     }
-    let current: Vec<&str> = imports.iter().map(|i| i.module.as_str()).collect();
-    let mut sorted = current.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    if current == sorted {
+    let source = doc.text();
+    let first = imports.iter().min_by_key(|import| import.span.start)?;
+    let last = imports.iter().max_by_key(|import| import.span.end)?;
+    let start = line_start(&source, first.span.start);
+    let end = line_content_end(&source, last.span.end);
+    let lines = import_source_lines(&source, start, end);
+    let raw_groups = split_import_groups(lines)?;
+    let mut imports = imports.to_vec();
+    imports.sort_by_key(|import| import.span.start);
+
+    let mut output = Vec::new();
+    for (lines, separator_after) in raw_groups {
+        let group = parse_import_group(doc, &source, &imports, lines, separator_after)?;
+        let group = organize_import_group(group);
+        for entry in group.entries {
+            output.extend(entry.lines);
+        }
+        output.extend(group.trailing_comments);
+        if !group.separator_after.is_empty() {
+            output.push(group.separator_after);
+        }
+    }
+    let new_text = join_import_lines(output);
+    if new_text == source[start..end] {
         return None;
     }
-    let start = imports.iter().map(|i| i.span.start).min()?;
-    let end = imports.iter().map(|i| i.span.end).max()?;
-    let new_text = sorted
-        .iter()
-        .map(|module| format!("import {module}"))
-        .collect::<Vec<_>>()
-        .join("\n");
     Some(Action {
         title: "organize imports".to_string(),
         start,
@@ -412,6 +435,221 @@ fn organize_imports_action(imports: &[&Import]) -> Option<Action> {
         kind: ActionKind::OrganizeImports,
         anchor: None,
     })
+}
+
+#[derive(Clone)]
+struct ImportSourceLine {
+    start: usize,
+    content_end: usize,
+    text: String,
+}
+
+struct ImportEntry {
+    module: String,
+    /// Leading comments and the import line, including their original line
+    /// endings. Keeping these together preserves comment attachment when the
+    /// entry moves within its blank-line-delimited group.
+    lines: Vec<String>,
+    /// Line-ending-independent identity used for lossless deduplication.
+    key: String,
+}
+
+struct ImportGroup {
+    entries: Vec<ImportEntry>,
+    /// Comments after the last import in this group stay in place.
+    trailing_comments: Vec<String>,
+    /// Blank lines between this group and the next one, verbatim.
+    separator_after: String,
+}
+
+fn line_start(source: &str, byte: usize) -> usize {
+    source[..byte]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0)
+}
+
+fn line_content_end(source: &str, byte: usize) -> usize {
+    let end = source[byte..]
+        .find('\n')
+        .map(|index| byte + index)
+        .unwrap_or(source.len());
+    if end > byte && source.as_bytes()[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    }
+}
+
+fn import_source_lines(source: &str, start: usize, end: usize) -> Vec<ImportSourceLine> {
+    let mut lines = Vec::new();
+    let mut offset = start;
+    for text in source[start..end].split_inclusive('\n') {
+        let content_end = offset + text.trim_end_matches(['\r', '\n']).len();
+        lines.push(ImportSourceLine {
+            start: offset,
+            content_end,
+            text: text.to_string(),
+        });
+        offset += text.len();
+    }
+    lines
+}
+
+/// Split only at blank lines. The blank lines themselves are retained as the
+/// previous group's separator, so consecutive blank lines are not collapsed.
+fn split_import_groups(
+    lines: Vec<ImportSourceLine>,
+) -> Option<Vec<(Vec<ImportSourceLine>, String)>> {
+    let mut groups: Vec<(Vec<ImportSourceLine>, String)> = Vec::new();
+    let mut current = Vec::new();
+    for line in lines {
+        if line.text.trim().is_empty() {
+            if current.is_empty() {
+                let Some(last) = groups.last_mut() else {
+                    // The edit region starts at an import line, so this can
+                    // only happen for malformed input. Avoid dropping it.
+                    return None;
+                };
+                last.1.push_str(&line.text);
+            } else {
+                groups.push((std::mem::take(&mut current), line.text));
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        groups.push((current, String::new()));
+    }
+    (!groups.is_empty()).then_some(groups)
+}
+
+fn parse_import_group(
+    doc: &Document,
+    source: &str,
+    imports: &[&Import],
+    lines: Vec<ImportSourceLine>,
+    separator_after: String,
+) -> Option<ImportGroup> {
+    let mut entries = Vec::new();
+    let mut pending_comments = Vec::new();
+    for line in lines {
+        if let Some(import) = imports
+            .iter()
+            .find(|import| import.span.start >= line.start && import.span.start < line.content_end)
+        {
+            if !valid_import_line(source, &line, import) {
+                return None;
+            }
+            let mut entry_lines = std::mem::take(&mut pending_comments);
+            entry_lines.push(line.text);
+            let key = import_entry_key(&entry_lines);
+            entries.push(ImportEntry {
+                module: import.module.clone(),
+                lines: entry_lines,
+                key,
+            });
+        } else if is_comment_only_line(doc, source, &line) {
+            pending_comments.push(line.text);
+        } else {
+            // Do not discard unexpected code while rewriting imports.
+            return None;
+        }
+    }
+    Some(ImportGroup {
+        entries,
+        trailing_comments: pending_comments,
+        separator_after,
+    })
+}
+
+fn valid_import_line(source: &str, line: &ImportSourceLine, import: &Import) -> bool {
+    if !source
+        .get(line.start..import.span.start)
+        .is_some_and(|prefix| prefix.trim().is_empty())
+    {
+        return false;
+    }
+    let Some(trailing) = source.get(import.span.end..line.content_end) else {
+        return false;
+    };
+    let mut rest = trailing.trim_start();
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(after_semicolon) = rest.strip_prefix(';') {
+        rest = after_semicolon.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+    }
+    rest.starts_with('#')
+}
+
+fn is_comment_only_line(doc: &Document, source: &str, line: &ImportSourceLine) -> bool {
+    let Some(comment) = doc
+        .comments
+        .iter()
+        .find(|comment| comment.span.start >= line.start && comment.span.start < line.content_end)
+    else {
+        return false;
+    };
+    source
+        .get(line.start..comment.span.start)
+        .is_some_and(|prefix| prefix.trim().is_empty())
+        && source
+            .get(comment.span.end..line.content_end)
+            .is_some_and(|suffix| suffix.trim().is_empty())
+}
+
+fn import_entry_key(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| line.trim_end_matches(['\r', '\n']))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn organize_import_group(mut group: ImportGroup) -> ImportGroup {
+    group
+        .entries
+        .sort_by(|left, right| left.module.cmp(&right.module));
+    // Only identical entries are redundant. If two imports have the same
+    // module but different comments, retaining both is safer than dropping a
+    // comment while organizing.
+    let mut seen = HashSet::new();
+    group
+        .entries
+        .retain(|entry| seen.insert((entry.module.clone(), entry.key.clone())));
+    group
+}
+
+/// Join source lines without changing the region's final newline convention.
+/// The edit region ends before the last import line's newline; if sorting
+/// moves a line that lacked one, add a separator only between output lines.
+fn join_import_lines(lines: Vec<String>) -> String {
+    let len = lines.len();
+    let mut out = String::new();
+    for index in 0..len {
+        let line = &lines[index];
+        out.push_str(line);
+        if index + 1 < len && !line.ends_with('\n') {
+            let next = &lines[index + 1];
+            if next.ends_with("\r\n") || next.starts_with("\r\n") {
+                out.push_str("\r\n");
+            } else {
+                out.push('\n');
+            }
+        }
+    }
+    if out.ends_with('\n') {
+        out.pop();
+        if out.ends_with('\r') {
+            out.pop();
+        }
+    }
+    out
 }
 
 /// Range to delete for removing an unused import: the whole line including
@@ -441,8 +679,8 @@ fn ranges_overlap(
     end: usize,
     doc: &Document,
 ) -> bool {
-    let rs = crate::positions::position_to_byte(&doc.rope, range.start);
-    let re = crate::positions::position_to_byte(&doc.rope, range.end);
+    let rs = doc.position_to_byte(range.start);
+    let re = doc.position_to_byte(range.end);
     if start == end {
         // Insertion point overlaps a diagnostic that covers it.
         return rs <= start && start <= re;
@@ -451,8 +689,8 @@ fn ranges_overlap(
 }
 
 fn range_contains(range: async_lsp::lsp_types::Range, byte: usize, doc: &Document) -> bool {
-    let rs = crate::positions::position_to_byte(&doc.rope, range.start);
-    let re = crate::positions::position_to_byte(&doc.rope, range.end);
+    let rs = doc.position_to_byte(range.start);
+    let re = doc.position_to_byte(range.end);
     rs <= byte && byte <= re
 }
 
@@ -619,7 +857,7 @@ pub fn to_lsp_actions(
     actions
         .into_iter()
         .map(|a| {
-            let range = crate::positions::byte_range_to_lsp(&doc.rope, a.start..a.end);
+            let range = doc.byte_range_to_lsp(a.start..a.end);
             let edit = TextEdit {
                 range,
                 new_text: a.new_text,

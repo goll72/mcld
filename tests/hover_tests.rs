@@ -370,6 +370,41 @@ fn hover_lambda_binding_is_a_function() {
     assert!(text.contains("**Parameters:**"), "{text}");
 }
 
+#[test]
+fn hover_inferred_curried_lambda_is_a_function() {
+    let src = "let f = |x, y| |z| x - y / z\nlet g = f(1, 2)\nprint g(3)\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let text = doc.text();
+    for needle in ["let g", "print g"] {
+        let byte = text.find(needle).unwrap() + needle.len() - 1;
+        let pos = byte_offset_to_position(&doc.rope, byte);
+        let h = hover::hover(&stdlib, &doc, pos).expect("hover expected");
+        let value = match h.contents {
+            async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+            _ => panic!("expected markup"),
+        };
+        assert!(value.contains("kind: function"), "{needle}: {value}");
+        assert!(value.contains("signature: `|z|`"), "{needle}: {value}");
+        assert!(value.contains("`z`"), "{needle}: {value}");
+    }
+}
+
+#[test]
+fn hover_non_lambda_call_result_stays_a_binding() {
+    let src = "let f = |x| x + 1\nlet g = f(1)\nprint g\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let byte = doc.text().find("print g").unwrap() + "print ".len();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let h = hover::hover(&stdlib, &doc, pos).expect("hover expected");
+    let value = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(value.contains("let binding"), "{value}");
+}
+
 /// A plain `let` binding keeps the old "let binding" hover.
 #[test]
 fn hover_plain_let_stays_a_binding() {
@@ -601,4 +636,72 @@ fn hover_context_sensitive_example_keeps_fallback_fence() {
     // doc-code semantic-token fallback.
     assert!(text.contains("\n```mcl image\n"), "{text}");
     assert!(!text.contains("\n```mcl\n"), "{text}");
+}
+
+#[test]
+fn hover_suppress_argument_explains_builtin_lint() {
+    for opener in ["#[", "##[", "#!["] {
+        let src = format!("{opener}suppress(\"mcld/unused\")]\nlet x = 1\n");
+        let doc = doc_for(&src);
+        let stdlib = StdlibIndex::build();
+        let byte = src.find("mcld/unused").unwrap() + 2;
+        let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte))
+            .expect("suppress lint hover");
+        assert!(h.range.is_some());
+        let text = match h.contents {
+            async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+            _ => panic!("expected markup"),
+        };
+        assert!(text.contains("mcld/unused"), "{text}");
+        assert!(text.contains("never used"), "{text}");
+    }
+}
+
+#[test]
+fn hover_suppress_argument_uses_the_hovered_lint_code() {
+    let src = "#[suppress(\"mcld/unused\", \"mcld/expression-unused\")]\nlet x = 1\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let byte = src.find("mcld/expression-unused").unwrap() + 2;
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte))
+        .expect("second suppress lint hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("mcld/expression-unused"), "{text}");
+    assert!(text.contains("expression statements"), "{text}");
+    assert!(!text.contains("bindings that are never used"), "{text}");
+}
+
+#[test]
+fn hover_directive_itself_explains_the_directive() {
+    for (src, hovered, expected) in [
+        (
+            "#[suppress(\"mcld/unused\")]\nlet x = 1\n",
+            "suppress",
+            "Suppresses",
+        ),
+        ("##[fmt::skip]\nlet x = 1\n", "fmt::skip", "formatter"),
+        (
+            "#![suppress(\"mcld/unused\")]\nlet x = 1\n",
+            "#",
+            "Suppresses",
+        ),
+    ] {
+        let doc = doc_for(src);
+        let stdlib = StdlibIndex::build();
+        let byte = if hovered == "#" {
+            0
+        } else {
+            src.find(hovered).unwrap() + 1
+        };
+        let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte))
+            .expect("directive hover");
+        let text = match h.contents {
+            async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+            _ => panic!("expected markup"),
+        };
+        assert!(text.contains(expected), "{text}");
+    }
 }

@@ -3,7 +3,6 @@
 
 use crate::ast::*;
 use crate::document::Document;
-use crate::positions::byte_range_to_lsp;
 use async_lsp::lsp_types::{Position, SelectionRange};
 
 /// The innermost-enclosing-spans chain at `position`.
@@ -11,12 +10,12 @@ pub fn selection_ranges(doc: &Document, positions: &[Position]) -> Vec<Selection
     positions
         .iter()
         .map(|pos| {
-            let byte = crate::positions::position_to_byte(&doc.rope, *pos);
+            let byte = doc.position_to_byte(*pos);
             let spans = enclosing_spans(&doc.ast, byte);
             // spans is ordered innermost → outermost; build the chain.
             let mut head: Option<Box<SelectionRange>> = None;
             for span in spans.into_iter().rev() {
-                let range = byte_range_to_lsp(&doc.rope, span.start..span.end);
+                let range = doc.byte_range_to_lsp(span.start..span.end);
                 head = Some(Box::new(SelectionRange {
                     range,
                     parent: head,
@@ -24,7 +23,7 @@ pub fn selection_ranges(doc: &Document, positions: &[Position]) -> Vec<Selection
             }
             *head.unwrap_or_else(|| {
                 Box::new(SelectionRange {
-                    range: byte_range_to_lsp(&doc.rope, byte..byte),
+                    range: doc.byte_range_to_lsp(byte..byte),
                     parent: None,
                 })
             })

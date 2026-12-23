@@ -93,11 +93,17 @@ pub fn format_with_options(source: &str, options: &FormatOptions) -> Result<Stri
     comments.sort_unstable();
     let mut structural = HashSet::new();
     collect_structural_ranges(tree.root_node(), &mut structural);
+    let skip_ranges = crate::directives::collect_source(source, &tree)
+        .fmt_skip_ranges()
+        .into_iter()
+        .map(|span| (span.start, span.end))
+        .collect();
     let formatter = Formatter {
         source,
         tokens,
         comments,
         structural,
+        skip_ranges,
     };
     let document = formatter.format_node(tree.root_node());
     let line_ending = if source.contains("\r\n") {
@@ -1048,6 +1054,10 @@ struct Formatter<'a> {
     tokens: Vec<SourceToken>,
     comments: Vec<(usize, usize)>,
     structural: HashSet<(usize, usize)>,
+    /// Byte ranges whose original source must be emitted verbatim.  These
+    /// come from actionable `fmt::skip` directives and include the directive
+    /// comment itself.
+    skip_ranges: Vec<(usize, usize)>,
 }
 
 impl<'a> Formatter<'a> {
@@ -1105,6 +1115,13 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_node_inner(&self, node: Node) -> Doc {
+        if self
+            .skip_ranges
+            .iter()
+            .any(|(start, end)| node.start_byte() >= *start && node.end_byte() <= *end)
+        {
+            return raw(&self.source[node.start_byte()..node.end_byte()]);
+        }
         if is_atomic(node) {
             return self.raw_node(node);
         }

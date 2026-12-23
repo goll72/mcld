@@ -1,7 +1,7 @@
 //! Semantic tokens provider for Monocurl.
 //!
 //! Two passes emit into one token list, then the list is sorted,
-//! de-overlapped and delta-encoded (UTF-16 columns):
+//! de-overlapped and delta-encoded in the negotiated position encoding:
 //!
 //! 1. **Syntax pass** (`crate::parse::syntax_tokens`): keyword,
 //!    punctuation and comment tokens straight from the CST, with real spans
@@ -23,7 +23,7 @@ use crate::semantic_tokens_legend::{self, modifiers};
 use crate::stdlib::{StdlibIndex, SymKind};
 use async_lsp::lsp_types::{SemanticToken, SemanticTokenType};
 
-/// A token in absolute (line, utf-16 char) coordinates, before delta encoding.
+/// A token in absolute (line, encoded character) coordinates, before delta encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RawToken {
     line: u32,
@@ -34,7 +34,7 @@ struct RawToken {
 }
 
 /// Sort tokens into the LSP-required order, drop overlaps (illegal per the
-/// protocol), and delta-encode. Positions are UTF-16 code units.
+/// protocol), and delta-encode. Positions use the negotiated encoding.
 fn encode_tokens(mut raw: Vec<RawToken>) -> Vec<SemanticToken> {
     raw.sort_by_key(|t| (t.line, t.char));
     let mut out: Vec<SemanticToken> = Vec::with_capacity(raw.len());
@@ -86,7 +86,7 @@ pub fn token_positions(tokens: &[SemanticToken]) -> Vec<(u32, u32, u32)> {
     out
 }
 
-/// Filter a delta-encoded token stream to `range` (absolute UTF-16 line/char
+/// Filter a delta-encoded token stream to `range` (absolute encoded line/char
 /// bounds), keeping the delta encoding of the surviving stream.
 pub fn filter_range(
     tokens: &[SemanticToken],
@@ -125,7 +125,8 @@ pub fn filter_range(
     out
 }
 
-/// Build the full semantic-token stream for a document.
+/// Build the full semantic-token stream for a document using the protocol
+/// default UTF-16 encoding.
 pub fn build_semantic_tokens(
     ast: &Ast,
     source: &str,
@@ -133,12 +134,32 @@ pub fn build_semantic_tokens(
     analysis: &Analysis,
     syntax: &[SyntaxToken],
 ) -> Vec<SemanticToken> {
+    build_semantic_tokens_with_encoding(
+        ast,
+        source,
+        stdlib,
+        analysis,
+        syntax,
+        crate::positions::PositionEncoding::Utf16,
+    )
+}
+
+/// Build semantic tokens using the negotiated LSP position encoding.
+pub fn build_semantic_tokens_with_encoding(
+    ast: &Ast,
+    source: &str,
+    stdlib: &StdlibIndex,
+    analysis: &Analysis,
+    syntax: &[SyntaxToken],
+    encoding: crate::positions::PositionEncoding,
+) -> Vec<SemanticToken> {
     let index = SourceIndex::new(source);
     let mut builder = SemanticTokenBuilder {
         source,
         index: &index,
         stdlib,
         analysis,
+        encoding,
         span_map: None,
         raw: Vec::new(),
         doc_section: None,
@@ -149,7 +170,7 @@ pub fn build_semantic_tokens(
     encode_tokens(builder.raw)
 }
 
-/// Convenience wrapper: build tokens straight from a parsed `Tree`.
+/// Convenience wrapper: build tokens straight from a parsed `Tree` (UTF-16).
 pub fn build_semantic_tokens_for_tree(
     ast: &Ast,
     tree: &tree_sitter::Tree,
@@ -157,8 +178,27 @@ pub fn build_semantic_tokens_for_tree(
     stdlib: &StdlibIndex,
     analysis: &Analysis,
 ) -> Vec<SemanticToken> {
+    build_semantic_tokens_for_tree_with_encoding(
+        ast,
+        tree,
+        source,
+        stdlib,
+        analysis,
+        crate::positions::PositionEncoding::Utf16,
+    )
+}
+
+/// Encoding-aware variant of [`build_semantic_tokens_for_tree`].
+pub fn build_semantic_tokens_for_tree_with_encoding(
+    ast: &Ast,
+    tree: &tree_sitter::Tree,
+    source: &str,
+    stdlib: &StdlibIndex,
+    analysis: &Analysis,
+    encoding: crate::positions::PositionEncoding,
+) -> Vec<SemanticToken> {
     let syntax = parse::syntax_tokens(tree, source);
-    build_semantic_tokens(ast, source, stdlib, analysis, &syntax)
+    build_semantic_tokens_with_encoding(ast, source, stdlib, analysis, &syntax, encoding)
 }
 
 /// A fenced Monocurl code block inside a doc comment: the code text plus the
@@ -229,13 +269,14 @@ fn section_title(content: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
-/// Byte-offset → LSP (line, UTF-16 column) index for one source string.
+/// Byte-offset → LSP (line, encoded column) index for one source string.
 ///
 /// Built once per semantic-token pass: scanning the whole prefix of the
 /// source for every emitted token is quadratic on large documents (a 2 MB
 /// generated file emits hundreds of thousands of tokens). The index keeps
-/// line starts and, for non-ASCII sources, sparse UTF-16 prefix checkpoints
-/// so each lookup is O(log lines + checkpoint stride) instead of O(n).
+/// line starts and, for non-ASCII UTF-16 sources, sparse UTF-16 prefix
+/// checkpoints so each lookup is O(log lines + checkpoint stride) instead of
+/// O(n). UTF-8 columns are byte offsets and need no prefix scan.
 struct SourceIndex {
     line_starts: Vec<usize>,
     ascii: bool,
@@ -274,19 +315,33 @@ impl SourceIndex {
         }
     }
 
-    fn line_char(&self, source: &str, byte_offset: usize) -> Option<(u32, u32)> {
+    fn line_char(
+        &self,
+        source: &str,
+        byte_offset: usize,
+        encoding: crate::positions::PositionEncoding,
+    ) -> Option<(u32, u32)> {
         if byte_offset > source.len() {
             return None;
         }
         let line_idx = self.line_starts.partition_point(|&s| s <= byte_offset);
         let line = line_idx.saturating_sub(1);
         let line_start = self.line_starts[line];
-        let char_col = if self.ascii {
-            byte_offset - line_start
-        } else {
-            (self
-                .utf16_prefix(source, byte_offset)
-                .saturating_sub(self.utf16_prefix(source, line_start))) as usize
+        let char_col = match encoding {
+            crate::positions::PositionEncoding::Utf8 => byte_offset - line_start,
+            crate::positions::PositionEncoding::Utf32 => {
+                source[line_start..byte_offset].chars().count()
+            }
+            crate::positions::PositionEncoding::Utf16 => {
+                if self.ascii {
+                    byte_offset - line_start
+                } else {
+                    (self
+                        .utf16_prefix(source, byte_offset)
+                        .saturating_sub(self.utf16_prefix(source, line_start)))
+                        as usize
+                }
+            }
         };
         Some((line as u32, char_col as u32))
     }
@@ -312,6 +367,7 @@ struct SemanticTokenBuilder<'a> {
     index: &'a SourceIndex,
     stdlib: &'a StdlibIndex,
     analysis: &'a Analysis,
+    encoding: crate::positions::PositionEncoding,
     /// Where a span in a *sub*-source (a fenced example block) lands in
     /// `source`; `None` for the document itself.
     span_map: Option<&'a dyn Fn(Span) -> Option<Span>>,
@@ -375,7 +431,9 @@ impl SemanticTokenBuilder<'_> {
                 SyntaxTokenKind::Keyword => (Tok::Keyword, 0),
                 SyntaxTokenKind::Punct => (Tok::Punct, 0),
                 SyntaxTokenKind::Comment => {
-                    if t.text.trim_start().starts_with("##") {
+                    if crate::directives::is_directive_comment(&t.text) {
+                        self.add_directive_comment(t.span, &t.text);
+                    } else if t.text.trim_start().starts_with("##") {
                         // A doc comment: highlight its structure (section
                         // titles, fenced example code) on top of the
                         // plain comment token.
@@ -387,6 +445,108 @@ impl SemanticTokenBuilder<'_> {
                 }
             };
             self.add(t.span, tok, mods);
+        }
+    }
+
+    /// Directives are comments lexically, but their punctuation, name and
+    /// string arguments have their own semantic meaning.  Emit the comment
+    /// for the gaps and decorated/string tokens for those ranges; this avoids
+    /// illegal LSP token overlaps and also works for malformed directives being
+    /// edited.
+    fn add_directive_comment(&mut self, span: Span, text: &str) {
+        let Some(hash) = text.find('#') else {
+            return self.add(span, Tok::Comment, 0);
+        };
+        let open_len = if text[hash..].starts_with("#![") || text[hash..].starts_with("##[") {
+            3
+        } else {
+            2
+        };
+        let mut name_start = hash + open_len;
+        while name_start < text.len() && text.as_bytes()[name_start].is_ascii_whitespace() {
+            name_start += 1;
+        }
+        let mut name_end = name_start;
+        while name_end < text.len()
+            && (text.as_bytes()[name_end].is_ascii_alphanumeric()
+                || matches!(text.as_bytes()[name_end], b'_' | b':' | b'-'))
+        {
+            name_end += 1;
+        }
+        let mut covered = Vec::new();
+        if name_start < name_end {
+            covered.push((span.start + name_start, span.start + name_end));
+        }
+        let mut strings = Vec::new();
+        let mut cursor = name_end;
+        while cursor < text.len() {
+            let character = text[cursor..].chars().next().unwrap();
+            if character != '"' {
+                cursor += character.len_utf8();
+                continue;
+            }
+            let string_start = cursor;
+            cursor += 1;
+            let mut escaped = false;
+            let mut closed = false;
+            while cursor < text.len() {
+                let character = text[cursor..].chars().next().unwrap();
+                cursor += character.len_utf8();
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if character == '%' {
+                    escaped = true;
+                    continue;
+                }
+                if character == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if closed {
+                strings.push((span.start + string_start, span.start + cursor));
+                covered.push((span.start + string_start, span.start + cursor));
+            } else {
+                break;
+            }
+        }
+
+        // The opener and closing bracket are directive syntax, not ordinary
+        // comment text.  Emit each opener character separately so `#`, `[`,
+        // and `]` all receive the decorator treatment (including both hashes
+        // in the doc-comment-style form).  Do not mistake a bracket inside a
+        // malformed string for the directive's closing bracket.
+        let mut punctuation = Vec::new();
+        for index in hash..hash + open_len {
+            punctuation.push((span.start + index, span.start + index + 1));
+        }
+        let trimmed_len = text.trim_end().len();
+        if trimmed_len > hash + open_len && text.as_bytes()[trimmed_len - 1] == b']' {
+            let close = span.start + trimmed_len - 1;
+            let inside_string = strings
+                .iter()
+                .any(|(start, end)| *start <= close && close < *end);
+            if !inside_string {
+                punctuation.push((close, close + 1));
+            }
+        }
+        covered.extend(punctuation.iter().copied());
+        covered.sort_unstable();
+        self.add_comment_gaps(span, &covered);
+        for (start, end) in punctuation {
+            self.add(Span::new(start, end), Tok::Decorator, 0);
+        }
+        if name_start < name_end {
+            self.add(
+                Span::new(span.start + name_start, span.start + name_end),
+                Tok::Decorator,
+                0,
+            );
+        }
+        for (start, end) in strings {
+            self.add(Span::new(start, end), Tok::String, 0);
         }
     }
 
@@ -552,6 +712,7 @@ impl SemanticTokenBuilder<'_> {
             index: self.index,
             stdlib: self.stdlib,
             analysis: &analysis,
+            encoding: self.encoding,
             span_map,
             raw: Vec::new(),
             doc_section: None,
@@ -769,16 +930,25 @@ impl SemanticTokenBuilder<'_> {
     /// inside `stmt` (import module names, mesh/param names when the AST
     /// has no name span).
     fn after_keyword(&self, stmt: Span, keyword: &str) -> Span {
-        let bytes = self.source.as_bytes();
         let mut i = stmt.start + keyword.len();
-        while i < stmt.end && (bytes[i] as char).is_whitespace() {
-            i += 1;
+        while i < stmt.end {
+            let Some(character) = self.source[i..].chars().next() else {
+                break;
+            };
+            if !character.is_whitespace() {
+                break;
+            }
+            i += character.len_utf8();
         }
         let start = i;
-        while i < stmt.end
-            && ((bytes[i] as char).is_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
-        {
-            i += 1;
+        while i < stmt.end {
+            let Some(character) = self.source[i..].chars().next() else {
+                break;
+            };
+            if !(character.is_alphanumeric() || character == '_' || character == '.') {
+                break;
+            }
+            i += character.len_utf8();
         }
         Span::new(start, i)
     }
@@ -801,11 +971,16 @@ impl SemanticTokenBuilder<'_> {
             return;
         }
         if let Some((line, char)) = self.line_char(span.start) {
-            // LSP token lengths are UTF-16 code units, not bytes.
-            let length = self.source[span.start..span.end]
-                .chars()
-                .map(|c| c.len_utf16() as u32)
-                .sum();
+            let length = match self.encoding {
+                crate::positions::PositionEncoding::Utf8 => (span.end - span.start) as u32,
+                crate::positions::PositionEncoding::Utf32 => {
+                    self.source[span.start..span.end].chars().count() as u32
+                }
+                crate::positions::PositionEncoding::Utf16 => self.source[span.start..span.end]
+                    .chars()
+                    .map(|c| c.len_utf16() as u32)
+                    .sum(),
+            };
             self.raw.push(RawToken {
                 line,
                 char,
@@ -816,10 +991,10 @@ impl SemanticTokenBuilder<'_> {
         }
     }
 
-    /// (line, UTF-16 character) of a byte offset. LSP wants UTF-16 code
-    /// units, so a `é` counts as one unit, not its two bytes.
+    /// (line, character) of a byte offset in the negotiated encoding.
     fn line_char(&self, byte_offset: usize) -> Option<(u32, u32)> {
-        self.index.line_char(self.source, byte_offset)
+        self.index
+            .line_char(self.source, byte_offset, self.encoding)
     }
 }
 

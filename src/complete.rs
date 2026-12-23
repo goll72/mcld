@@ -13,7 +13,6 @@
 
 use crate::ast::{Expression, Statement};
 use crate::document::Document;
-use crate::positions::{byte_range_to_lsp, position_to_byte};
 use crate::state::{Docs, State};
 use crate::stdlib::{ModuleIndex, SymKind, Symbol};
 use async_lsp::lsp_types::{
@@ -52,6 +51,9 @@ enum CompletionResolveData {
         name: String,
         start: usize,
         end: usize,
+    },
+    Lint {
+        code: String,
     },
 }
 
@@ -137,6 +139,11 @@ fn resolve_completion_item_inner(
                 Some(docs) => markdown_documentation(docs),
                 None => Documentation::String(path.display().to_string()),
             });
+        }
+        CompletionResolveData::Lint { code } => {
+            if let Some(documentation) = crate::lint_codes::markdown(&code) {
+                item.documentation = Some(markdown_documentation(documentation));
+            }
         }
         CompletionResolveData::Local {
             uri,
@@ -428,7 +435,7 @@ const SECTIONS: &[&str] = &[
 
 fn doc_items(doc: &Document, byte: usize, ctx: &DocCtx) -> Vec<CompletionItem> {
     let mut items = Vec::new();
-    let range = byte_range_to_lsp(&doc.rope, replace_range(doc, byte));
+    let range = doc.byte_range_to_lsp(replace_range(doc, byte));
     let edit = |new_text: String| CompletionTextEdit::Edit(TextEdit { range, new_text });
 
     match ctx {
@@ -524,6 +531,121 @@ fn section_detail(sec: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirectiveCompletionContext {
+    Invalid,
+    Name {
+        replace: std::ops::Range<usize>,
+        prefix: String,
+        full_directive: bool,
+    },
+    Arguments {
+        replace: std::ops::Range<usize>,
+        prefix: String,
+        quoted: bool,
+    },
+}
+
+/// Recognize a directive being typed without requiring a valid CST node.
+/// This is intentionally lexical: an incomplete `#[` is still useful completion
+/// context even though tree-sitter may recover it as an error.
+fn directive_completion_context(doc: &Document, byte: usize) -> Option<DirectiveCompletionContext> {
+    let text = doc.text();
+    let line_start = text[..byte].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let before = text.get(line_start..byte)?;
+    let leading = before.len() - before.trim_start().len();
+    let start = line_start + leading;
+    let rest = text.get(start..byte)?;
+    let (opener_len, full_directive) = if rest.starts_with("#![") {
+        (3, false)
+    } else if rest.starts_with("##[") {
+        // Doc-comment-style next-item directive.  Do not intercept a bare
+        // `##`, which still belongs to doc-comment completion.
+        (3, false)
+    } else if rest.starts_with("#[") {
+        (2, false)
+    } else if rest == "#" {
+        (1, true)
+    } else if rest == "#!" {
+        (2, true)
+    } else {
+        // Ordinary comments and code are not directive completion contexts.
+        return None;
+    };
+    let open_end = start + opener_len;
+    let after_open = text.get(open_end..byte)?;
+    if after_open.contains(']') {
+        return Some(DirectiveCompletionContext::Invalid);
+    }
+
+    if let Some(open_paren) = after_open.find('(') {
+        let name = after_open[..open_paren].trim();
+        if name != "suppress" || after_open[open_paren + 1..].contains(')') {
+            return Some(DirectiveCompletionContext::Invalid);
+        }
+        let args_start = open_end + open_paren + 1;
+        let args = text.get(args_start..byte)?;
+        // Find an unclosed string argument.  Monocurl uses `%` for string
+        // escapes, so skip the escaped character while scanning.
+        let mut quote = None;
+        let mut escaped = false;
+        for (index, character) in args.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if character == '%' && quote.is_some() {
+                escaped = true;
+                continue;
+            }
+            if character == '"' {
+                if quote.is_some() {
+                    quote = None;
+                } else {
+                    quote = Some(index);
+                }
+            }
+        }
+        if let Some(quote_start) = quote {
+            let replace_start = args_start + quote_start + 1;
+            return Some(DirectiveCompletionContext::Arguments {
+                replace: replace_start..byte,
+                prefix: text.get(replace_start..byte)?.to_string(),
+                quoted: true,
+            });
+        }
+        let argument_start = args
+            .rfind(|character| matches!(character, '(' | ','))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let whitespace = args[argument_start..]
+            .len()
+            .saturating_sub(args[argument_start..].trim_start().len());
+        let replace_start = args_start + argument_start + whitespace;
+        return Some(DirectiveCompletionContext::Arguments {
+            replace: replace_start..byte,
+            prefix: text.get(replace_start..byte)?.trim().to_string(),
+            quoted: false,
+        });
+    }
+
+    // We are still in the directive name.  Leading whitespace is allowed,
+    // but whitespace in the middle of a name ends this completion context.
+    let name_offset = after_open
+        .find(|character: char| !character.is_whitespace())
+        .unwrap_or(after_open.len());
+    let replace_start = open_end + name_offset;
+    let prefix = text.get(replace_start..byte)?;
+    if prefix.chars().any(char::is_whitespace) {
+        return Some(DirectiveCompletionContext::Invalid);
+    }
+    Some(DirectiveCompletionContext::Name {
+        replace: replace_start..byte,
+        prefix: prefix.to_string(),
+        full_directive,
+    })
+}
+
 impl<'a> CompletionContext<'a> {
     pub fn new(state: &'a State, doc: &'a Document, position: Position) -> Self {
         Self {
@@ -534,7 +656,10 @@ impl<'a> CompletionContext<'a> {
     }
 
     pub fn provide(&self) -> Vec<CompletionItem> {
-        let byte = position_to_byte(&self.doc.rope, self.position);
+        let byte = self.doc.position_to_byte(self.position);
+        if let Some(context) = directive_completion_context(self.doc, byte) {
+            return self.directive_items(context);
+        }
         let ctx = doc_context(self.doc, byte);
         if ctx != DocCtx::None {
             let mut items = doc_items(self.doc, byte, &ctx);
@@ -575,9 +700,87 @@ impl<'a> CompletionContext<'a> {
             .collect()
     }
 
-    /// The byte range of the module path being typed, when the cursor sits in
-    /// one — right after the `import` keyword of an import statement, on its
-    /// dotted path. `None` anywhere else.
+    /// Build items for the directive name or diagnostic-code argument at the
+    /// cursor.  Invalid/misplaced directive text returns no items rather than
+    /// falling through to unrelated symbol completion.
+    fn directive_items(&self, context: DirectiveCompletionContext) -> Vec<CompletionItem> {
+        match context {
+            DirectiveCompletionContext::Invalid => Vec::new(),
+            DirectiveCompletionContext::Name {
+                replace,
+                prefix,
+                full_directive,
+            } => {
+                let edit = |new_text: String| {
+                    CompletionTextEdit::Edit(TextEdit {
+                        range: self.doc.byte_range_to_lsp(replace.clone()),
+                        new_text,
+                    })
+                };
+                ["fmt::skip", "suppress"]
+                    .into_iter()
+                    .filter(|name| name.starts_with(&prefix))
+                    .map(|name| {
+                        // The opener is already present in the source.  In
+                        // particular, completing after `#` must not insert a
+                        // second hash; the user can add one for `##[...]`.
+                        let arguments = if name == "suppress" { "()" } else { "" };
+                        let new_text = if full_directive {
+                            format!("[{name}{arguments}]")
+                        } else {
+                            format!("{name}{arguments}")
+                        };
+                        CompletionItem {
+                            label: name.to_string(),
+                            kind: Some(CompletionItemKind::KEYWORD),
+                            detail: Some("Monocurl directive".to_string()),
+                            documentation: crate::directives::markdown(name)
+                                .map(markdown_documentation),
+                            text_edit: Some(edit(new_text)),
+                            ..Default::default()
+                        }
+                    })
+                    .collect()
+            }
+            DirectiveCompletionContext::Arguments {
+                replace,
+                prefix,
+                quoted,
+            } => {
+                let edit = |new_text: String| {
+                    CompletionTextEdit::Edit(TextEdit {
+                        range: self.doc.byte_range_to_lsp(replace.clone()),
+                        new_text,
+                    })
+                };
+                crate::directives::DirectiveSet::suppressible_codes()
+                    .iter()
+                    .filter(|code| code.starts_with(&prefix))
+                    .map(|code| {
+                        let new_text = if quoted {
+                            (*code).to_string()
+                        } else {
+                            format!("\"{code}\"")
+                        };
+                        let documentation =
+                            crate::lint_codes::markdown(code).map(markdown_documentation);
+                        CompletionItem {
+                            label: (*code).to_string(),
+                            kind: Some(CompletionItemKind::CONSTANT),
+                            detail: Some("diagnostic code for suppress".to_string()),
+                            documentation,
+                            data: Some(completion_data(CompletionResolveData::Lint {
+                                code: (*code).to_string(),
+                            })),
+                            text_edit: Some(edit(new_text)),
+                            ..Default::default()
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+
     /// The byte range of the module path being typed, when the cursor sits in
     /// one — right after the `import` keyword of an import statement, on its
     /// dotted path. `None` anywhere else.
@@ -639,12 +842,12 @@ impl<'a> CompletionContext<'a> {
         let prefix: String = self
             .doc
             .text()
-            .get(replace.start..position_to_byte(&self.doc.rope, self.position))
+            .get(replace.start..self.doc.position_to_byte(self.position))
             .unwrap_or("")
             .trim_start()
             .to_string();
         let edit = |new_text: String| TextEdit {
-            range: byte_range_to_lsp(&self.doc.rope, replace.clone()),
+            range: self.doc.byte_range_to_lsp(replace.clone()),
             new_text,
         };
         let stdlib = &self.state.stdlib;
@@ -778,7 +981,7 @@ impl<'a> CompletionContext<'a> {
         // definition's identity is enough to recompute its detail and docs on
         // resolve without retaining a borrow of the analysis in `data`.
         let analysis = self.doc.analysis(&self.state.stdlib);
-        let byte = position_to_byte(&self.doc.rope, self.position);
+        let byte = self.doc.position_to_byte(self.position);
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for d in analysis.definitions_visible_at(byte) {
@@ -839,7 +1042,7 @@ impl<'a> CompletionContext<'a> {
     /// (before the first non-import statement), for auto-import.
     fn import_edit(&self, mi: &ModuleIndex) -> Option<TextEdit> {
         let insert_byte = self.import_insert_byte();
-        let range = byte_range_to_lsp(&self.doc.rope, insert_byte..insert_byte);
+        let range = self.doc.byte_range_to_lsp(insert_byte..insert_byte);
         Some(TextEdit {
             range,
             new_text: format!("import {}\n", mi.name),
@@ -854,7 +1057,7 @@ impl<'a> CompletionContext<'a> {
 
     fn direction_suffix_items(&self) -> Vec<CompletionItem> {
         // Only after a digit (e.g. `1r`, `2.5u`).
-        let byte = position_to_byte(&self.doc.rope, self.position);
+        let byte = self.doc.position_to_byte(self.position);
         let word = typed_word(self.doc, byte);
         if !word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             return Vec::new();
@@ -883,7 +1086,7 @@ impl<'a> CompletionContext<'a> {
     /// Member completion after `.`: attribute names used elsewhere on a base
     /// with the same name (heuristic — MCL is dynamic).
     fn member_items(&self) -> Vec<CompletionItem> {
-        let byte = position_to_byte(&self.doc.rope, self.position);
+        let byte = self.doc.position_to_byte(self.position);
         let text = self.doc.text();
         let Some(before) = text.get(..byte) else {
             return Vec::new();

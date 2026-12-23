@@ -9,27 +9,47 @@
 #![allow(deprecated)]
 
 use crate::ast::{Ast, AstItem, Expression, LambdaBody, Pattern, Span, Statement};
+use crate::positions::PositionEncoding;
 use async_lsp::lsp_types::{DocumentSymbol, Range, SymbolKind};
 use ropey::Rope;
 
-/// Build document symbols for a document.
+/// Build document symbols for a document using the protocol default (UTF-16).
 pub fn build_document_symbols(ast: &Ast, rope: &Rope) -> Vec<DocumentSymbol> {
-    build_document_symbols_with_comments(ast, rope, &[])
+    build_document_symbols_with_encoding(ast, rope, PositionEncoding::Utf16)
+}
+
+/// Build document symbols using an explicit negotiated position encoding.
+pub fn build_document_symbols_with_encoding(
+    ast: &Ast,
+    rope: &Rope,
+    encoding: PositionEncoding,
+) -> Vec<DocumentSymbol> {
+    build_document_symbols_with_comments_and_encoding(ast, rope, &[], encoding)
 }
 
 /// Build document symbols, enriching bindings with preceding `##` doc
-/// summaries when `comments` are provided.
+/// summaries when `comments` are provided (UTF-16 default).
 pub fn build_document_symbols_with_comments(
     ast: &Ast,
     rope: &Rope,
     comments: &[crate::parse::Comment],
+) -> Vec<DocumentSymbol> {
+    build_document_symbols_with_comments_and_encoding(ast, rope, comments, PositionEncoding::Utf16)
+}
+
+/// Encoding-aware variant of [`build_document_symbols_with_comments`].
+pub fn build_document_symbols_with_comments_and_encoding(
+    ast: &Ast,
+    rope: &Rope,
+    comments: &[crate::parse::Comment],
+    encoding: PositionEncoding,
 ) -> Vec<DocumentSymbol> {
     let source = if comments.is_empty() {
         String::new()
     } else {
         rope.to_string()
     };
-    let mut builder = DocumentSymbolBuilder::new(rope, &source, comments);
+    let mut builder = DocumentSymbolBuilder::new(rope, &source, comments, encoding);
     builder.visit_ast(ast);
     builder.symbols
 }
@@ -38,15 +58,22 @@ struct DocumentSymbolBuilder<'a> {
     rope: &'a Rope,
     source: &'a str,
     comments: &'a [crate::parse::Comment],
+    encoding: PositionEncoding,
     symbols: Vec<DocumentSymbol>,
 }
 
 impl<'a> DocumentSymbolBuilder<'a> {
-    fn new(rope: &'a Rope, source: &'a str, comments: &'a [crate::parse::Comment]) -> Self {
+    fn new(
+        rope: &'a Rope,
+        source: &'a str,
+        comments: &'a [crate::parse::Comment],
+        encoding: PositionEncoding,
+    ) -> Self {
         Self {
             rope,
             source,
             comments,
+            encoding,
             symbols: Vec::new(),
         }
     }
@@ -396,7 +423,11 @@ impl<'a> DocumentSymbolBuilder<'a> {
     }
 
     fn span_to_range(&self, span: Span) -> Range {
-        crate::positions::byte_range_to_lsp(self.rope, span.start..span.end)
+        crate::positions::byte_range_to_lsp_with_encoding(
+            self.rope,
+            span.start..span.end,
+            self.encoding,
+        )
     }
 
     fn pattern_selection(&self, p: &Pattern) -> Range {

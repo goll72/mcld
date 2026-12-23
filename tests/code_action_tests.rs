@@ -449,7 +449,7 @@ fn organize_imports_sorts_and_dedupes() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
     let stdlib = StdlibIndex::build();
-    let cursor = src.find("print").unwrap();
+    let cursor = src.find("std.util").unwrap();
     let c = ctx(&[], cursor);
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
     let org = actions
@@ -491,7 +491,7 @@ fn organize_imports_respects_only_filter() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
     let stdlib = StdlibIndex::build();
-    let cursor = src.find("print").unwrap();
+    let cursor = src.find("std.util").unwrap();
 
     let quickfix = vec![async_lsp::lsp_types::CodeActionKind::QUICKFIX];
     let c = mcld::code_actions::Context {
@@ -531,6 +531,103 @@ fn organize_imports_respects_only_filter() {
             "source-only request excludes quickfixes"
         );
     }
+}
+
+#[test]
+fn organize_imports_requires_import_statement_context() {
+    let src = "import std.util\n# between imports\nimport std.color\nlet x = 1\nprint x\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    for cursor in [
+        src.find("# between imports").unwrap(),
+        src.find("let x").unwrap(),
+        src.find("print").unwrap(),
+    ] {
+        let c = ctx(&[], cursor);
+        let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.kind != code_actions::ActionKind::OrganizeImports),
+            "organize imports offered outside an import statement at byte {cursor}"
+        );
+    }
+    let c = ctx(&[], src.find("std.color").unwrap());
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    assert!(actions
+        .iter()
+        .any(|action| action.kind == code_actions::ActionKind::OrganizeImports));
+}
+
+#[test]
+fn organize_imports_preserves_comments_and_blank_line_groups() {
+    let src = "import std.zeta # zeta trailing\n# alpha docs\nimport std.alpha\n\n# beta docs\nimport std.yeta\nimport std.beta\nlet x = 1\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let c = ctx(&[], src.find("std.zeta").unwrap());
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let org = actions
+        .iter()
+        .find(|action| action.kind == code_actions::ActionKind::OrganizeImports)
+        .expect("organize imports action");
+    let expected = "# alpha docs\nimport std.alpha\nimport std.zeta # zeta trailing\n\nimport std.beta\n# beta docs\nimport std.yeta";
+    assert_eq!(org.new_text, expected);
+    let edited = format!("{}{}{}", &src[..org.start], org.new_text, &src[org.end..]);
+    assert_eq!(
+        edited,
+        "# alpha docs\nimport std.alpha\nimport std.zeta # zeta trailing\n\nimport std.beta\n# beta docs\nimport std.yeta\nlet x = 1\n"
+    );
+}
+
+#[test]
+fn organize_imports_does_not_reorder_across_blank_line_groups() {
+    let src = "import std.zeta\n\nimport std.alpha\nlet x = 1\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let c = ctx(&[], src.find("std.zeta").unwrap());
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    assert!(actions
+        .iter()
+        .all(|action| action.kind != code_actions::ActionKind::OrganizeImports));
+}
+
+#[test]
+fn organize_imports_preserves_standalone_comment_groups() {
+    let src = "import std.z\n\n# standalone\n\n\nimport std.b\nimport std.a\nlet x = 1\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let c = ctx(&[], src.find("std.b").unwrap());
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let org = actions
+        .iter()
+        .find(|action| action.kind == code_actions::ActionKind::OrganizeImports)
+        .expect("organize imports action");
+    let edited = format!("{}{}{}", &src[..org.start], org.new_text, &src[org.end..]);
+    let expected = src.replacen(
+        "import std.b\nimport std.a",
+        "import std.a\nimport std.b",
+        1,
+    );
+    assert_eq!(edited, expected);
+}
+
+#[test]
+fn organize_imports_preserves_crlf_when_sorting() {
+    let src = "import std.z\r\nimport std.a";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let c = ctx(&[], src.find("std.z").unwrap());
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let org = actions
+        .iter()
+        .find(|action| action.kind == code_actions::ActionKind::OrganizeImports)
+        .expect("organize imports action");
+    assert_eq!(org.new_text, "import std.a\r\nimport std.z");
 }
 
 /// Already-sorted, unique imports need no organize-imports action.

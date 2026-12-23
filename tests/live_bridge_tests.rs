@@ -18,6 +18,8 @@ use tokio::sync::mpsc;
 const TOKEN: &str = "test-secret-token";
 const TIMEOUT: Duration = Duration::from_secs(8);
 
+type TestStdout = tokio::io::BufReader<tokio::process::ChildStdout>;
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -288,46 +290,35 @@ async fn handshake(
     Ok(())
 }
 
-async fn read_lsp_message(stdout: &mut tokio::process::ChildStdout) -> Value {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8192];
+async fn read_lsp_message<R>(stdout: &mut BufReader<R>) -> Value
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    // Keep the BufReader alive across calls.  A single OS read can contain
+    // several LSP frames; returning one frame must not discard the others.
+    let mut content_length = None;
     loop {
-        if let Some(message) = try_parse_lsp(&buf) {
-            return message;
-        }
+        let mut line = String::new();
         let read = stdout
-            .read(&mut chunk)
+            .read_line(&mut line)
             .await
-            .expect("read from mcld stdout");
-        if read == 0 {
-            panic!(
-                "mcld closed stdout; buffered: {:?}",
-                String::from_utf8_lossy(&buf)
-            );
+            .expect("read LSP header from mcld stdout");
+        assert!(read > 0, "mcld closed stdout while reading LSP headers");
+        if line == "\r\n" || line == "\n" {
+            break;
         }
-        buf.extend_from_slice(&chunk[..read]);
+        let lower = line.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("content-length:") {
+            content_length = Some(value.trim().parse::<usize>().expect("LSP Content-Length"));
+        }
     }
-}
-
-fn try_parse_lsp(buf: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(buf);
-    let header_end = text.find("\r\n\r\n").or_else(|| text.find("\n\n"))?;
-    let header = text[..header_end].to_ascii_lowercase();
-    let len: usize = header
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length:"))
-        .and_then(|value| value.trim().parse().ok())?;
-    let body_start = header_end
-        + if text[header_end..].starts_with("\r\n\r\n") {
-            4
-        } else {
-            2
-        };
-    if buf.len() < body_start + len {
-        return None;
-    }
-    let body = String::from_utf8_lossy(&buf[body_start..body_start + len]);
-    serde_json::from_str(&body).ok()
+    let len = content_length.expect("LSP Content-Length header");
+    let mut body = vec![0u8; len];
+    stdout
+        .read_exact(&mut body)
+        .await
+        .expect("read LSP body from mcld stdout");
+    serde_json::from_slice(&body).expect("valid JSON-RPC frame")
 }
 
 async fn write_lsp_message(stdin: &mut tokio::process::ChildStdin, message: Value) {
@@ -339,7 +330,7 @@ async fn write_lsp_message(stdin: &mut tokio::process::ChildStdin, message: Valu
 
 async fn lsp_request(
     stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut tokio::process::ChildStdout,
+    stdout: &mut TestStdout,
     id: i64,
     method: &str,
     params: Value,
@@ -357,7 +348,7 @@ async fn lsp_request(
     }
 }
 
-async fn wait_lsp_response(stdout: &mut tokio::process::ChildStdout, id: i64) -> Value {
+async fn wait_lsp_response(stdout: &mut TestStdout, id: i64) -> Value {
     loop {
         let message = read_lsp_message(stdout).await;
         if message.get("id").and_then(Value::as_i64) == Some(id) {
@@ -374,15 +365,17 @@ async fn lsp_notify(stdin: &mut tokio::process::ChildStdin, method: &str, params
     .await;
 }
 
-fn spawn_mcld(
+fn spawn_mcld(live_dir: &Path) -> (Child, tokio::process::ChildStdin, TestStdout) {
+    spawn_mcld_with_mode(live_dir, None)
+}
+
+fn spawn_mcld_with_mode(
     live_dir: &Path,
-) -> (
-    Child,
-    tokio::process::ChildStdin,
-    tokio::process::ChildStdout,
-) {
+    live_mode: Option<&str>,
+) -> (Child, tokio::process::ChildStdin, TestStdout) {
     let exe = env!("CARGO_BIN_EXE_mcld");
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -391,19 +384,19 @@ fn spawn_mcld(
             std::env::temp_dir().join("mcld-integration-stdlib"),
         )
         .env("MONOCURL_LIVE_DIR", live_dir)
-        .env_remove("MONOCURL_LIVE")
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn mcld");
+        .kill_on_drop(true);
+    if let Some(mode) = live_mode {
+        command.env("MONOCURL_LIVE", mode);
+    } else {
+        command.env_remove("MONOCURL_LIVE");
+    }
+    let mut child = command.spawn().expect("spawn mcld");
     let stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
     (child, stdin, stdout)
 }
 
-async fn initialize_lsp(
-    stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut tokio::process::ChildStdout,
-) {
+async fn initialize_lsp(stdin: &mut tokio::process::ChildStdin, stdout: &mut TestStdout) {
     let init = lsp_request(
         stdin,
         stdout,
@@ -446,7 +439,7 @@ async fn did_open(stdin: &mut tokio::process::ChildStdin, url: &Url, text: &str)
 /// frame's diagnostics and every diagnostics array seen for the URI along the
 /// way (so stale updates can be asserted absent).
 async fn wait_for_diagnostics(
-    stdout: &mut tokio::process::ChildStdout,
+    stdout: &mut TestStdout,
     uri: &Url,
     found: impl Fn(&[Value]) -> bool,
 ) -> (Vec<Value>, Vec<Vec<Value>>) {
@@ -483,6 +476,24 @@ fn pos(line: usize, character: usize, offset: usize) -> Value {
 
 fn range(start: Value, end: Value) -> Value {
     json!({"start": start, "end": end})
+}
+
+#[tokio::test]
+async fn lsp_reader_preserves_coalesced_frames() {
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let first = json!({"jsonrpc":"2.0", "id":1, "result":null});
+    let second = json!({"jsonrpc":"2.0", "method":"textDocument/publishDiagnostics", "params":{}});
+    let mut framed = Vec::new();
+    for message in [&first, &second] {
+        let body = serde_json::to_vec(message).unwrap();
+        framed.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        framed.extend_from_slice(&body);
+    }
+    writer.write_all(&framed).await.unwrap();
+    drop(writer);
+    let mut reader = BufReader::new(reader);
+    assert_eq!(read_lsp_message(&mut reader).await, first);
+    assert_eq!(read_lsp_message(&mut reader).await, second);
 }
 
 #[tokio::test]
@@ -719,6 +730,46 @@ async fn live_bridge_reconnects_to_new_app_instance() {
 }
 
 #[tokio::test]
+async fn live_bridge_replays_close_received_while_disconnected() {
+    let base = unique_temp_dir("close-reconnect");
+    let live_dir = base.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let source_path = base.join("scene.mcs");
+    let text = "print 1\n";
+    std::fs::write(&source_path, text).unwrap();
+    let url = Url::from_file_path(&source_path).unwrap();
+    let started = now_unix_secs();
+
+    let mut first = FakeApp::start(&live_dir, 8111, started).await;
+    let (_child, mut stdin, mut stdout) = spawn_mcld(&live_dir);
+    initialize_lsp(&mut stdin, &mut stdout).await;
+    first.wait_ready().await;
+    did_open(&mut stdin, &url, text).await;
+    let _ = first.expect_request("document/open").await;
+
+    first.close();
+    lsp_notify(
+        &mut stdin,
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": url}}),
+    )
+    .await;
+
+    let mut second = FakeApp::start(&live_dir, 8222, started + 10).await;
+    second.wait_ready().await;
+    let (app_id, params) = second.expect_request_with_id("document/close").await;
+    assert_eq!(
+        mcld::live::normalize_path(Path::new(params["path"].as_str().unwrap())),
+        mcld::live::normalize_path(&source_path)
+    );
+    second.respond(app_id, json!({}));
+
+    second.close();
+    drop(stdin);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
 async fn live_bridge_resyncs_edits_made_before_app_connects() {
     let base = unique_temp_dir("preconnect");
     let live_dir = base.join("live");
@@ -932,6 +983,237 @@ async fn live_bridge_execute_commands_forward_to_app() {
     .await;
     let response = wait_lsp_response(&mut stdout, 14).await;
     assert!(response.get("error").is_some(), "{response}");
+
+    app.close();
+    drop(stdin);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn live_bridge_converts_utf16_app_ranges_for_utf8_clients() {
+    let base = unique_temp_dir("utf8-ranges");
+    let live_dir = base.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let source_path = base.join("scene.mcs");
+    let text = "let s = 1\nprint \"😀\" + s\n";
+    std::fs::write(&source_path, text).unwrap();
+    let url = Url::from_file_path(&source_path).unwrap();
+    let line = text.lines().nth(1).unwrap();
+    let byte_column = line.find(" + s").unwrap() + 3;
+    let utf16_column = line[..byte_column].encode_utf16().count();
+    let line_start = text.find("\nprint").unwrap() + 1;
+    let offset = line_start + byte_column;
+
+    let mut app = FakeApp::start(&live_dir, 9111, now_unix_secs()).await;
+    let (_child, mut stdin, mut stdout) = spawn_mcld(&live_dir);
+    let init = lsp_request(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({"capabilities": {"general": {"positionEncodings": ["utf-8"]}}}),
+    )
+    .await;
+    assert_eq!(init["result"]["capabilities"]["positionEncoding"], "utf-8");
+    lsp_notify(&mut stdin, "initialized", json!({})).await;
+    app.wait_ready().await;
+    did_open(&mut stdin, &url, text).await;
+    let _open = app.expect_request("document/open").await;
+
+    app.send_notification(
+        "diagnostics/changed",
+        json!({
+            "path": source_path,
+            "sync": {"textVersion": 1, "contentHash": mcld::live::content_hash(text), "settled": true},
+            "diagnostics": [{
+                "severity": "error",
+                "source": "runtime",
+                "range": range(
+                    pos(1, utf16_column, offset),
+                    pos(1, utf16_column + 1, offset + 1)
+                ),
+                "title": "Unicode range",
+                "message": "range conversion",
+            }],
+        }),
+    );
+    let (diagnostics, _) = wait_for_diagnostics(&mut stdout, &url, |diagnostics| {
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["message"] == "Unicode range: range conversion")
+    })
+    .await;
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["message"] == "Unicode range: range conversion")
+        .unwrap();
+    assert_eq!(diagnostic["range"]["start"]["character"], byte_column);
+    assert_eq!(diagnostic["range"]["end"]["character"], byte_column + 1);
+
+    app.close();
+    drop(stdin);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn live_bridge_disabled_mode_rejects_commands() {
+    let base = unique_temp_dir("disabled");
+    let live_dir = base.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let (_child, mut stdin, mut stdout) = spawn_mcld_with_mode(&live_dir, Some("0"));
+    initialize_lsp(&mut stdin, &mut stdout).await;
+
+    let response = lsp_request(
+        &mut stdin,
+        &mut stdout,
+        10,
+        "workspace/executeCommand",
+        json!({"command": "mcld.live.documents", "arguments": []}),
+    )
+    .await;
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("disabled or not initialized"),
+        "{response}"
+    );
+
+    drop(stdin);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn live_bridge_disconnected_commands_return_an_error() {
+    let base = unique_temp_dir("disconnected");
+    let live_dir = base.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let (_child, mut stdin, mut stdout) = spawn_mcld(&live_dir);
+    initialize_lsp(&mut stdin, &mut stdout).await;
+
+    let response = lsp_request(
+        &mut stdin,
+        &mut stdout,
+        11,
+        "workspace/executeCommand",
+        json!({"command": "mcld.live.documents", "arguments": []}),
+    )
+    .await;
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("not connected"), "{response}");
+
+    drop(stdin);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn live_bridge_did_close_closes_app_document_and_clears_diagnostics() {
+    let base = unique_temp_dir("close");
+    let live_dir = base.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let source_path = base.join("scene.mcs");
+    let text = "print 1\n";
+    std::fs::write(&source_path, text).unwrap();
+    let url = Url::from_file_path(&source_path).unwrap();
+    let hash = mcld::live::content_hash(text);
+
+    let mut app = FakeApp::start(&live_dir, 7777, now_unix_secs()).await;
+    let (_child, mut stdin, mut stdout) = spawn_mcld(&live_dir);
+    initialize_lsp(&mut stdin, &mut stdout).await;
+    app.wait_ready().await;
+    did_open(&mut stdin, &url, text).await;
+    let _open = app.expect_request("document/open").await;
+
+    app.send_notification(
+        "diagnostics/changed",
+        json!({
+            "path": source_path,
+            "sync": {"textVersion": 1, "contentHash": hash, "settled": true},
+            "diagnostics": [{
+                "severity": "warning",
+                "source": "compile",
+                "range": range(pos(0, 0, 0), pos(0, 1, 1)),
+                "title": "Close test",
+                "message": "diagnostic before close",
+            }],
+        }),
+    );
+    wait_for_diagnostics(&mut stdout, &url, |diagnostics| {
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["message"] == "Close test: diagnostic before close")
+    })
+    .await;
+
+    lsp_notify(
+        &mut stdin,
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": url}}),
+    )
+    .await;
+    let (app_id, params) = app.expect_request_with_id("document/close").await;
+    assert_eq!(
+        mcld::live::normalize_path(Path::new(params["path"].as_str().unwrap())),
+        mcld::live::normalize_path(&source_path)
+    );
+    app.respond(app_id, json!({}));
+    wait_for_diagnostics(&mut stdout, &url, |diagnostics| diagnostics.is_empty()).await;
+
+    app.close();
+    drop(stdin);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn slide_code_lens_requests_and_executes_preview_seek() {
+    let base = unique_temp_dir("code-lens");
+    let live_dir = base.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let source_path = base.join("scene.mcs");
+    let text = "let x = 1\nslide \"one\"\nprint x\nslide \"two\"\nprint x\n";
+    std::fs::write(&source_path, text).unwrap();
+    let url = Url::from_file_path(&source_path).unwrap();
+
+    let mut app = FakeApp::start(&live_dir, 6666, now_unix_secs()).await;
+    let (_child, mut stdin, mut stdout) = spawn_mcld(&live_dir);
+    initialize_lsp(&mut stdin, &mut stdout).await;
+    app.wait_ready().await;
+    did_open(&mut stdin, &url, text).await;
+    let _open = app.expect_request("document/open").await;
+
+    let response = lsp_request(
+        &mut stdin,
+        &mut stdout,
+        20,
+        "textDocument/codeLens",
+        json!({"textDocument": {"uri": url}}),
+    )
+    .await;
+    let lenses = response["result"].as_array().expect("code lens array");
+    assert_eq!(lenses.len(), 2, "{response}");
+    assert_eq!(lenses[0]["range"]["start"]["line"], 1);
+    assert_eq!(lenses[1]["range"]["start"]["line"], 3);
+    let command = lenses[0]["command"].clone();
+    assert_eq!(command["command"], "mcld.live.seek");
+    assert_eq!(command["arguments"][0]["slide"], 1);
+
+    write_lsp_message(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "workspace/executeCommand",
+            "params": {"command": command["command"], "arguments": command["arguments"]},
+        }),
+    )
+    .await;
+    let (app_id, params) = app.expect_request_with_id("playback/seek").await;
+    assert_eq!(params["slide"], 1);
+    assert_eq!(
+        mcld::live::normalize_path(Path::new(params["path"].as_str().unwrap())),
+        mcld::live::normalize_path(&source_path)
+    );
+    app.respond(app_id, json!({}));
+    let executed = wait_lsp_response(&mut stdout, 21).await;
+    assert!(executed.get("error").is_none(), "{executed}");
 
     app.close();
     drop(stdin);

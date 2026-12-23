@@ -175,11 +175,24 @@ impl StdlibIndex {
     }
 
     /// Location of `sym`'s declaration in its module file, with the real
-    /// declaration range — replaces the old zero-range placeholder.
+    /// declaration range — replaces the old zero-range placeholder.  This
+    /// compatibility wrapper uses UTF-16 positions.
     pub fn symbol_location(&self, sym: &Symbol) -> Option<async_lsp::lsp_types::Location> {
+        self.symbol_location_with_encoding(sym, crate::positions::PositionEncoding::Utf16)
+    }
+
+    pub fn symbol_location_with_encoding(
+        &self,
+        sym: &Symbol,
+        encoding: crate::positions::PositionEncoding,
+    ) -> Option<async_lsp::lsp_types::Location> {
         let mi = self.modules.get(sym.module)?;
         let uri = async_lsp::lsp_types::Url::from_file_path(&mi.path).ok()?;
-        let range = crate::positions::byte_range_to_lsp_text(mi.source, sym.span_in_module.clone());
+        let range = crate::positions::byte_range_to_lsp_text_with_encoding(
+            mi.source,
+            sym.span_in_module.clone(),
+            encoding,
+        );
         Some(async_lsp::lsp_types::Location { uri, range })
     }
 }

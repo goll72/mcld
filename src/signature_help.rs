@@ -11,7 +11,6 @@ use crate::analysis;
 use crate::ast::{Expression, IdentifierExpr};
 use crate::cursor;
 use crate::document::Document;
-use crate::positions::position_to_byte;
 use crate::stdlib::{StdlibIndex, Symbol};
 use async_lsp::lsp_types::{
     Documentation, ParameterInformation, ParameterLabel, Position, SignatureHelp,
@@ -24,7 +23,7 @@ pub fn signature_help(
     doc: &Document,
     position: Position,
 ) -> Option<SignatureHelp> {
-    let byte = position_to_byte(&doc.rope, position);
+    let byte = doc.position_to_byte(position);
     let analysis = doc.analysis(stdlib);
 
     // Innermost call: the signature of the call the cursor is actually in.

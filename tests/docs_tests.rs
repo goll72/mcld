@@ -148,6 +148,17 @@ fn stdlib_docs_still_extract() {
 }
 
 #[test]
+fn doc_style_directive_does_not_break_doc_block_attachment() {
+    let src = "## [overview]\n## Summary.\n##[suppress(\"mcld/unused\")]\nlet f = |x| x\n";
+    let (comments, ast) = analyze(src);
+    let docs = extract(src, &comments, &decls(&ast));
+    let f = docs
+        .get("f")
+        .expect("directive must not detach the doc block");
+    assert_eq!(f.overview.as_deref(), Some("Summary."));
+}
+
+#[test]
 fn plain_doc_comment_attaches_as_overview() {
     let src = "## Compute the square.\nlet sq = |x| x * x\n";
     let (comments, ast) = analyze(src);

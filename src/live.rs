@@ -8,7 +8,7 @@
 //!
 //! Spec: <https://github.com/monocurl/monocurl/blob/main/docs/live-protocol.md>
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -520,19 +520,24 @@ async fn connect_to(instance: &Instance) -> Result<(Conn, Vec<Value>), ConnectEr
 
 fn apply_command(
     tracked: &mut HashMap<PathBuf, String>,
+    closed: &mut HashSet<PathBuf>,
     command: BridgeCommand,
 ) -> Option<(PathBuf, String, bool)> {
     match command {
         BridgeCommand::DidOpen { path, text } => {
+            closed.remove(&path);
             tracked.insert(path.clone(), text.clone());
             Some((path, text, false))
         }
         BridgeCommand::DidChange { path, text } => {
+            closed.remove(&path);
             tracked.insert(path.clone(), text.clone());
             Some((path, text, true))
         }
         BridgeCommand::DidClose { path } => {
-            tracked.remove(&path);
+            if tracked.remove(&path).is_some() {
+                closed.insert(path);
+            }
             None
         }
         BridgeCommand::Request {
@@ -612,6 +617,16 @@ async fn send_command(
         .map_err(|error| format!("flushing {method}: {error}"))
 }
 
+async fn send_close(
+    writer: &mut OwnedWriteHalf,
+    next_id: &mut u64,
+    path: &Path,
+) -> Result<(), String> {
+    write_jsonrpc_request(writer, next_id, "document/close", json!({ "path": path }))
+        .await
+        .map(|_| ())
+}
+
 fn response_result(value: &Value) -> Result<Value, String> {
     if let Some(error) = value.get("error") {
         let message = error
@@ -674,6 +689,7 @@ async fn serve_connection(
     pending: Vec<Value>,
     rx: &mut mpsc::UnboundedReceiver<BridgeCommand>,
     tracked: &mut HashMap<PathBuf, String>,
+    closed: &mut HashSet<PathBuf>,
     update: &Arc<dyn Fn(LiveNotification) + Send + Sync>,
 ) -> Result<ServeEnd, String> {
     let Conn {
@@ -691,6 +707,11 @@ async fn serve_connection(
     for (path, text) in tracked.iter() {
         send_command(&mut writer, &mut next_id, path, text, false).await?;
         send_command(&mut writer, &mut next_id, path, text, true).await?;
+    }
+    // A close received while disconnected is still part of the desired
+    // editor state.  Replay it so the app cannot retain a stale open tab.
+    for path in closed.iter() {
+        send_close(&mut writer, &mut next_id, path).await?;
     }
 
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<Result<String, String>>();
@@ -750,8 +771,20 @@ async fn serve_connection(
                             }
                         }
                     }
+                    Some(BridgeCommand::DidClose { path }) => {
+                        apply_command(
+                            tracked,
+                            closed,
+                            BridgeCommand::DidClose {
+                                path: path.clone(),
+                            },
+                        );
+                        send_close(&mut writer, &mut next_id, &path).await?;
+                    }
                     Some(command) => {
-                        if let Some((path, text, changed)) = apply_command(tracked, command) {
+                        if let Some((path, text, changed)) =
+                            apply_command(tracked, closed, command)
+                        {
                             send_command(&mut writer, &mut next_id, &path, &text, changed).await?;
                         }
                     }
@@ -770,6 +803,7 @@ async fn run_bridge(
     update: Arc<dyn Fn(LiveNotification) + Send + Sync>,
 ) {
     let mut tracked: HashMap<PathBuf, String> = HashMap::new();
+    let mut closed: HashSet<PathBuf> = HashSet::new();
 
     loop {
         let mut connected: Option<(Conn, Vec<Value>)> = None;
@@ -813,9 +847,10 @@ async fn run_bridge(
             // Fold edits made while disconnected into the tracked snapshot;
             // the resync below sends the newest buffer to the app.
             while let Ok(command) = rx.try_recv() {
-                apply_command(&mut tracked, command);
+                apply_command(&mut tracked, &mut closed, command);
             }
-            match serve_connection(conn, pending, &mut rx, &mut tracked, &update).await {
+            match serve_connection(conn, pending, &mut rx, &mut tracked, &mut closed, &update).await
+            {
                 Ok(ServeEnd::Shutdown) => return,
                 Ok(ServeEnd::ConnectionClosed) => tracing::debug!("live connection closed"),
                 Err(error) => tracing::debug!(%error, "live connection ended"),
@@ -835,7 +870,7 @@ async fn run_bridge(
                 _ = &mut retry => break,
                 command = rx.recv() => match command {
                     Some(command) => {
-                        apply_command(&mut tracked, command);
+                        apply_command(&mut tracked, &mut closed, command);
                     }
                     None => return,
                 },

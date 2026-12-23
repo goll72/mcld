@@ -100,6 +100,8 @@ file boundaries, and workspace symbols include them.
 | `MCLD_STDLIB_DIR` | Directory where the embedded stdlib is materialized (default `$XDG_RUNTIME_DIR/mcld-stdlib-<uid>` or `$TMPDIR/mcld-stdlib-<uid>`) |
 | `MONOCURL_LIVE` | Set to `0` to disable connecting to the Monocurl desktop app's live bridge |
 | `MONOCURL_LIVE_DIR` | Directory containing the app's discovery files (must match the app) |
+| `MCLD_REAL_LIVE` | Set to `1` to opt in to the real live-bridge integration tests |
+| `MONOCURL_BIN` | Monocurl executable for those tests (default `monocurl`) |
 
 ## Development
 
@@ -108,6 +110,26 @@ cargo test              # unit + integration tests (drives the real binary over 
 cargo check --all-targets
 cargo fmt --check
 ```
+
+The real live-bridge integration tests are opt-in because they launch a desktop
+Monocurl app and need a working graphical display. They use the `monocurl live`
+CLI against a dedicated app and temporary live/config/data/state directories:
+
+```sh
+MCLD_REAL_LIVE=1 cargo test --test real_live_bridge -- --ignored --test-threads=1
+```
+
+Set `MONOCURL_BIN` to use a particular executable (the default is `monocurl`):
+
+```sh
+MCLD_REAL_LIVE=1 MONOCURL_BIN=/path/to/monocurl \
+  cargo test --test real_live_bridge -- --ignored --test-threads=1
+```
+
+These tests remain `#[ignore]`d during ordinary `cargo test`; the serial flag is
+required because each test starts its own app instance. See
+[docs/live-bridge.md](docs/live-bridge.md#real-live-bridge-integration-tests)
+for the scenarios covered.
 
 The workspace index scans `*.mcl` / `*.mcs` files under opened folders
 (skipping `target/`, `.git/`, `node_modules/`, `submodules/`, and hidden dirs;

@@ -20,7 +20,6 @@ use crate::analysis::{Analysis, ParamInfo};
 use crate::ast::{unparen, CallArg, Expression, IdentifierRef, WalkEvent};
 use crate::document::Document;
 use crate::imports::ImportInfo;
-use crate::positions::byte_offset_to_position;
 use crate::scope_lints::{bind_args, resolve_call_params};
 use crate::stdlib::StdlibIndex;
 
@@ -121,7 +120,7 @@ fn collect_call_hints(
         if arg_matches_param_name(&arg.value, &param.name) {
             continue;
         }
-        let position = byte_offset_to_position(&doc.rope, arg.span.start);
+        let position = doc.byte_offset_to_position(arg.span.start);
         if !position_in_range(position, range) {
             continue;
         }

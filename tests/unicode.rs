@@ -1,12 +1,12 @@
 //! W6.2: unicode / multibyte correctness.
 //!
-//! Monocurl identifiers are ASCII (the grammar's IDENT), but strings,
-//! slides and comments carry multibyte text: positions must be byte-exact
-//! and UTF-16 columns must count code units, not bytes.
+//! Monocurl identifiers, strings, slides and comments may all contain
+//! multibyte UTF-8 text: positions must be byte-exact internally and UTF-16
+//! columns must count code units, not bytes.
 
 use async_lsp::lsp_types::Url;
 use mcld::document::Document;
-use mcld::positions::{byte_offset_to_position, byte_range_to_lsp};
+use mcld::positions::{byte_offset_to_position, byte_range_to_lsp, position_to_byte};
 use mcld::stdlib::StdlibIndex;
 use std::path::PathBuf;
 
@@ -134,4 +134,245 @@ fn out_of_range_positions_clamp() {
         async_lsp::lsp_types::Position::new(9999, 9999),
     );
     assert!(byte <= src.len(), "clamped to EOF: {byte}");
+}
+
+#[test]
+fn every_utf8_boundary_round_trips_through_lsp_positions() {
+    for src in [
+        "let s = \"😀é☕\"\n# comment 🥐\nprint s\n",
+        "let café = \"naïve\"\r\nlet emoji = \"😀\"\r\n",
+    ] {
+        let doc = doc_for(src);
+        let mut offsets: Vec<usize> = src.char_indices().map(|(index, _)| index).collect();
+        offsets.push(src.len());
+        for byte in offsets {
+            let position = byte_offset_to_position(&doc.rope, byte);
+            let round_trip = position_to_byte(&doc.rope, position);
+            assert_eq!(
+                round_trip, byte,
+                "source {src:?}, byte {byte}, position {position:?}"
+            );
+            assert!(src.is_char_boundary(round_trip));
+        }
+    }
+}
+
+#[test]
+fn unicode_identifiers_are_defined_used_and_navigable() {
+    let src = "let café = 1\nprint café\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let analysis = doc.analysis(&stdlib);
+    assert!(analysis
+        .definitions()
+        .iter()
+        .any(|definition| definition.name == "café"));
+    assert!(analysis.uses().iter().any(|usage| usage.name == "café"));
+
+    let byte = src.rfind("café").unwrap();
+    let location =
+        mcld::goto::goto_definition(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte))
+            .expect("Unicode identifier definition");
+    assert_eq!(location.range.start.line, 0);
+
+    let hover = mcld::hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte))
+        .expect("Unicode identifier hover");
+    let async_lsp::lsp_types::HoverContents::Markup(markup) = hover.contents else {
+        panic!("expected markup hover");
+    };
+    assert!(markup.value.contains("café"), "{}", markup.value);
+}
+
+#[test]
+fn unicode_identifier_completion() {
+    let src = "let café = 1\nprint caf\n";
+    let doc = doc_for(src);
+    let byte = src.find("caf").unwrap() + "caf".len();
+    let state = mcld::state::State::new(StdlibIndex::build());
+    let items = mcld::complete::CompletionContext::new(
+        &state,
+        &doc,
+        byte_offset_to_position(&doc.rope, byte),
+    )
+    .provide();
+    assert!(items.iter().any(|item| item.label == "café"));
+}
+
+#[test]
+fn incremental_edit_across_emoji_and_unicode_identifier() {
+    let mut doc = doc_for("let café = \"😀😀\"\nlet other = 1\n");
+    let text = doc.text();
+    let start = text.find('"').unwrap() + 1;
+    let range = byte_range_to_lsp(&doc.rope, start..start + 8);
+    doc.apply_change(range, "ok");
+    doc.reparse();
+    assert_eq!(doc.text(), "let café = \"ok\"\nlet other = 1\n");
+    let fresh = mcld::ast_build::build(&doc.tree, &doc.text());
+    assert_eq!(doc.ast, fresh);
+}
+
+#[test]
+fn semantic_tokens_cover_unicode_import_paths() {
+    let src = "import naïve\nlet x = 1\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let analysis = doc.analysis(&stdlib);
+    let tokens = mcld::semantic_tokens::build_semantic_tokens_for_tree(
+        &doc.ast, &doc.tree, src, &stdlib, &analysis,
+    );
+    let positions = mcld::semantic_tokens::token_positions(&tokens);
+    let string_type = mcld::semantic_tokens_legend::token_type_index(
+        &async_lsp::lsp_types::SemanticTokenType::STRING,
+    );
+    assert!(
+        tokens
+            .iter()
+            .zip(&positions)
+            .any(|(token, (line, character, length))| {
+                *line == 0 && *character == 7 && *length == 5 && token.token_type == string_type
+            }),
+        "tokens: {tokens:?}, positions: {positions:?}"
+    );
+}
+
+#[test]
+fn export_scanner_handles_unicode_identifiers_and_comments() {
+    let exports =
+        mcld::imports::scan_exported_names("let naïve = 1\n# 😀 comment\nlet other = 2\n");
+    let names: Vec<_> = exports.into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, vec!["naïve", "other"]);
+}
+
+#[test]
+fn formatter_preserves_unicode_atoms() {
+    let source = "let café=\"😀é\"\nlet   other=1+2\n";
+    let formatted = mcld::formatting::format(source).unwrap();
+    assert!(formatted.contains("let café = \"😀é\""), "{formatted}");
+    assert!(formatted.contains("let other = 1 + 2"), "{formatted}");
+}
+
+#[test]
+fn utf8_position_encoding_round_trips_every_boundary() {
+    let src = "let s = \"😀é\"\nprint s\n";
+    let doc = doc_for(src);
+    let encoding = mcld::positions::PositionEncoding::Utf8;
+    let mut offsets: Vec<usize> = src.char_indices().map(|(index, _)| index).collect();
+    offsets.push(src.len());
+    for byte in offsets {
+        let position =
+            mcld::positions::byte_offset_to_position_with_encoding(&doc.rope, byte, encoding);
+        let line_start = src[..byte].rfind('\n').map(|index| index + 1).unwrap_or(0);
+        assert_eq!(position.character as usize, byte - line_start);
+        assert_eq!(
+            mcld::positions::position_to_byte_with_encoding(&doc.rope, position, encoding),
+            byte
+        );
+    }
+    let after_emoji = src.find('😀').unwrap() + '😀'.len_utf8();
+    let utf8 =
+        mcld::positions::byte_offset_to_position_with_encoding(&doc.rope, after_emoji, encoding);
+    let utf16 = byte_offset_to_position(&doc.rope, after_emoji);
+    assert!(utf8.character > utf16.character);
+}
+
+#[test]
+fn utf8_document_edits_use_byte_columns() {
+    let mut doc = doc_for("let s = \"😀😀\"\nlet other = 1\n")
+        .with_position_encoding(mcld::positions::PositionEncoding::Utf8);
+    let text = doc.text();
+    let start = text.find('"').unwrap() + 1;
+    let range = doc.byte_range_to_lsp(start..start + 8);
+    doc.apply_change(range, "ok");
+    doc.reparse();
+    assert_eq!(doc.text(), "let s = \"ok\"\nlet other = 1\n");
+}
+
+#[test]
+fn utf8_semantic_tokens_use_byte_columns_and_lengths() {
+    let src = "let s = 1\nprint \"😀\" + s\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let analysis = doc.analysis(&stdlib);
+    let syntax = mcld::parse::syntax_tokens(&doc.tree, src);
+    let encoding = mcld::positions::PositionEncoding::Utf8;
+    let tokens = mcld::semantic_tokens::build_semantic_tokens_with_encoding(
+        &doc.ast, src, &stdlib, &analysis, &syntax, encoding,
+    );
+    let positions = mcld::semantic_tokens::token_positions(&tokens);
+    let line_start = src.find("\nprint").unwrap() + 1;
+    let expected_byte = line_start + src[line_start..].rfind('s').unwrap();
+    let expected =
+        mcld::positions::byte_offset_to_position_with_encoding(&doc.rope, expected_byte, encoding);
+    assert!(
+        positions.iter().any(|(line, character, length)| {
+            *line == expected.line && *character == expected.character && *length == 1
+        }),
+        "positions: {positions:?}, expected: {expected:?}"
+    );
+}
+
+#[test]
+fn utf8_symbol_builders_use_encoded_name_lengths() {
+    let src = "let café = 1\n";
+    let doc = doc_for(src);
+    let encoding = mcld::positions::PositionEncoding::Utf8;
+    let symbols =
+        mcld::document_symbols::build_document_symbols_with_encoding(&doc.ast, &doc.rope, encoding);
+    let symbol = symbols.iter().find(|symbol| symbol.name == "café").unwrap();
+    assert_eq!(
+        symbol.selection_range.end.character - symbol.selection_range.start.character,
+        "café".len() as u32
+    );
+
+    let workspace = mcld::workspace::WorkspaceIndex::new();
+    let docs = [(&doc.url, &doc)];
+    let workspace_symbols = mcld::workspace_symbols::build_workspace_symbols_with_encoding(
+        "café",
+        &docs,
+        &StdlibIndex::build(),
+        &workspace,
+        encoding,
+    );
+    let symbol = workspace_symbols
+        .iter()
+        .find(|symbol| symbol.name == "let café")
+        .unwrap();
+    assert_eq!(symbol.location.range.start.character, 0);
+    assert_eq!(
+        symbol.location.range.end.character,
+        src.trim_end().len() as u32
+    );
+}
+
+#[test]
+fn utf8_goto_uses_byte_ranges() {
+    let src = "let café = 1\nprint café\n";
+    let doc = doc_for(src).with_position_encoding(mcld::positions::PositionEncoding::Utf8);
+    let byte = src.rfind("café").unwrap();
+    let location = mcld::goto::goto_definition(
+        &StdlibIndex::build(),
+        &doc,
+        doc.byte_offset_to_position(byte),
+    )
+    .expect("Unicode definition");
+    assert_eq!(
+        location.range.end.character - location.range.start.character,
+        "café".len() as u32
+    );
+}
+
+#[test]
+fn utf16_positions_never_split_a_surrogate_pair() {
+    let src = "let s = \"😀\"\n";
+    let doc = doc_for(src);
+    let emoji = src.find('😀').unwrap();
+    let start = byte_offset_to_position(&doc.rope, emoji);
+    for character in start.character..=start.character + 2 {
+        let byte = position_to_byte(
+            &doc.rope,
+            async_lsp::lsp_types::Position::new(start.line, character),
+        );
+        assert!(byte <= src.len());
+        assert!(src.is_char_boundary(byte), "split UTF-8 scalar at {byte}");
+    }
 }

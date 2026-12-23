@@ -429,6 +429,21 @@ fn completion_lambda_local_is_a_function() {
 }
 
 #[test]
+fn completion_inferred_curried_lambda_is_a_function() {
+    let src = "let f = |x, y| |z| x - y / z\nlet g = f(1, 2)\nprint g\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let byte = doc.text().find("print g").unwrap() + "print ".len();
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let state = make_state(stdlib);
+    let items = complete::CompletionContext::new(&state, &doc, pos).provide();
+    let g = items.iter().find(|i| i.label == "g").expect("local g");
+    let g = resolve(&state, &doc, g);
+    assert_eq!(g.kind, Some(CompletionItemKind::FUNCTION));
+    assert_eq!(g.detail.as_deref(), Some("|z|"));
+}
+
+#[test]
 fn import_module_completion_enters_module_context() {
     // Cursor right after `import ` on a fresh line: the completion should
     // enter import-context mode (only modules offered, no symbols like Circle/PI).

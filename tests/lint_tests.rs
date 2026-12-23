@@ -21,6 +21,16 @@ fn messages_in(src: &str, ext: &str) -> Vec<String> {
 }
 
 #[test]
+fn inferred_function_parameters_are_used_for_call_validation() {
+    let msgs = messages("let f = |x, y| |z| x - y / z\nlet g = f(1, 2)\nprint g()\n");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("too few arguments: expected at least 1, got 0")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
 fn required_args_before_defaults() {
     let msgs = messages("let f = |a = 1, b| b");
     assert!(

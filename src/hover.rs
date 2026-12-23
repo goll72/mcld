@@ -10,7 +10,6 @@ use crate::analysis;
 use crate::ast::{Expression, IdentifierExpr, Lambda, Literal};
 use crate::cursor::{self, HitKind};
 use crate::document::Document;
-use crate::positions::{byte_range_to_lsp, position_to_byte};
 use crate::stdlib::{StdlibIndex, Symbol};
 use async_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 
@@ -78,12 +77,15 @@ fn format_example(ex: &str) -> String {
 }
 
 pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option<Hover> {
-    let byte = position_to_byte(&doc.rope, position);
+    let byte = doc.position_to_byte(position);
+    if let Some(hover) = hover_for_directive(doc, byte) {
+        return Some(hover);
+    }
     let analysis = doc.analysis(stdlib);
 
     // 1. Innermost resolvable token.
     if let Some(hit) = cursor::resolve(&doc.ast, byte) {
-        let range = byte_range_to_lsp(&doc.rope, hit.span.start..hit.span.end);
+        let range = doc.byte_range_to_lsp(hit.span.start..hit.span.end);
         match hit.kind {
             HitKind::Use | HitKind::OperatorName => {
                 if let Some(d) = analysis.resolve(&hit.name, byte) {
@@ -275,6 +277,67 @@ fn span_contains(span: crate::ast::Span, byte: usize) -> bool {
     span.start <= byte && byte < span.end
 }
 
+/// Explain a directive or a builtin lint named by one of its arguments.
+/// Directive comments are not AST expressions, so this check must happen
+/// before the ordinary cursor-based hover pass.  Lint arguments take
+/// precedence over the enclosing directive's own documentation.
+fn hover_for_directive(doc: &Document, byte: usize) -> Option<Hover> {
+    let directives = crate::directives::collect(doc);
+    for directive in &directives.directives {
+        if directive.name != "suppress" {
+            continue;
+        }
+        for argument in &directive.args {
+            if !argument.is_string || byte < argument.span.start || byte >= argument.span.end {
+                continue;
+            }
+            let Some(code) = argument.value.as_deref() else {
+                continue;
+            };
+            let Some(value) = crate::lint_codes::markdown(code) else {
+                continue;
+            };
+            let range = doc.byte_range_to_lsp(argument.span.start..argument.span.end);
+            return Some(with_range(
+                Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                },
+                range,
+            ));
+        }
+    }
+
+    for directive in &directives.directives {
+        if byte < directive.span.start || byte >= directive.span.end {
+            continue;
+        }
+        let Some(value) = crate::directives::markdown(&directive.name) else {
+            continue;
+        };
+        let hovered_span = if span_contains(directive.name_span, byte) {
+            directive.name_span
+        } else {
+            directive.span
+        };
+        let range = doc.byte_range_to_lsp(hovered_span.start..hovered_span.end);
+        return Some(with_range(
+            Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value,
+                }),
+                range: None,
+            },
+            range,
+        ));
+    }
+    None
+}
+
 fn hover_for_literal(doc: &Document, byte: usize) -> Option<Hover> {
     let mut best: Option<(crate::ast::Span, Hover)> = None;
     crate::ast::for_each_expr(&doc.ast, &mut |e| {
@@ -307,7 +370,7 @@ fn hover_for_literal(doc: &Document, byte: usize) -> Option<Hover> {
             }),
             range: None,
         };
-        let range = byte_range_to_lsp(&doc.rope, span.start..span.end);
+        let range = doc.byte_range_to_lsp(span.start..span.end);
         let len = span.end.saturating_sub(span.start);
         if best
             .as_ref()
@@ -353,7 +416,7 @@ fn with_range(hover: Hover, range: Range) -> Hover {
 }
 
 fn call_span(doc: &Document, callee: &Expression) -> Range {
-    byte_range_to_lsp(&doc.rope, callee.span().start..callee.span().end)
+    doc.byte_range_to_lsp(callee.span().start..callee.span().end)
 }
 
 fn resolve_callee_symbol(
@@ -407,7 +470,7 @@ fn hover_for_operator_expression(
                     return; // handled as an identifier hit above
                 }
                 if let Some(sym) = stdlib.lookup(name).filter(|s| s.is_operator) {
-                    let range = byte_range_to_lsp(&doc.rope, id.span.start..id.span.end);
+                    let range = doc.byte_range_to_lsp(id.span.start..id.span.end);
                     result = Some(with_range(hover_for_stdlib_operator(sym), range));
                 }
             }
@@ -521,7 +584,11 @@ fn hover_for_definition(d: &analysis::Definition, doc: &Document) -> Hover {
     let text = doc.text();
     let user_docs = crate::stdlib::docs::decl_stmt_start(&doc.ast, d.span)
         .and_then(|start| crate::stdlib::docs::extract_preceding(&text, &doc.comments, start));
-    if let Some(lambda) = crate::cursor::lambda_at_span(&doc.ast, d.span) {
+    if let Some(lambda) = d
+        .lambda_span
+        .and_then(|span| crate::cursor::lambda_with_span(&doc.ast, span))
+        .or_else(|| crate::cursor::lambda_at_span(&doc.ast, d.span))
+    {
         return hover_for_lambda(d, lambda, user_docs.as_ref());
     }
     let kind = match d.kind {

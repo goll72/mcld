@@ -12,7 +12,6 @@ use async_lsp::lsp_types::{Position, Range, TextEdit, Url, WorkspaceEdit};
 
 use crate::document::Document;
 use crate::goto;
-use crate::positions::position_to_byte;
 use crate::stdlib::StdlibIndex;
 use crate::workspace::WorkspaceIndex;
 
@@ -86,6 +85,7 @@ pub fn prepare_rename_in_workspace(
     Some(strip_sigil_range(
         &source_text_for(doc, open_docs, &doc.url),
         target.token,
+        doc.position_encoding(),
     ))
 }
 
@@ -117,7 +117,11 @@ pub fn rename_in_workspace(
     }
     let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
     for (uri, range) in target.locations {
-        let range = strip_sigil_range(&source_text_for(doc, open_docs, &uri), range);
+        let range = strip_sigil_range(
+            &source_text_for(doc, open_docs, &uri),
+            range,
+            doc.position_encoding(),
+        );
         changes.entry(uri).or_default().push(TextEdit {
             range,
             new_text: new_name.to_string(),
@@ -159,8 +163,13 @@ fn source_text_for(doc: &Document, open_docs: &[(&Url, &Document)], uri: &Url) -
 }
 
 /// If `range` begins with `&` or `$`, shift `range.start.character` forward by
-/// 1 UTF-16 unit so renaming `&x` or `$x` preserves the sigil.
-fn strip_sigil_range(text: &str, mut range: Range) -> Range {
+/// one encoded unit so renaming `&x` or `$x` preserves the sigil.  The sigil
+/// itself is ASCII, so the increment is one in UTF-8, UTF-16, and UTF-32.
+fn strip_sigil_range(
+    text: &str,
+    mut range: Range,
+    encoding: crate::positions::PositionEncoding,
+) -> Range {
     if let Some(line) = text.lines().nth(range.start.line as usize) {
         let col = range.start.character as usize;
         let mut units = 0usize;
@@ -171,7 +180,11 @@ fn strip_sigil_range(text: &str, mut range: Range) -> Range {
                 }
                 break;
             }
-            units += ch.len_utf16();
+            units += match encoding {
+                crate::positions::PositionEncoding::Utf8 => ch.len_utf8(),
+                crate::positions::PositionEncoding::Utf16 => ch.len_utf16(),
+                crate::positions::PositionEncoding::Utf32 => 1,
+            };
             if units > col {
                 break;
             }
@@ -186,7 +199,7 @@ pub fn rename_ranges(stdlib: &StdlibIndex, doc: &Document, position: Position) -
         .map(|o| {
             o.spans
                 .iter()
-                .map(|s| crate::positions::byte_range_to_lsp(&doc.rope, s.start..s.end))
+                .map(|s| doc.byte_range_to_lsp(s.start..s.end))
                 .collect()
         })
         .unwrap_or_default()
@@ -194,5 +207,5 @@ pub fn rename_ranges(stdlib: &StdlibIndex, doc: &Document, position: Position) -
 
 /// Byte of a position (helper for callers/tests).
 pub fn byte_of(doc: &Document, position: Position) -> usize {
-    position_to_byte(&doc.rope, position)
+    doc.position_to_byte(position)
 }

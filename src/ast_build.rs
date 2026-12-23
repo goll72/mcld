@@ -275,7 +275,7 @@ fn binary_op_from_operator(node: Node, source: &str) -> BinaryOp {
     }
 }
 
-fn is_concrete_expr_kind(node: Node) -> bool {
+pub(crate) fn is_concrete_expr_kind(node: Node) -> bool {
     matches!(
         node.kind(),
         "identifier"

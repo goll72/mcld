@@ -77,6 +77,35 @@ pub fn syntax_errors(rope: &Rope, tree: &Tree) -> Vec<Diagnostic> {
     diagnostics
 }
 
+/// Syntax diagnostics with the negotiated LSP position encoding.  The CST
+/// error collection is encoding-independent; convert its UTF-16 boundary
+/// ranges through byte offsets so all error paths retain identical spans.
+pub fn syntax_errors_with_encoding(
+    rope: &Rope,
+    tree: &Tree,
+    encoding: crate::positions::PositionEncoding,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = syntax_errors(rope, tree);
+    if encoding == crate::positions::PositionEncoding::Utf16 {
+        return diagnostics;
+    }
+    for diagnostic in &mut diagnostics {
+        let start = crate::positions::position_to_byte_with_encoding(
+            rope,
+            diagnostic.range.start,
+            crate::positions::PositionEncoding::Utf16,
+        );
+        let end = crate::positions::position_to_byte_with_encoding(
+            rope,
+            diagnostic.range.end,
+            crate::positions::PositionEncoding::Utf16,
+        );
+        diagnostic.range =
+            crate::positions::byte_range_to_lsp_with_encoding(rope, start..end, encoding);
+    }
+    diagnostics
+}
+
 fn syntax_diagnostic(rope: &Rope, range: std::ops::Range<usize>, message: String) -> Diagnostic {
     Diagnostic {
         range: crate::positions::byte_range_to_lsp(rope, range),

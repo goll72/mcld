@@ -10,7 +10,7 @@
 //! keystroke computes the scoped analysis at most once.
 
 use arc_swap::ArcSwap;
-use async_lsp::lsp_types::{Range, Url};
+use async_lsp::lsp_types::{Position, Range, Url};
 use ropey::Rope;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ use tree_sitter::{InputEdit, Tree};
 use crate::analysis;
 use crate::ast_build;
 use crate::parse::MonocurlParser;
-use crate::positions::position_to_byte;
+use crate::positions::PositionEncoding;
 use crate::stdlib::StdlibIndex;
 
 pub struct Document {
@@ -33,6 +33,8 @@ pub struct Document {
     /// extraction and doc-comment completion never scan raw text.
     pub comments: Vec<crate::parse::Comment>,
     pub version: i32,
+    /// Negotiated LSP position encoding for this document.
+    position_encoding: PositionEncoding,
     parser: MonocurlParser,
     /// AST reuse cache (top-level items *and* nested statements,,
     /// keyed by `(kind_id, byte_range)`: a hit requires the entry's
@@ -99,6 +101,7 @@ impl Document {
             ast,
             comments,
             version: 1,
+            position_encoding: PositionEncoding::Utf16,
             parser,
             ast_cache,
             prev_tree: None,
@@ -108,6 +111,45 @@ impl Document {
             analysis_cache: ArcSwap::from_pointee(Vec::new()),
             imports_cache: Mutex::new(None),
         }
+    }
+
+    /// Set the negotiated encoding before this document is shared with LSP
+    /// handlers.  The default is UTF-16, as required by the protocol.
+    pub fn with_position_encoding(mut self, encoding: PositionEncoding) -> Self {
+        self.position_encoding = encoding;
+        self
+    }
+
+    pub fn position_encoding(&self) -> PositionEncoding {
+        self.position_encoding
+    }
+
+    pub fn position_to_byte(&self, position: Position) -> usize {
+        crate::positions::position_to_byte_with_encoding(
+            &self.rope,
+            position,
+            self.position_encoding,
+        )
+    }
+
+    pub fn byte_offset_to_position(&self, byte: usize) -> Position {
+        crate::positions::byte_offset_to_position_with_encoding(
+            &self.rope,
+            byte,
+            self.position_encoding,
+        )
+    }
+
+    pub fn position_to_point(&self, position: Position) -> tree_sitter::Point {
+        crate::positions::position_to_point_with_encoding(
+            &self.rope,
+            position,
+            self.position_encoding,
+        )
+    }
+
+    pub fn byte_range_to_lsp(&self, range: std::ops::Range<usize>) -> Range {
+        crate::positions::byte_range_to_lsp_with_encoding(&self.rope, range, self.position_encoding)
     }
 
     /// Stats from the most recent AST build (cache hits/misses).
@@ -222,12 +264,20 @@ impl Document {
     /// Ranges are interpreted against the document *as of this call*
     /// (sequential semantics, per LSP `didChange`).
     pub fn apply_change(&mut self, range: Range, text: &str) {
-        let start_byte = position_to_byte(&self.rope, range.start);
-        let end_byte = position_to_byte(&self.rope, range.end);
+        let start_byte = self.position_to_byte(range.start);
+        let end_byte = self.position_to_byte(range.end);
         let start_char = self.rope.byte_to_char(start_byte);
         let end_char = self.rope.byte_to_char(end_byte);
-        let start_position = crate::positions::position_to_point(&self.rope, range.start);
-        let old_end_position = crate::positions::position_to_point(&self.rope, range.end);
+        let start_position = crate::positions::position_to_point_with_encoding(
+            &self.rope,
+            range.start,
+            self.position_encoding,
+        );
+        let old_end_position = crate::positions::position_to_point_with_encoding(
+            &self.rope,
+            range.end,
+            self.position_encoding,
+        );
 
         self.rope.remove(start_char..end_char);
         self.rope.insert(start_char, text);

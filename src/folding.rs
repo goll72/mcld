@@ -1,57 +1,26 @@
 //! Folding ranges: slides, lambda bodies, block/anim bodies,
 //! if/else branches, loop bodies, multi-line list/map literals, multi-line
-//! call argument lists, contiguous doc/line comment blocks, and import groups.
+//! call argument lists, and contiguous doc/line comment blocks.
 //! All ranges already exist in the AST (or, for comments, in the comment list).
 
 use crate::ast::*;
 use crate::document::Document;
-use crate::positions::byte_range_to_lsp;
 use async_lsp::lsp_types::{FoldingRange, FoldingRangeKind};
 
 /// Folding ranges for a document, sorted by start position.
 pub fn folding_ranges(doc: &Document) -> Vec<FoldingRange> {
     let mut out: Vec<FoldingRange> = Vec::new();
-    let mut import_run: Option<(usize, usize)> = None;
     for item in &doc.ast.items {
         match item {
-            AstItem::Import(imp) => match import_run {
-                None => import_run = Some((imp.span.start, imp.span.end)),
-                Some((s, _)) => import_run = Some((s, imp.span.end)),
-            },
-            AstItem::Statement(st) => {
-                if let Some((s, e)) = import_run.take() {
-                    push(
-                        &mut out,
-                        doc,
-                        Span::new(s, e),
-                        Some(FoldingRangeKind::Imports),
-                    );
-                }
-                fold_stmt(st, doc, &mut out);
-            }
+            AstItem::Import(_) => {}
+            AstItem::Statement(st) => fold_stmt(st, doc, &mut out),
             AstItem::Slide(s) => {
-                if let Some((start, end)) = import_run.take() {
-                    push(
-                        &mut out,
-                        doc,
-                        Span::new(start, end),
-                        Some(FoldingRangeKind::Imports),
-                    );
-                }
                 push(&mut out, doc, s.span, None);
                 for st in &s.statements {
                     fold_stmt(st, doc, &mut out);
                 }
             }
         }
-    }
-    if let Some((s, e)) = import_run {
-        push(
-            &mut out,
-            doc,
-            Span::new(s, e),
-            Some(FoldingRangeKind::Imports),
-        );
     }
 
     // Contiguous comment blocks fold as one unit (separating doc-comment
@@ -106,13 +75,21 @@ fn push(
     span: Span,
     kind: Option<async_lsp::lsp_types::FoldingRangeKind>,
 ) {
-    let range = byte_range_to_lsp(&doc.rope, span.start..span.end);
+    let range = doc.byte_range_to_lsp(span.start..span.end);
     if range.end.line <= range.start.line {
         return; // single-line: nothing to fold
     }
+    // Comment folds start at the end of their first line (the LSP default
+    // when `start_character` is omitted), leaving that line visible when the
+    // fold is collapsed. Structural folds retain their precise start column.
+    let start_character = if matches!(&kind, Some(FoldingRangeKind::Comment)) {
+        None
+    } else {
+        Some(range.start.character)
+    };
     out.push(FoldingRange {
         start_line: range.start.line,
-        start_character: Some(range.start.character),
+        start_character,
         end_line: range.end.line,
         end_character: Some(range.end.character),
         kind,

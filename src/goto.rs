@@ -11,7 +11,6 @@
 use crate::analysis;
 use crate::cursor::{self, HitKind};
 use crate::document::Document;
-use crate::positions::{byte_range_to_lsp, position_to_byte};
 use crate::stdlib::{StdlibIndex, Symbol};
 use async_lsp::lsp_types::{Location, Position};
 
@@ -45,27 +44,35 @@ pub fn goto_definition(
     doc: &Document,
     position: Position,
 ) -> Option<Location> {
-    let byte = position_to_byte(&doc.rope, position);
+    let byte = doc.position_to_byte(position);
     let target = target_at(stdlib, doc, byte)?;
     match target {
         Target::Local { def } if def.is_builtin => None, // no source declaration
         Target::Local { def } => Some(Location {
             uri: doc.url.clone(),
-            range: byte_range_to_lsp(&doc.rope, def.span.start..def.span.end),
+            range: doc.byte_range_to_lsp(def.span.start..def.span.end),
         }),
-        Target::Stdlib { sym } => stdlib.symbol_location(&sym),
-        Target::Operator { sym } => stdlib.symbol_location(&sym),
+        Target::Stdlib { sym } => {
+            stdlib.symbol_location_with_encoding(&sym, doc.position_encoding())
+        }
+        Target::Operator { sym } => {
+            stdlib.symbol_location_with_encoding(&sym, doc.position_encoding())
+        }
         Target::UserFile { path, span, .. } => {
             let source = crate::imports::module_source(&path)?;
             let uri = async_lsp::lsp_types::Url::from_file_path(&path).ok()?;
-            let range = crate::positions::byte_range_to_lsp_text(&source, span.start..span.end);
+            let range = crate::positions::byte_range_to_lsp_text_with_encoding(
+                &source,
+                span.start..span.end,
+                doc.position_encoding(),
+            );
             Some(Location { uri, range })
         }
         Target::ModuleFile { path } => module_file_location(&path),
         Target::StdlibModuleFile { path, .. } => module_file_location(&path),
         Target::Slide { span } => Some(Location {
             uri: doc.url.clone(),
-            range: byte_range_to_lsp(&doc.rope, span.start..span.end),
+            range: doc.byte_range_to_lsp(span.start..span.end),
         }),
     }
 }
@@ -83,7 +90,7 @@ pub fn goto_references_in_workspace(
     workspace: Option<&crate::workspace::WorkspaceIndex>,
     open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
 ) -> Vec<Location> {
-    let byte = position_to_byte(&doc.rope, position);
+    let byte = doc.position_to_byte(position);
     let analysis = doc.analysis(stdlib);
     let Some(target) = target_at(stdlib, doc, byte) else {
         return Vec::new();
@@ -95,7 +102,7 @@ pub fn goto_references_in_workspace(
             if !def.is_builtin {
                 locs.push(Location {
                     uri: doc.url.clone(),
-                    range: byte_range_to_lsp(&doc.rope, def.span.start..def.span.end),
+                    range: doc.byte_range_to_lsp(def.span.start..def.span.end),
                 });
             }
             // Scope-correct uses only: uses that resolve to *this*
@@ -104,7 +111,7 @@ pub fn goto_references_in_workspace(
                 for u in analysis.uses_of_def(idx) {
                     locs.push(Location {
                         uri: doc.url.clone(),
-                        range: byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
+                        range: doc.byte_range_to_lsp(u.span.start..u.span.end),
                     });
                 }
             }
@@ -124,7 +131,7 @@ pub fn goto_references_in_workspace(
             }
         }
         Target::Stdlib { sym } => {
-            if let Some(def) = stdlib.symbol_location(&sym) {
+            if let Some(def) = stdlib.symbol_location_with_encoding(&sym, doc.position_encoding()) {
                 locs.push(def);
             }
             for u in analysis.uses() {
@@ -136,7 +143,7 @@ pub fn goto_references_in_workspace(
                 }
                 locs.push(Location {
                     uri: doc.url.clone(),
-                    range: byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
+                    range: doc.byte_range_to_lsp(u.span.start..u.span.end),
                 });
             }
             for (uri, range) in collect_stdlib_workspace_uses(
@@ -146,13 +153,13 @@ pub fn goto_references_in_workspace(
             }
         }
         Target::Operator { sym } => {
-            if let Some(def) = stdlib.symbol_location(&sym) {
+            if let Some(def) = stdlib.symbol_location_with_encoding(&sym, doc.position_encoding()) {
                 locs.push(def);
             }
             for span in cursor::operator_call_sites(&doc.ast, &sym.name) {
                 locs.push(Location {
                     uri: doc.url.clone(),
-                    range: byte_range_to_lsp(&doc.rope, span.start..span.end),
+                    range: doc.byte_range_to_lsp(span.start..span.end),
                 });
             }
             for (uri, range) in collect_stdlib_workspace_uses(
@@ -164,9 +171,14 @@ pub fn goto_references_in_workspace(
         Target::UserFile { name, path, span } => {
             // Definition + scope-correct uses inside the defining module
             // (preferring an open buffer if the module is currently open).
-            for (uri, range) in
-                collect_defining_module_occurrences(&path, &name, span, stdlib, open_docs)
-            {
+            for (uri, range) in collect_defining_module_occurrences(
+                &path,
+                &name,
+                span,
+                stdlib,
+                open_docs,
+                doc.position_encoding(),
+            ) {
                 locs.push(Location { uri, range });
             }
             // Unshadowed uses in the current document.
@@ -176,7 +188,7 @@ pub fn goto_references_in_workspace(
                 }
                 locs.push(Location {
                     uri: doc.url.clone(),
-                    range: byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
+                    range: doc.byte_range_to_lsp(u.span.start..u.span.end),
                 });
             }
             // Unshadowed uses in every other open buffer / workspace file that
@@ -200,7 +212,7 @@ pub fn goto_references_in_workspace(
                 if u.name == module {
                     locs.push(Location {
                         uri: doc.url.clone(),
-                        range: byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
+                        range: doc.byte_range_to_lsp(u.span.start..u.span.end),
                     });
                 }
             }
@@ -208,7 +220,7 @@ pub fn goto_references_in_workspace(
         Target::Slide { span } => {
             locs.push(Location {
                 uri: doc.url.clone(),
-                range: byte_range_to_lsp(&doc.rope, span.start..span.end),
+                range: doc.byte_range_to_lsp(span.start..span.end),
             });
         }
     }
@@ -230,6 +242,7 @@ fn collect_defining_module_occurrences(
     fallback_span: crate::ast::Span,
     stdlib: &StdlibIndex,
     open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
+    encoding: crate::positions::PositionEncoding,
 ) -> Vec<(async_lsp::lsp_types::Url, async_lsp::lsp_types::Range)> {
     let def_canon = canonical_path(def_path);
     let mut out = Vec::new();
@@ -246,16 +259,19 @@ fn collect_defining_module_occurrences(
         {
             out.push((
                 (*uri).clone(),
-                rename_range_in_rope(&open_doc.rope, def.span),
+                rename_range_in_rope(&open_doc.rope, def.span, encoding),
             ));
             for u in mod_analysis.uses_of_def(idx) {
-                out.push(((*uri).clone(), rename_range_in_rope(&open_doc.rope, u.span)));
+                out.push((
+                    (*uri).clone(),
+                    rename_range_in_rope(&open_doc.rope, u.span, encoding),
+                ));
             }
             return out;
         }
         out.push((
             (*uri).clone(),
-            byte_range_to_lsp(&open_doc.rope, fallback_span.start..fallback_span.end),
+            open_doc.byte_range_to_lsp(fallback_span.start..fallback_span.end),
         ));
         return out;
     }
@@ -274,16 +290,23 @@ fn collect_defining_module_occurrences(
         .enumerate()
         .find(|(_, d)| d.scope_id == 0 && !d.is_builtin && d.name == name)
     {
-        out.push((uri.clone(), rename_range_in_text(&module.source, def.span)));
+        out.push((
+            uri.clone(),
+            rename_range_in_text(&module.source, def.span, encoding),
+        ));
         for u in mod_analysis.uses_of_def(idx) {
-            out.push((uri.clone(), rename_range_in_text(&module.source, u.span)));
+            out.push((
+                uri.clone(),
+                rename_range_in_text(&module.source, u.span, encoding),
+            ));
         }
     } else {
         out.push((
             uri,
-            crate::positions::byte_range_to_lsp_text(
+            crate::positions::byte_range_to_lsp_text_with_encoding(
                 &module.source,
                 fallback_span.start..fallback_span.end,
+                encoding,
             ),
         ));
     }
@@ -341,7 +364,7 @@ fn collect_importer_uses(
             if u.name == name && other_analysis.resolve_use(u).is_none() {
                 out.push((
                     (*uri).clone(),
-                    byte_range_to_lsp(&open_doc.rope, u.span.start..u.span.end),
+                    open_doc.byte_range_to_lsp(u.span.start..u.span.end),
                 ));
             }
         }
@@ -367,9 +390,10 @@ fn collect_importer_uses(
                 if u.name == name && other_analysis.resolve_use(u).is_none() {
                     out.push((
                         uri.clone(),
-                        crate::positions::byte_range_to_lsp_text(
+                        crate::positions::byte_range_to_lsp_text_with_encoding(
                             &file.source,
                             u.span.start..u.span.end,
+                            current_doc.position_encoding(),
                         ),
                     ));
                 }
@@ -412,7 +436,7 @@ fn collect_stdlib_workspace_uses(
                 if other_analysis.resolve(name, span.start).is_none() {
                     out.push((
                         (*uri).clone(),
-                        byte_range_to_lsp(&open_doc.rope, span.start..span.end),
+                        open_doc.byte_range_to_lsp(span.start..span.end),
                     ));
                 }
             }
@@ -421,7 +445,7 @@ fn collect_stdlib_workspace_uses(
                 if u.name == name && other_analysis.resolve_use(u).is_none() {
                     out.push((
                         (*uri).clone(),
-                        byte_range_to_lsp(&open_doc.rope, u.span.start..u.span.end),
+                        open_doc.byte_range_to_lsp(u.span.start..u.span.end),
                     ));
                 }
             }
@@ -452,9 +476,10 @@ fn collect_stdlib_workspace_uses(
                     if other_analysis.resolve(name, span.start).is_none() {
                         out.push((
                             uri.clone(),
-                            crate::positions::byte_range_to_lsp_text(
+                            crate::positions::byte_range_to_lsp_text_with_encoding(
                                 &file.source,
                                 span.start..span.end,
+                                current_doc.position_encoding(),
                             ),
                         ));
                     }
@@ -464,9 +489,10 @@ fn collect_stdlib_workspace_uses(
                     if u.name == name && other_analysis.resolve_use(u).is_none() {
                         out.push((
                             uri.clone(),
-                            crate::positions::byte_range_to_lsp_text(
+                            crate::positions::byte_range_to_lsp_text_with_encoding(
                                 &file.source,
                                 u.span.start..u.span.end,
+                                current_doc.position_encoding(),
                             ),
                         ));
                     }
@@ -480,12 +506,20 @@ fn collect_stdlib_workspace_uses(
 
 /// Convert a raw AST span in a rope to an LSP range (full span, including any
 /// leading `&`/`$` sigil — callers that rename strip the sigil separately).
-fn rename_range_in_rope(rope: &ropey::Rope, span: crate::ast::Span) -> async_lsp::lsp_types::Range {
-    byte_range_to_lsp(rope, span.start..span.end)
+fn rename_range_in_rope(
+    rope: &ropey::Rope,
+    span: crate::ast::Span,
+    encoding: crate::positions::PositionEncoding,
+) -> async_lsp::lsp_types::Range {
+    crate::positions::byte_range_to_lsp_with_encoding(rope, span.start..span.end, encoding)
 }
 
-fn rename_range_in_text(source: &str, span: crate::ast::Span) -> async_lsp::lsp_types::Range {
-    crate::positions::byte_range_to_lsp_text(source, span.start..span.end)
+fn rename_range_in_text(
+    source: &str,
+    span: crate::ast::Span,
+    encoding: crate::positions::PositionEncoding,
+) -> async_lsp::lsp_types::Range {
+    crate::positions::byte_range_to_lsp_text_with_encoding(source, span.start..span.end, encoding)
 }
 
 /// Cross-file rename target resolution for `rename` / `prepare_rename`.
@@ -509,7 +543,7 @@ pub fn rename_target_in_workspace(
     workspace: Option<&crate::workspace::WorkspaceIndex>,
     open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
 ) -> Option<RenameTarget> {
-    let byte = position_to_byte(&doc.rope, position);
+    let byte = doc.position_to_byte(position);
     let hit = cursor::resolve(&doc.ast, byte)?;
     let target = target_at(stdlib, doc, byte)?;
     let analysis = doc.analysis(stdlib);
@@ -521,13 +555,13 @@ pub fn rename_target_in_workspace(
             let def_idx = analysis.def_index_of(&def);
             let mut locations = vec![(
                 doc.url.clone(),
-                byte_range_to_lsp(&doc.rope, def.span.start..def.span.end),
+                doc.byte_range_to_lsp(def.span.start..def.span.end),
             )];
             if let Some(idx) = def_idx {
                 for u in analysis.uses_of_def(idx) {
                     locations.push((
                         doc.url.clone(),
-                        byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
+                        doc.byte_range_to_lsp(u.span.start..u.span.end),
                     ));
                 }
             }
@@ -541,18 +575,24 @@ pub fn rename_target_in_workspace(
             }
             Some(RenameTarget {
                 name: def.name,
-                token: byte_range_to_lsp(&doc.rope, hit.span.start..hit.span.end),
+                token: doc.byte_range_to_lsp(hit.span.start..hit.span.end),
                 locations,
             })
         }
         Target::UserFile { name, path, span } => {
-            let mut locations =
-                collect_defining_module_occurrences(&path, &name, span, stdlib, open_docs);
+            let mut locations = collect_defining_module_occurrences(
+                &path,
+                &name,
+                span,
+                stdlib,
+                open_docs,
+                doc.position_encoding(),
+            );
             for u in analysis.uses() {
                 if u.name == name && analysis.resolve_use(u).is_none() {
                     locations.push((
                         doc.url.clone(),
-                        byte_range_to_lsp(&doc.rope, u.span.start..u.span.end),
+                        doc.byte_range_to_lsp(u.span.start..u.span.end),
                     ));
                 }
             }
@@ -561,7 +601,7 @@ pub fn rename_target_in_workspace(
             ));
             Some(RenameTarget {
                 name,
-                token: byte_range_to_lsp(&doc.rope, hit.span.start..hit.span.end),
+                token: doc.byte_range_to_lsp(hit.span.start..hit.span.end),
                 locations,
             })
         }
@@ -710,7 +750,7 @@ pub fn occurrences(
     doc: &Document,
     position: Position,
 ) -> Option<Occurrences> {
-    let byte = position_to_byte(&doc.rope, position);
+    let byte = doc.position_to_byte(position);
     let analysis = doc.analysis(stdlib);
     let hit = cursor::resolve(&doc.ast, byte)?;
 

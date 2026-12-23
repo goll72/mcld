@@ -5,7 +5,6 @@
 use crate::ast::{AssignOp, Expression, IdentifierRef, Statement};
 use crate::document::Document;
 use crate::goto;
-use crate::positions::{byte_range_to_lsp, position_to_byte};
 use crate::stdlib::StdlibIndex;
 use async_lsp::lsp_types::{DocumentHighlight, Position, Range};
 
@@ -22,7 +21,7 @@ pub fn document_highlight(
         .map(|span| {
             let span = *span;
             DocumentHighlight {
-                range: byte_range_to_lsp(&doc.rope, span.start..span.end),
+                range: doc.byte_range_to_lsp(span.start..span.end),
                 kind: Some(if assigned.contains(&span) {
                     async_lsp::lsp_types::DocumentHighlightKind::WRITE
                 } else if occ.def_span == Some(span) {
@@ -79,5 +78,5 @@ fn walk_stmt(st: &Statement) {
 
 /// Byte of a position (re-export for callers).
 pub fn byte_of(doc: &Document, position: Position) -> usize {
-    position_to_byte(&doc.rope, position)
+    doc.position_to_byte(position)
 }

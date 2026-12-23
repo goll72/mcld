@@ -19,6 +19,7 @@ use crate::complete::CompletionContext;
 use crate::document::Document;
 use crate::hover;
 use crate::live;
+use crate::positions::PositionEncoding;
 use crate::semantic_tokens_legend;
 use crate::state::{Docs, SharedDoc, State};
 use crate::stdlib::StdlibIndex;
@@ -57,6 +58,9 @@ type SemanticTokensCache = HashMap<lsp_types::Url, Vec<(String, Vec<lsp_types::S
 /// State shared between request handlers and the live-bridge tasks.
 struct Shared {
     docs: Arc<Docs>,
+    /// Synchronous copy used by notification handlers such as `didOpen`,
+    /// which cannot await the async state lock.
+    position_encoding: Arc<std::sync::RwLock<PositionEncoding>>,
     client: ClientSocket,
     /// Local diagnostics by URI, for combining with app diagnostics.
     local_diagnostics: Mutex<HashMap<lsp_types::Url, CachedLocalDiagnostics>>,
@@ -193,6 +197,7 @@ impl Shared {
         doc_version: i32,
         path: &Path,
         text: &str,
+        doc: &Document,
     ) -> Vec<lsp_types::Diagnostic> {
         let mut diagnostics = Vec::new();
         if let Some(cached) = lock(&self.local_diagnostics).get(url) {
@@ -219,10 +224,14 @@ impl Shared {
         });
         if let Some((app_diagnostics, transcript)) = live_state {
             if let Some(app_diagnostics) = app_diagnostics {
-                diagnostics.extend(app_diagnostics.iter().map(live_diagnostic_to_lsp));
+                diagnostics.extend(
+                    app_diagnostics
+                        .iter()
+                        .map(|diagnostic| live_diagnostic_to_lsp(diagnostic, doc)),
+                );
             }
             if let Some(transcript) = transcript {
-                diagnostics.extend(transcript.iter().map(transcript_to_lsp));
+                diagnostics.extend(transcript.iter().map(|entry| transcript_to_lsp(entry, doc)));
             }
         }
         diagnostics
@@ -275,7 +284,7 @@ impl Shared {
         let path = doc.path.clone();
         let text = doc.text();
         let client_version = lock(&self.client_versions).get(&url).copied();
-        let diagnostics = self.merge_live_diagnostics(&url, doc_version, &path, &text);
+        let diagnostics = self.merge_live_diagnostics(&url, doc_version, &path, &text, &doc);
 
         let params = lsp_types::PublishDiagnosticsParams {
             uri: url,
@@ -358,20 +367,23 @@ impl Shared {
     }
 }
 
-fn live_range(range: &live::Range) -> lsp_types::Range {
-    lsp_types::Range {
-        start: lsp_types::Position {
-            line: range.start.line as u32,
-            character: range.start.character as u32,
-        },
-        end: lsp_types::Position {
-            line: range.end.line as u32,
-            character: range.end.character as u32,
-        },
-    }
+fn live_range(range: &live::Range, doc: &Document) -> lsp_types::Range {
+    // The live protocol specifies UTF-16 columns independently of the LSP
+    // negotiated encoding.  Go through byte offsets to avoid mixing units.
+    let to_byte = |position: live::Position| {
+        crate::positions::position_to_byte_with_encoding(
+            &doc.rope,
+            lsp_types::Position {
+                line: position.line as u32,
+                character: position.character as u32,
+            },
+            crate::positions::PositionEncoding::Utf16,
+        )
+    };
+    doc.byte_range_to_lsp(to_byte(range.start)..to_byte(range.end))
 }
 
-fn live_diagnostic_to_lsp(diagnostic: &live::Diagnostic) -> lsp_types::Diagnostic {
+fn live_diagnostic_to_lsp(diagnostic: &live::Diagnostic, doc: &Document) -> lsp_types::Diagnostic {
     let mut message = String::new();
     if diagnostic.title.is_empty() {
         message.push_str(&diagnostic.message);
@@ -391,7 +403,7 @@ fn live_diagnostic_to_lsp(diagnostic: &live::Diagnostic) -> lsp_types::Diagnosti
     }
 
     lsp_types::Diagnostic {
-        range: live_range(&diagnostic.range),
+        range: live_range(&diagnostic.range, doc),
         severity: Some(match diagnostic.severity {
             live::Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
             live::Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
@@ -412,14 +424,14 @@ fn live_diagnostic_to_lsp(diagnostic: &live::Diagnostic) -> lsp_types::Diagnosti
     }
 }
 
-fn transcript_to_lsp(entry: &live::TranscriptEntry) -> lsp_types::Diagnostic {
+fn transcript_to_lsp(entry: &live::TranscriptEntry, doc: &Document) -> lsp_types::Diagnostic {
     // Transcript entries from imported libraries have no source range.
     // Keep them rather than dropping the output, anchored at the top of the
     // document so editors still show it in the diagnostics list.
     let range = entry
         .range
         .as_ref()
-        .map(live_range)
+        .map(|range| live_range(&range, doc))
         .unwrap_or_else(|| lsp_types::Range {
             start: lsp_types::Position {
                 line: 0,
@@ -643,11 +655,18 @@ fn semantic_tokens_for<'a>(st: &'a State, doc: &'a Document) -> Vec<lsp_types::S
             .count(),
         "cst syntax pass"
     );
-    crate::semantic_tokens::build_semantic_tokens(&doc.ast, &text, &st.stdlib, &analysis, &syntax)
+    crate::semantic_tokens::build_semantic_tokens_with_encoding(
+        &doc.ast,
+        &text,
+        &st.stdlib,
+        &analysis,
+        &syntax,
+        doc.position_encoding(),
+    )
 }
 
 fn full_document_range(doc: &Document) -> lsp_types::Range {
-    crate::positions::byte_range_to_lsp(&doc.rope, 0..doc.rope.len_bytes())
+    doc.byte_range_to_lsp(0..doc.rope.len_bytes())
 }
 
 fn formatting_edits(
@@ -685,7 +704,7 @@ fn formatting_edits(
         .into_iter()
         .filter(|edit| edit.range.start >= requested.start && edit.range.end <= requested.end)
         .map(|edit| lsp_types::TextEdit {
-            range: crate::positions::byte_range_to_lsp(&doc.rope, edit.range),
+            range: doc.byte_range_to_lsp(edit.range),
             new_text: edit.new_text,
         })
         .collect()
@@ -743,6 +762,7 @@ impl Backend {
         let state = Arc::new(RwLock::new(State::new(stdlib)));
         let shared = Arc::new(Shared {
             docs: docs.clone(),
+            position_encoding: Arc::new(std::sync::RwLock::new(PositionEncoding::Utf16)),
             client: client.clone(),
             local_diagnostics: Mutex::new(HashMap::new()),
             client_versions: Mutex::new(HashMap::new()),
@@ -781,11 +801,29 @@ impl LanguageServer for Backend {
             .and_then(|workspace| workspace.did_change_watched_files.as_ref())
             .and_then(|watched| watched.dynamic_registration)
             .unwrap_or(false);
+        let position_encoding = params
+            .capabilities
+            .general
+            .as_ref()
+            .and_then(|general| general.position_encodings.as_ref())
+            .and_then(|encodings| {
+                encodings
+                    .iter()
+                    .find(|kind| kind.as_str() == "utf-8")
+                    .map(|_| PositionEncoding::Utf8)
+            })
+            .unwrap_or(PositionEncoding::Utf16);
+        *self
+            .shared
+            .position_encoding
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = position_encoding;
         self.shared
             .watch_registration
             .store(dynamic_watch_registration, Ordering::Relaxed);
         Box::pin(async move {
             let mut st = state.write().await;
+            st.position_encoding = position_encoding;
             let mut roots: Vec<std::path::PathBuf> = Vec::new();
             if let Some(folders) = &params.workspace_folders {
                 for folder in folders {
@@ -807,6 +845,7 @@ impl LanguageServer for Backend {
             }
             Ok(lsp_types::InitializeResult {
                 capabilities: lsp_types::ServerCapabilities {
+                    position_encoding: Some(position_encoding.as_lsp()),
                     text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
                         lsp_types::TextDocumentSyncKind::INCREMENTAL,
                     )),
@@ -817,6 +856,8 @@ impl LanguageServer for Backend {
                             "(".into(),
                             "{".into(),
                             ":".into(),
+                            "#".into(),
+                            "\"".into(),
                         ]),
                         ..Default::default()
                     }),
@@ -845,6 +886,9 @@ impl LanguageServer for Backend {
                         },
                     )),
                     document_symbol_provider: Some(lsp_types::OneOf::Left(true)),
+                    code_lens_provider: Some(lsp_types::CodeLensOptions {
+                        resolve_provider: Some(false),
+                    }),
                     workspace_symbol_provider: Some(lsp_types::OneOf::Left(true)),
                     semantic_tokens_provider: Some(
                         lsp_types::SemanticTokensServerCapabilities::SemanticTokensOptions(
@@ -1065,7 +1109,13 @@ impl LanguageServer for Backend {
         // no document and answer with no tokens, i.e. no highlighting until
         // the first edit. See `crate::state::Docs`.
         let path = crate::parse::document_path(&url);
-        let document = Document::new(url.clone(), path.clone(), &text);
+        let position_encoding = *self
+            .shared
+            .position_encoding
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let document = Document::new(url.clone(), path.clone(), &text)
+            .with_position_encoding(position_encoding);
         let doc_version = document.version;
         docs.insert(url.clone(), document);
         lock(&server.client_versions).insert(url.clone(), client_version);
@@ -1520,7 +1570,7 @@ impl LanguageServer for Backend {
                 return Ok(None);
             };
             let doc = shared.read();
-            let cursor_byte = crate::positions::position_to_byte(&doc.rope, range.start);
+            let cursor_byte = doc.position_to_byte(range.start);
             let ctx = crate::code_actions::Context {
                 diagnostics: &context.diagnostics,
                 only: context.only.as_deref(),
@@ -1538,6 +1588,21 @@ impl LanguageServer for Backend {
         })
     }
 
+    fn code_lens(
+        &mut self,
+        params: lsp_types::CodeLensParams,
+    ) -> BoxFuture<'static, Result<Option<Vec<lsp_types::CodeLens>>, Self::Error>> {
+        let docs = self.docs.clone();
+        let uri = params.text_document.uri;
+        Box::pin(async move {
+            let Some(shared) = docs.get(&uri) else {
+                return Ok(None);
+            };
+            let doc = shared.read();
+            Ok(Some(crate::code_lens::slide_previews(&doc)))
+        })
+    }
+
     fn document_symbol(
         &mut self,
         params: lsp_types::DocumentSymbolParams,
@@ -1549,11 +1614,13 @@ impl LanguageServer for Backend {
                 return Ok(None);
             };
             let doc = shared.read();
-            let symbols = crate::document_symbols::build_document_symbols_with_comments(
-                &doc.ast,
-                &doc.rope,
-                &doc.comments,
-            );
+            let symbols =
+                crate::document_symbols::build_document_symbols_with_comments_and_encoding(
+                    &doc.ast,
+                    &doc.rope,
+                    &doc.comments,
+                    doc.position_encoding(),
+                );
             Ok(Some(lsp_types::DocumentSymbolResponse::Nested(symbols)))
         })
     }
@@ -1577,11 +1644,12 @@ impl LanguageServer for Backend {
             }
             let borrowed: Vec<(&lsp_types::Url, &Document)> =
                 locked.iter().map(|(uri, doc)| (uri, &**doc)).collect();
-            let symbols = crate::workspace_symbols::build_workspace_symbols(
+            let symbols = crate::workspace_symbols::build_workspace_symbols_with_encoding(
                 &query,
                 &borrowed,
                 &st.stdlib,
                 &st.workspace,
+                st.position_encoding,
             );
             Ok(Some(lsp_types::WorkspaceSymbolResponse::Flat(symbols)))
         })
@@ -1629,7 +1697,7 @@ impl LanguageServer for Backend {
                     },
                 );
             }
-            let diagnostics = server.merge_live_diagnostics(&uri, doc_version, &path, &text);
+            let diagnostics = server.merge_live_diagnostics(&uri, doc_version, &path, &text, &doc);
             let result_id = diagnostics_result_id(doc_version, &diagnostics);
             drop(doc);
             drop(st);

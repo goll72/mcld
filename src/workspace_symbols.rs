@@ -8,14 +8,20 @@
 #![allow(deprecated)]
 
 use crate::document::Document;
-use crate::positions::byte_offset_to_position;
+use crate::positions::{byte_offset_to_position_with_encoding, PositionEncoding};
 use crate::stdlib::StdlibIndex;
 use async_lsp::lsp_types::{Location, Range, SymbolInformation, SymbolKind, Url};
 
 /// Convert a byte span to an LSP Location.
-fn span_to_location(rope: &ropey::Rope, uri: &Url, start: usize, end: usize) -> Location {
-    let start_pos = byte_offset_to_position(rope, start);
-    let end_pos = byte_offset_to_position(rope, end);
+fn span_to_location(
+    rope: &ropey::Rope,
+    uri: &Url,
+    start: usize,
+    end: usize,
+    encoding: PositionEncoding,
+) -> Location {
+    let start_pos = byte_offset_to_position_with_encoding(rope, start, encoding);
+    let end_pos = byte_offset_to_position_with_encoding(rope, end, encoding);
     Location {
         uri: uri.clone(),
         range: Range {
@@ -28,12 +34,24 @@ fn span_to_location(rope: &ropey::Rope, uri: &Url, start: usize, end: usize) -> 
 /// Build workspace symbols for a query: open documents + the workspace index + stdlib.
 ///
 /// `docs` are the open buffers (URI + locked document); open buffers win over
-/// the workspace index because they hold the newest edits.
+/// the workspace index because they hold the newest edits.  This compatibility
+/// wrapper uses the protocol default UTF-16 encoding.
 pub fn build_workspace_symbols(
     query: &str,
     docs: &[(&Url, &Document)],
     stdlib: &StdlibIndex,
     workspace: &crate::workspace::WorkspaceIndex,
+) -> Vec<SymbolInformation> {
+    build_workspace_symbols_with_encoding(query, docs, stdlib, workspace, PositionEncoding::Utf16)
+}
+
+/// Encoding-aware workspace symbol builder.
+pub fn build_workspace_symbols_with_encoding(
+    query: &str,
+    docs: &[(&Url, &Document)],
+    stdlib: &StdlibIndex,
+    workspace: &crate::workspace::WorkspaceIndex,
+    encoding: PositionEncoding,
 ) -> Vec<SymbolInformation> {
     let mut symbols = Vec::new();
     let query_lower = query.to_lowercase();
@@ -43,7 +61,14 @@ pub fn build_workspace_symbols(
         let ast = &doc.ast;
 
         for item in &ast.items {
-            collect_symbols_from_item(item, &doc.rope, &doc.url, &query_lower, &mut symbols);
+            collect_symbols_from_item(
+                item,
+                &doc.rope,
+                &doc.url,
+                &query_lower,
+                &mut symbols,
+                encoding,
+            );
         }
     }
 
@@ -57,14 +82,21 @@ pub fn build_workspace_symbols(
             continue; // already covered by the open buffer
         }
         for item in &file.ast.items {
-            collect_indexed_symbols(item, &url, &file.source, &query_lower, &mut symbols);
+            collect_indexed_symbols(
+                item,
+                &url,
+                &file.source,
+                &query_lower,
+                &mut symbols,
+                encoding,
+            );
         }
     }
 
     // Search stdlib symbols
     for sym in stdlib.all_symbols() {
         if sym.name.to_lowercase().contains(&query_lower) {
-            let location = stdlib_location(sym, stdlib);
+            let location = stdlib_location(sym, stdlib, encoding);
             if let Some(loc) = location {
                 symbols.push(SymbolInformation {
                     name: sym.name.clone(),
@@ -102,11 +134,13 @@ fn collect_symbols_from_item(
     url: &Url,
     query: &str,
     symbols: &mut Vec<SymbolInformation>,
+    encoding: PositionEncoding,
 ) {
     match item {
         crate::ast::AstItem::Import(import) => {
             if import.module.to_lowercase().contains(query) {
-                let location = span_to_location(rope, url, import.span.start, import.span.end);
+                let location =
+                    span_to_location(rope, url, import.span.start, import.span.end, encoding);
                 symbols.push(SymbolInformation {
                     name: format!("import {}", import.module),
                     kind: SymbolKind::MODULE,
@@ -118,11 +152,12 @@ fn collect_symbols_from_item(
             }
         }
         crate::ast::AstItem::Statement(stmt) => {
-            collect_from_statement(stmt, rope, url, query, symbols);
+            collect_from_statement(stmt, rope, url, query, symbols, encoding);
         }
         crate::ast::AstItem::Slide(slide) => {
             if slide.name.to_lowercase().contains(query) {
-                let location = span_to_location(rope, url, slide.span.start, slide.span.end);
+                let location =
+                    span_to_location(rope, url, slide.span.start, slide.span.end, encoding);
                 symbols.push(SymbolInformation {
                     name: format!("slide \"{}\"", slide.name),
                     kind: SymbolKind::NAMESPACE,
@@ -133,7 +168,7 @@ fn collect_symbols_from_item(
                 });
             }
             for stmt in &slide.statements {
-                collect_from_statement(stmt, rope, url, query, symbols);
+                collect_from_statement(stmt, rope, url, query, symbols, encoding);
             }
         }
     }
@@ -145,12 +180,13 @@ fn collect_from_statement(
     url: &Url,
     query: &str,
     symbols: &mut Vec<SymbolInformation>,
+    encoding: PositionEncoding,
 ) {
     match stmt {
         crate::ast::Statement::Let(l) => {
             if let Some(name) = l.name.label() {
                 if name.to_lowercase().contains(query) {
-                    let location = span_to_location(rope, url, l.span.start, l.span.end);
+                    let location = span_to_location(rope, url, l.span.start, l.span.end, encoding);
                     symbols.push(SymbolInformation {
                         name: format!("let {}", name),
                         kind: SymbolKind::VARIABLE,
@@ -165,7 +201,7 @@ fn collect_from_statement(
         crate::ast::Statement::Var(v) => {
             if let Some(name) = v.name.label() {
                 if name.to_lowercase().contains(query) {
-                    let location = span_to_location(rope, url, v.span.start, v.span.end);
+                    let location = span_to_location(rope, url, v.span.start, v.span.end, encoding);
                     symbols.push(SymbolInformation {
                         name: format!("var {}", name),
                         kind: SymbolKind::VARIABLE,
@@ -179,7 +215,7 @@ fn collect_from_statement(
         }
         crate::ast::Statement::Mesh(m) => {
             if m.name.to_lowercase().contains(query) {
-                let location = span_to_location(rope, url, m.span.start, m.span.end);
+                let location = span_to_location(rope, url, m.span.start, m.span.end, encoding);
                 symbols.push(SymbolInformation {
                     name: format!("mesh {}", m.name),
                     kind: SymbolKind::VARIABLE,
@@ -192,7 +228,7 @@ fn collect_from_statement(
         }
         crate::ast::Statement::Param(p) => {
             if p.name.to_lowercase().contains(query) {
-                let location = span_to_location(rope, url, p.span.start, p.span.end);
+                let location = span_to_location(rope, url, p.span.start, p.span.end, encoding);
                 symbols.push(SymbolInformation {
                     name: format!("param {}", p.name),
                     kind: SymbolKind::VARIABLE,
@@ -205,30 +241,30 @@ fn collect_from_statement(
         }
         crate::ast::Statement::If(i) => {
             for stmt in &i.then {
-                collect_from_statement(stmt, rope, url, query, symbols);
+                collect_from_statement(stmt, rope, url, query, symbols, encoding);
             }
             if let Some(else_branch) = &i.else_branch {
                 for stmt in else_branch {
-                    collect_from_statement(stmt, rope, url, query, symbols);
+                    collect_from_statement(stmt, rope, url, query, symbols, encoding);
                 }
             }
         }
         crate::ast::Statement::For(f) => {
             for stmt in &f.body {
-                collect_from_statement(stmt, rope, url, query, symbols);
+                collect_from_statement(stmt, rope, url, query, symbols, encoding);
             }
         }
         crate::ast::Statement::While(w) => {
             for stmt in &w.body {
-                collect_from_statement(stmt, rope, url, query, symbols);
+                collect_from_statement(stmt, rope, url, query, symbols, encoding);
             }
         }
         crate::ast::Statement::Expression(e) => {
-            collect_from_expression(e, rope, url, query, symbols);
+            collect_from_expression(e, rope, url, query, symbols, encoding);
         }
         crate::ast::Statement::Import(i) => {
             if i.module.to_lowercase().contains(query) {
-                let location = span_to_location(rope, url, i.span.start, i.span.end);
+                let location = span_to_location(rope, url, i.span.start, i.span.end, encoding);
                 symbols.push(SymbolInformation {
                     name: format!("import {}", i.module),
                     kind: SymbolKind::MODULE,
@@ -249,12 +285,14 @@ fn collect_from_expression(
     url: &Url,
     query: &str,
     symbols: &mut Vec<SymbolInformation>,
+    encoding: PositionEncoding,
 ) {
     match expr {
         crate::ast::Expression::Lambda(l) => {
             for arg in &l.args {
                 if arg.name.to_lowercase().contains(query) {
-                    let location = span_to_location(rope, url, arg.span.start, arg.span.end);
+                    let location =
+                        span_to_location(rope, url, arg.span.start, arg.span.end, encoding);
                     symbols.push(SymbolInformation {
                         name: arg.name.clone(),
                         kind: SymbolKind::VARIABLE,
@@ -267,18 +305,18 @@ fn collect_from_expression(
             }
             match &l.body {
                 crate::ast::LambdaBody::Inline(e) => {
-                    collect_from_expression(e, rope, url, query, symbols)
+                    collect_from_expression(e, rope, url, query, symbols, encoding)
                 }
                 crate::ast::LambdaBody::Block(stmts) => {
                     for stmt in stmts {
-                        collect_from_statement(stmt, rope, url, query, symbols);
+                        collect_from_statement(stmt, rope, url, query, symbols, encoding);
                     }
                 }
             }
         }
         crate::ast::Expression::Block(b) => {
             for stmt in &b.body {
-                collect_from_statement(stmt, rope, url, query, symbols);
+                collect_from_statement(stmt, rope, url, query, symbols, encoding);
             }
         }
         crate::ast::Expression::Call {
@@ -286,9 +324,9 @@ fn collect_from_expression(
             arguments,
             ..
         } => {
-            collect_from_expression(function, rope, url, query, symbols);
+            collect_from_expression(function, rope, url, query, symbols, encoding);
             for arg in arguments {
-                collect_from_expression(&arg.value, rope, url, query, symbols);
+                collect_from_expression(&arg.value, rope, url, query, symbols, encoding);
             }
         }
         crate::ast::Expression::OperatorCall {
@@ -297,32 +335,32 @@ fn collect_from_expression(
             target,
             ..
         } => {
-            collect_from_expression(operator, rope, url, query, symbols);
-            collect_from_expression(target, rope, url, query, symbols);
+            collect_from_expression(operator, rope, url, query, symbols, encoding);
+            collect_from_expression(target, rope, url, query, symbols, encoding);
             for arg in arguments {
-                collect_from_expression(&arg.value, rope, url, query, symbols);
+                collect_from_expression(&arg.value, rope, url, query, symbols, encoding);
             }
         }
         crate::ast::Expression::Binary { lhs, rhs, .. } => {
-            collect_from_expression(lhs, rope, url, query, symbols);
-            collect_from_expression(rhs, rope, url, query, symbols);
+            collect_from_expression(lhs, rope, url, query, symbols, encoding);
+            collect_from_expression(rhs, rope, url, query, symbols, encoding);
         }
         crate::ast::Expression::Assignment { lhs, rhs, .. } => {
-            collect_from_expression(lhs, rope, url, query, symbols);
-            collect_from_expression(rhs, rope, url, query, symbols);
+            collect_from_expression(lhs, rope, url, query, symbols, encoding);
+            collect_from_expression(rhs, rope, url, query, symbols, encoding);
         }
         crate::ast::Expression::Unary { operand, .. } => {
-            collect_from_expression(operand, rope, url, query, symbols);
+            collect_from_expression(operand, rope, url, query, symbols, encoding);
         }
         crate::ast::Expression::Subscript { base, index, .. } => {
-            collect_from_expression(base, rope, url, query, symbols);
-            collect_from_expression(index, rope, url, query, symbols);
+            collect_from_expression(base, rope, url, query, symbols, encoding);
+            collect_from_expression(index, rope, url, query, symbols, encoding);
         }
         crate::ast::Expression::Access { base, .. } => {
-            collect_from_expression(base, rope, url, query, symbols);
+            collect_from_expression(base, rope, url, query, symbols, encoding);
         }
         crate::ast::Expression::Parenthesized { inner, .. } => {
-            collect_from_expression(inner, rope, url, query, symbols);
+            collect_from_expression(inner, rope, url, query, symbols, encoding);
         }
         crate::ast::Expression::Identifier(id) => {
             let name = match &id.name {
@@ -331,7 +369,7 @@ fn collect_from_expression(
                 | crate::ast::IdentifierRef::Stateful(n) => n,
             };
             if name.to_lowercase().contains(query) {
-                let location = span_to_location(rope, url, id.span.start, id.span.end);
+                let location = span_to_location(rope, url, id.span.start, id.span.end, encoding);
                 symbols.push(SymbolInformation {
                     name: name.clone(),
                     kind: SymbolKind::VARIABLE,
@@ -358,11 +396,12 @@ fn symkind_to_lsp(kind: &crate::stdlib::SymKind) -> SymbolKind {
 fn stdlib_location(
     sym: &crate::stdlib::Symbol,
     stdlib: &StdlibIndex,
+    encoding: PositionEncoding,
 ) -> Option<async_lsp::lsp_types::Location> {
     // Shared helper: the module file path plus the symbol's real
     // declaration range — the old code appended the module filename to an
     // already-complete path and reported a (0,0)-(0,0) range.
-    stdlib.symbol_location(sym)
+    stdlib.symbol_location_with_encoding(sym, encoding)
 }
 /// Collect symbols from an indexed (not-open) file, converting positions
 /// from its source text.
@@ -372,8 +411,9 @@ fn collect_indexed_symbols(
     source: &str,
     query: &str,
     symbols: &mut Vec<SymbolInformation>,
+    encoding: PositionEncoding,
 ) {
     let rope = ropey::Rope::from_str(source);
     let url = url.clone();
-    collect_symbols_from_item(item, &rope, &url, query, symbols);
+    collect_symbols_from_item(item, &rope, &url, query, symbols, encoding);
 }
