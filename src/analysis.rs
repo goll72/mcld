@@ -13,7 +13,8 @@
 //! directions), required-before-default lambda arguments, and lambda
 //! capture of mutable variables.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::*;
@@ -137,6 +138,9 @@ pub struct Analysis {
     stdlib_names: HashSet<String>,
     /// Modules the document imports (from the AST's `import` statements).
     imported_modules: Vec<String>,
+    /// User-module paths for exported names, used by cross-file features such
+    /// as semantic tokens. Stdlib names are resolved through `StdlibIndex`.
+    imported_user_symbols: HashMap<String, PathBuf>,
     diags: Vec<AnalysisDiag>,
 }
 
@@ -257,6 +261,11 @@ impl Analysis {
         &self.imported_modules
     }
 
+    /// Path of the user module exporting `name`, when it is an explicit import.
+    pub fn imported_user_symbol_path(&self, name: &str) -> Option<&PathBuf> {
+        self.imported_user_symbols.get(name)
+    }
+
     pub fn is_known(&self, name: &str) -> bool {
         self.definitions.iter().any(|d| d.name == name) || self.stdlib_names.contains(name)
     }
@@ -357,9 +366,15 @@ pub fn analyze(
 ) -> Analysis {
     ANALYZE_CALLS.fetch_add(1, Ordering::SeqCst);
     let mut names = HashSet::new();
+    let mut imported_user_symbols = HashMap::new();
     for m in imported {
         for s in &m.symbols {
             names.insert(s.clone());
+            if let Some(path) = &m.path {
+                imported_user_symbols
+                    .entry(s.clone())
+                    .or_insert_with(|| path.clone());
+            }
         }
     }
     let module_names: Vec<String> = imported.iter().map(|i| i.module.clone()).collect();
@@ -367,6 +382,7 @@ pub fn analyze(
         analysis: Analysis {
             stdlib_names: names,
             imported_modules: module_names,
+            imported_user_symbols,
             ..Analysis::default()
         },
         scope_stack: Vec::new(),

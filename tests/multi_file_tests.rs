@@ -368,3 +368,55 @@ fn argument_validation_for_imported_user_module() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn unused_export_used_by_another_module_is_not_reported() {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("mcld-unused-export-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib_path = dir.join("lib.mcl");
+    let main_path = dir.join("main.mcl");
+    let lib_src = "let helper = |x| x\nlet unused_export = 1\n";
+    let main_src = "import lib\nprint helper(1)\n";
+    std::fs::write(&lib_path, lib_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let doc = doc_for_path(&lib_path, &lib_src);
+    let stdlib = StdlibIndex::build();
+    let diagnostics = lints::compute(&doc, &stdlib, &Some(dir.clone()));
+    assert!(
+        !diagnostics.iter().any(|d| d.message == "unused 'helper'"),
+        "helper is used by main.mcl: {diagnostics:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message == "unused 'unused_export'"),
+        "an export with no caller is still reported: {diagnostics:?}"
+    );
+
+    // An open importer counts even when it has no on-disk counterpart.
+    std::fs::remove_file(&main_path).unwrap();
+    let main_doc = doc_for_path(&main_path, main_src);
+    let docs = mcld::state::Docs::default();
+    docs.insert(Url::from_file_path(&main_path).unwrap(), main_doc);
+    let workspace = mcld::workspace::WorkspaceIndex::new();
+    workspace.set_roots(vec![dir.clone()]);
+    workspace.scan();
+    let open_docs = docs.entries();
+    let diagnostics = lints::compute_with_workspace(
+        &doc,
+        &stdlib,
+        &Some(dir.clone()),
+        Some(&workspace),
+        &open_docs,
+    );
+    assert!(
+        !diagnostics.iter().any(|d| d.message == "unused 'helper'"),
+        "open importer use counts: {diagnostics:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

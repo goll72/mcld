@@ -14,28 +14,66 @@ use crate::positions::{byte_range_to_lsp, position_to_byte};
 use crate::stdlib::{StdlibIndex, Symbol};
 use async_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 
+/// Return the code portion of a documentation example without its fences.
+fn example_code(ex: &str) -> &str {
+    let trimmed = ex.trim();
+    if !trimmed.starts_with("```") {
+        return trimmed;
+    }
+    let Some(opening_end) = trimmed.find('\n') else {
+        return "";
+    };
+    let body = &trimmed[opening_end + 1..];
+    let body = body.strip_suffix("```").unwrap_or(body);
+    body.strip_suffix('\n').unwrap_or(body)
+}
+
+/// Whether an example can be parsed as a complete Monocurl document. Hover
+/// Markdown uses the editor's tree-sitter highlighter for this case; snippets
+/// that need mcld's slide-wrap fallback retain the nonstandard fence instead.
+fn example_parses_cleanly(ex: &str) -> bool {
+    let code = example_code(ex);
+    let Ok(mut parser) = crate::parse::MonocurlParser::new() else {
+        return false;
+    };
+    let tree = parser.parse(code, None);
+    !crate::parse::syntax_errors(&ropey::Rope::from_str(code), &tree)
+        .iter()
+        .any(|d| d.severity == Some(async_lsp::lsp_types::DiagnosticSeverity::ERROR))
+}
+
 /// Format a doc-comment example for hover display.
-/// Examples from the stdlib include ``` fences (possibly with language hints like `mcl image`).
-/// The `mcl image` language identifier is used because the editor's tree-sitter
-/// injection regex matches `mcl` but not `mcl image`. Using `mcl image` bypasses
-/// the tree-sitter injection (which fails for snippets like `play` outside anim blocks)
-/// and falls back to LSP semantic tokens, which correctly highlight `play` and other
-/// keywords via the wrapped-slide context.
+///
+/// The source doc-comment fences are intentionally left alone: their
+/// nonstandard hints select mcld's semantic-token fallback for snippets that
+/// need a slide or anim context. Hover Markdown is rendered by the editor,
+/// however, so complete examples use the standard `mcl` fence that its language
+/// loader recognizes. Context-dependent snippets keep the fallback hint, and
+/// fences for other languages are preserved verbatim.
 fn format_example(ex: &str) -> String {
+    let clean = example_parses_cleanly(ex);
     if ex.trim_start().starts_with("```") {
         let first_line_end = ex.find('\n').unwrap_or(ex.len());
         let first_line = &ex[..first_line_end];
-        if first_line.trim() == "```" {
-            // Plain fence, add mcl image hint (bypasses tree-sitter injection)
-            let rest = &ex[first_line_end..];
-            format!("\n```mcl image{rest}\n")
+        let rest = &ex[first_line_end..];
+        let hint = first_line.trim().trim_start_matches('`').trim();
+        if hint.is_empty() {
+            let hint = if clean { "mcl" } else { "mcl image" };
+            format!("\n```{hint}{rest}\n")
+        } else if clean
+            && (hint.starts_with("mcl ")
+                || hint.starts_with("monocurl ")
+                || hint.starts_with("mcs "))
+        {
+            // `mcl image`/`mcl video` are documentation hints, not language
+            // identifiers understood by the hover renderer.
+            format!("\n```mcl{rest}\n")
         } else {
-            // Already has a hint
             format!("\n{ex}\n")
         }
     } else {
-        // No fence, wrap in mcl image fence
-        format!("\n```mcl image\n{ex}\n```\n")
+        let hint = if clean { "mcl" } else { "mcl image" };
+        format!("\n```{hint}\n{ex}\n```\n")
     }
 }
 
@@ -121,6 +159,7 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
                 if let Some(info) = resolved {
                     if let Some(path) = &info.path {
                         md.push_str(&format!("\n{}\n", path.display()));
+                        md.push_str(&format!("\n{} symbols exported\n", info.symbols.len()));
                         if let Some(docs) = crate::imports::module_docs_hover(
                             &std::fs::read_to_string(path).unwrap_or_default(),
                         ) {

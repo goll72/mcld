@@ -1,22 +1,40 @@
 //! Diagnostics: syntax errors (always on) plus semantic lints.
 
+use std::collections::HashSet;
 use std::ops::Range as StdRange;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_lsp::lsp_types::{Diagnostic, DiagnosticSeverity};
+use async_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Url};
 
 use crate::analysis;
 use crate::ast::{Ast, AstItem, Expression};
 use crate::document::Document;
 use crate::parse;
 use crate::positions::byte_range_to_lsp;
+use crate::state::SharedDoc;
 use crate::stdlib::StdlibIndex;
 
-pub fn compute(
+pub fn compute(doc: &Document, stdlib: &StdlibIndex, root: &Option<PathBuf>) -> Vec<Diagnostic> {
+    // Direct/check callers only have a root path. Build a path-only index so
+    // cross-module unused-export checks work without requiring an LSP session.
+    let workspace = root.as_ref().map(|root| {
+        let workspace = crate::workspace::WorkspaceIndex::new();
+        workspace.set_roots(vec![root.clone()]);
+        workspace.scan();
+        workspace
+    });
+    compute_with_workspace(doc, stdlib, root, workspace.as_ref(), &[])
+}
+
+/// Compute diagnostics with explicit workspace and open-buffer context.
+/// Open buffers take precedence over indexed files with the same path.
+pub fn compute_with_workspace(
     doc: &Document,
     stdlib: &StdlibIndex,
-    _root: &Option<std::path::PathBuf>,
+    _root: &Option<PathBuf>,
+    workspace: Option<&crate::workspace::WorkspaceIndex>,
+    open_docs: &[(Url, SharedDoc)],
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
@@ -157,12 +175,12 @@ pub fn compute(
     }
 
     // 5. Unused binding (Hint, tagged UNNECESSARY).
-    for d in unused_binding(&analysis, doc) {
+    for d in unused_binding(&analysis, doc, stdlib, _root, workspace, open_docs) {
         diagnostics.push(d);
     }
 
     // 6. Unresolved import (Error).
-    for d in unresolved_import(doc, stdlib, &None) {
+    for d in unresolved_import(doc, stdlib, _root) {
         diagnostics.push(d);
     }
 
@@ -171,7 +189,7 @@ pub fn compute(
         let mut d = make_diag(
             doc,
             p.span,
-            "unnecessary parentheses".to_string(),
+            "redundant parentheses".to_string(),
             "mcld/redundant-parens",
         );
         d.tags = Some(vec![async_lsp::lsp_types::DiagnosticTag::UNNECESSARY]);
@@ -463,20 +481,157 @@ fn redeclaration(
 // Unused binding (resolution-based: no use resolves to this definition)
 // ---------------------------------------------------------------------------
 
-fn unused_binding(analysis: &analysis::Analysis, doc: &Document) -> Vec<Diagnostic> {
+fn unused_binding(
+    analysis: &analysis::Analysis,
+    doc: &Document,
+    stdlib: &StdlibIndex,
+    root: &Option<PathBuf>,
+    workspace: Option<&crate::workspace::WorkspaceIndex>,
+    open_docs: &[(Url, SharedDoc)],
+) -> Vec<Diagnostic> {
     let used = analysis.used_def_indices();
+    let exported = crate::imports::exported_names(&doc.ast);
+    let exported_spans: HashSet<crate::ast::Span> =
+        exported.iter().map(|(_, span)| *span).collect();
+    let mut candidate_names = HashSet::new();
+    for (i, d) in analysis.definitions().iter().enumerate() {
+        if !d.is_builtin
+            && !d.name.starts_with('_')
+            && !used.contains(&i)
+            && exported_spans.contains(&d.span)
+        {
+            candidate_names.insert(d.name.clone());
+        }
+    }
+    // Workspace parsing is only necessary when there is an exported binding
+    // that could be used by another module.
+    let external_uses = if candidate_names.is_empty() {
+        HashSet::new()
+    } else {
+        collect_external_uses(doc, stdlib, root, workspace, open_docs, &candidate_names)
+    };
+
     let mut out = Vec::new();
     for (i, d) in analysis.definitions().iter().enumerate() {
         if d.is_builtin || d.name.starts_with('_') {
             continue;
         }
         if !used.contains(&i) {
+            if exported_spans.contains(&d.span) && external_uses.contains(&d.name) {
+                continue;
+            }
             let mut diag = make_diag(doc, d.span, format!("unused '{}'", d.name), "mcld/unused");
             diag.tags = Some(vec![async_lsp::lsp_types::DiagnosticTag::UNNECESSARY]);
             out.push(diag);
         }
     }
     out
+}
+
+/// Names of exported bindings in `current` that have an unshadowed use in
+/// another module importing it. Both open buffers and indexed files are
+/// considered, with open buffers winning over their on-disk counterparts.
+fn collect_external_uses(
+    current: &Document,
+    stdlib: &StdlibIndex,
+    root: &Option<PathBuf>,
+    workspace: Option<&crate::workspace::WorkspaceIndex>,
+    open_docs: &[(Url, SharedDoc)],
+    wanted_names: &HashSet<String>,
+) -> HashSet<String> {
+    if workspace.is_none() && open_docs.is_empty() {
+        return HashSet::new();
+    }
+    let current_path = canonical_path(&current.path);
+    let mut roots = workspace
+        .map(|workspace| workspace.roots())
+        .unwrap_or_default();
+    if roots.is_empty() {
+        roots.extend(root.clone());
+    }
+    let mut seen = HashSet::new();
+    seen.insert(current_path.clone());
+    let mut out = HashSet::new();
+
+    for (url, shared) in open_docs {
+        // In particular, do not try to read the current document while its
+        // write guard is held by the workspace-refresh notification path.
+        if url == &current.url {
+            continue;
+        }
+        let other = shared.read();
+        if !seen.insert(canonical_path(&other.path)) {
+            continue;
+        }
+        collect_external_uses_from_file(
+            &other.path,
+            &other.ast,
+            &current_path,
+            stdlib,
+            &roots,
+            wanted_names,
+            &mut out,
+        );
+        if wanted_names.iter().all(|name| out.contains(name)) {
+            return out;
+        }
+    }
+
+    if let Some(workspace) = workspace {
+        // Load files lazily and skip open/current buffers before reading them
+        // from disk. This also lets us stop as soon as all candidates are found.
+        for path in workspace.paths() {
+            if !seen.insert(canonical_path(&path)) {
+                continue;
+            }
+            let Some(module) = crate::imports::module_with_source(&path) else {
+                continue;
+            };
+            collect_external_uses_from_file(
+                &path,
+                module.ast.as_ref(),
+                &current_path,
+                stdlib,
+                &roots,
+                wanted_names,
+                &mut out,
+            );
+            if wanted_names.iter().all(|name| out.contains(name)) {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn collect_external_uses_from_file(
+    path: &Path,
+    ast: &Ast,
+    current_path: &Path,
+    stdlib: &StdlibIndex,
+    roots: &[PathBuf],
+    wanted_names: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    let imports = crate::imports::resolve_imports_with_roots(path, ast, stdlib, roots);
+    let imports_current = imports.iter().any(|info| {
+        info.path
+            .as_deref()
+            .is_some_and(|path| canonical_path(path) == current_path)
+    });
+    if !imports_current {
+        return;
+    }
+    let other_analysis = analysis::analyze(ast, stdlib, &imports);
+    for usage in other_analysis.uses() {
+        if wanted_names.contains(&usage.name) && other_analysis.resolve_use(usage).is_none() {
+            out.insert(usage.name.clone());
+        }
+    }
+}
+
+fn canonical_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 // ---------------------------------------------------------------------------

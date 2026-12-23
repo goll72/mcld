@@ -504,3 +504,47 @@ fn plain_comments_stay_plain() {
         .unwrap();
     assert_eq!(mods, 0, "plain comment has no documentation modifier");
 }
+
+#[test]
+fn semantic_tokens_classify_imported_user_symbols() {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("mcld-semantic-user-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("lib.mcl");
+    let main = dir.join("main.mcl");
+    std::fs::write(&lib, "let add = |x| x\nlet answer = 42\n").unwrap();
+    let src = "import lib\nprint add(1)\nprint answer\n";
+    std::fs::write(&main, src).unwrap();
+    let doc = Document::new(Url::from_file_path(&main).unwrap(), main, src);
+    let stdlib = StdlibIndex::build();
+    let analysis = doc.analysis(&stdlib);
+    let tokens = semantic_tokens::build_semantic_tokens_for_tree(
+        &doc.ast,
+        &doc.tree,
+        &doc.text(),
+        &stdlib,
+        &analysis,
+    );
+
+    let texts = token_texts(&tokens, src);
+    let details = detailed(&tokens);
+    let function = mcld::semantic_tokens_legend::token_type_index(
+        &async_lsp::lsp_types::SemanticTokenType::FUNCTION,
+    );
+    let variable = mcld::semantic_tokens_legend::token_type_index(
+        &async_lsp::lsp_types::SemanticTokenType::VARIABLE,
+    );
+    let default_library = mcld::semantic_tokens_legend::modifiers::DEFAULT_LIBRARY;
+    let readonly = mcld::semantic_tokens_legend::modifiers::READONLY;
+    let add = texts.iter().position(|(_, text)| text == "add").unwrap();
+    assert_eq!(details[add].0, function, "imported lambda is a function");
+    assert_eq!(details[add].1 & default_library, 0);
+    let answer = texts.iter().position(|(_, text)| text == "answer").unwrap();
+    assert_eq!(details[answer].0, variable, "imported let is a variable");
+    assert_ne!(details[answer].1 & readonly, 0, "let binding is readonly");
+    assert_eq!(details[answer].1 & default_library, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

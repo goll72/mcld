@@ -123,7 +123,7 @@ fn diag(src: &str, code: &str, start: usize, end: usize) -> async_lsp::lsp_types
         )),
         code_description: None,
         source: Some("mcld".to_string()),
-        message: "unnecessary parentheses".to_string(),
+        message: "redundant parentheses".to_string(),
         related_information: None,
         tags: None,
         data: None,

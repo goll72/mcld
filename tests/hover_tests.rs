@@ -536,3 +536,69 @@ fn hover_imported_destructured_export_has_docs() {
     assert!(text.contains("Pair values."), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hover_user_module_includes_export_count() {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "mcld-hover-export-count-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("utils.mcl");
+    let main = dir.join("main.mcl");
+    std::fs::write(&lib, "let one = 1\nlet two = 2\n").unwrap();
+    let main_src = "import utils\n";
+    std::fs::write(&main, main_src).unwrap();
+    let doc = Document::new(Url::from_file_path(&main).unwrap(), main, main_src);
+    let stdlib = StdlibIndex::build();
+    let byte = main_src.find("utils").unwrap();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+    assert!(text.contains("2 symbols exported"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hover_write_example_uses_standard_monocurl_fence() {
+    let src = "import std.anim\nslide \"probe\"\n    play Write(1)\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let byte = src.find("Write").unwrap();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+
+    // This is a complete document, so Mitos can highlight the slide, mesh,
+    // and play keywords through its Monocurl tree-sitter grammar.
+    assert!(text.contains("\n```mcl\n"), "{text}");
+    assert!(!text.contains("```mcl video"), "{text}");
+    assert!(text.contains("slide"), "{text}");
+    assert!(text.contains("mesh title"), "{text}");
+    assert!(text.contains("play Write"), "{text}");
+}
+
+#[test]
+fn hover_context_sensitive_example_keeps_fallback_fence() {
+    let src = "import std.anim\nslide \"probe\"\n    play Wait(1)\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let byte = src.find("Wait").unwrap();
+    let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
+    let text = match h.contents {
+        async_lsp::lsp_types::HoverContents::Markup(m) => m.value,
+        _ => panic!("expected markup"),
+    };
+
+    // `play Wait(0.5)` needs the synthetic slide context used by mcld's
+    // doc-code semantic-token fallback.
+    assert!(text.contains("\n```mcl image\n"), "{text}");
+    assert!(!text.contains("\n```mcl\n"), "{text}");
+}

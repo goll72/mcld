@@ -83,6 +83,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn compute_diagnostics(st: &State, docs: &Docs, doc: &Document) -> Vec<lsp_types::Diagnostic> {
+    let open_docs = docs.entries();
+    crate::lints::compute_with_workspace(
+        doc,
+        &st.stdlib,
+        &st.root,
+        Some(st.workspace.as_ref()),
+        &open_docs,
+    )
+}
+
 impl Shared {
     fn send_live(&self, command: live::BridgeCommand) {
         if let Some(tx) = lock(&self.live_tx).as_ref() {
@@ -488,16 +499,24 @@ fn refresh_workspace_paths(
             let doc_version = {
                 let mut doc = shared_doc.write();
                 doc.invalidate_imports();
-                let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
-                lock(&server.local_diagnostics).insert(
-                    url.clone(),
-                    CachedLocalDiagnostics {
-                        doc_version: doc.version,
-                        diagnostics,
-                    },
-                );
                 doc.version
             };
+            // Do not hold a write guard while diagnostics scan other open
+            // documents: that can invert lock order with a concurrent edit.
+            let diagnostics = {
+                let doc = shared_doc.read();
+                if doc.version != doc_version {
+                    continue;
+                }
+                compute_diagnostics(&st, &docs, &doc)
+            };
+            lock(&server.local_diagnostics).insert(
+                url.clone(),
+                CachedLocalDiagnostics {
+                    doc_version,
+                    diagnostics,
+                },
+            );
             server.publish_diagnostics(url, Some(doc_version)).await;
         }
     });
@@ -599,11 +618,10 @@ pub struct Backend {
 
 /// Full semantic-token stream for `doc` (syntax pass + AST classification).
 fn semantic_tokens_for<'a>(st: &'a State, doc: &'a Document) -> Vec<lsp_types::SemanticToken> {
-    // Token classification only uses local definitions and the stdlib — it
-    // never needs imported user modules' exported symbol tables. Avoid
-    // resolving imports (and scanning large generated modules) just to paint
-    // the buffer.
-    let analysis = doc.local_analysis(&st.stdlib);
+    // Include resolved imports so identifiers exported by user modules can be
+    // classified by their declaration metadata, not just as plain variables.
+    let imports = doc.imports(&st.stdlib);
+    let analysis = doc.analysis_with_modules(&st.stdlib, imports.clone());
     tracing::debug!(
         doc_version = doc.version,
         definitions = analysis.definitions().len(),
@@ -1012,7 +1030,7 @@ impl LanguageServer for Backend {
                 if doc.version != doc_version {
                     return;
                 }
-                let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
+                let diagnostics = compute_diagnostics(&st, &docs, &doc);
                 tracing::debug!(
                     uri = %url,
                     version = client_version,
@@ -1133,7 +1151,7 @@ impl LanguageServer for Backend {
                 if doc.version != doc_version {
                     return;
                 }
-                let diagnostics = crate::lints::compute(&doc, &st.stdlib, &st.root);
+                let diagnostics = compute_diagnostics(&st, &docs, &doc);
                 tracing::debug!(
                     uri = %url,
                     version = client_version,
@@ -1485,7 +1503,7 @@ impl LanguageServer for Backend {
                 .get(&uri)
                 .is_some_and(|c| c.doc_version == doc_version);
             if !has_fresh_local {
-                let local = crate::lints::compute(&doc, &st.stdlib, &st.root);
+                let local = compute_diagnostics(&st, &docs, &doc);
                 lock(&server.local_diagnostics).insert(
                     uri.clone(),
                     CachedLocalDiagnostics {

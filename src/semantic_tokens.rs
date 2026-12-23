@@ -703,6 +703,7 @@ impl SemanticTokenBuilder<'_> {
         let name = match &id.name {
             IdentifierRef::Value(n) | IdentifierRef::Reference(n) | IdentifierRef::Stateful(n) => n,
         };
+        let imported_user = self.analysis.imported_user_symbol_path(name);
         let (tok, mods) = if let Some(d) = self.analysis.definition_at(id.span) {
             // The name in a binding definition.
             let (base, readonly) = local_token(d);
@@ -728,25 +729,21 @@ impl SemanticTokenBuilder<'_> {
                 mutated | library | if readonly { modifiers::READONLY } else { 0 },
             )
         } else if let Some(sym) = self.stdlib.lookup(name) {
-            // A stdlib symbol (kind → token type; defaultLibrary modifier).
-            let tok = if sym.is_operator {
-                Tok::Operator
+            // An imported user export wins when its stdlib namesake's module
+            // is not imported; otherwise stdlib resolution keeps precedence.
+            if imported_user.is_some()
+                && !self
+                    .analysis
+                    .imported_modules()
+                    .iter()
+                    .any(|module| module == sym.module)
+            {
+                imported_user_token(imported_user.expect("checked above"), name)
             } else {
-                match sym.kind {
-                    SymKind::Function => Tok::Function,
-                    SymKind::Operator => Tok::Operator,
-                    SymKind::Constructor => Tok::Function,
-                    SymKind::Constant => Tok::Constant,
-                    SymKind::Variable => Tok::Variable,
-                }
-            };
-            let mods = modifiers::DEFAULT_LIBRARY
-                | if matches!(sym.kind, SymKind::Constant) {
-                    modifiers::STATIC | modifiers::READONLY
-                } else {
-                    0
-                };
-            (tok, mods)
+                stdlib_token(sym)
+            }
+        } else if let Some(info) = imported_user {
+            imported_user_token(info, name)
         } else {
             (Tok::Variable, 0)
         };
@@ -823,6 +820,54 @@ impl SemanticTokenBuilder<'_> {
     /// units, so a `é` counts as one unit, not its two bytes.
     fn line_char(&self, byte_offset: usize) -> Option<(u32, u32)> {
         self.index.line_char(self.source, byte_offset)
+    }
+}
+
+fn stdlib_token(sym: &crate::stdlib::Symbol) -> (Tok, u32) {
+    let tok = if sym.is_operator {
+        Tok::Operator
+    } else {
+        match sym.kind {
+            SymKind::Function => Tok::Function,
+            SymKind::Operator => Tok::Operator,
+            SymKind::Constructor => Tok::Function,
+            SymKind::Constant => Tok::Constant,
+            SymKind::Variable => Tok::Variable,
+        }
+    };
+    let mods = modifiers::DEFAULT_LIBRARY
+        | if matches!(sym.kind, SymKind::Constant) {
+            modifiers::STATIC | modifiers::READONLY
+        } else {
+            0
+        };
+    (tok, mods)
+}
+
+fn imported_user_token(path: &std::path::Path, name: &str) -> (Tok, u32) {
+    let Some(meta) = crate::imports::module_symbol_meta(path, name) else {
+        return (Tok::Variable, 0);
+    };
+    user_symbol_token(&meta)
+}
+
+fn user_symbol_token(meta: &crate::imports::UserSymbolMeta) -> (Tok, u32) {
+    if meta.signature.is_some() {
+        return (
+            if meta.is_operator {
+                Tok::Operator
+            } else {
+                Tok::Function
+            },
+            0,
+        );
+    }
+    match meta.kind_label {
+        "let binding" => (Tok::Variable, modifiers::READONLY),
+        "var binding" => (Tok::Variable, 0),
+        "mesh binding" | "param binding" => (Tok::Property, modifiers::READONLY),
+        "operator" => (Tok::Operator, 0),
+        _ => (Tok::Variable, 0),
     }
 }
 

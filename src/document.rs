@@ -123,9 +123,8 @@ impl Document {
         self.analysis_with_modules(stdlib, imports)
     }
 
-    /// Local-only scoped analysis (no user imports resolved). Semantic tokens
-    /// classify identifiers through local scope definitions and the stdlib,
-    /// never imported user symbol tables, so they do not pay import I/O.
+    /// Local-only scoped analysis (no user imports resolved). Useful for
+    /// features that intentionally need only local definitions and the stdlib.
     pub fn local_analysis(&self, stdlib: &StdlibIndex) -> Arc<analysis::Analysis> {
         self.analysis_with_modules(stdlib, Vec::new())
     }

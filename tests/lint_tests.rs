@@ -508,7 +508,7 @@ fn unused_inner_shadow_flagged_outer_not() {
 fn paren_msgs(src: &str) -> Vec<String> {
     messages(src)
         .into_iter()
-        .filter(|m| m.contains("unnecessary parentheses"))
+        .filter(|m| m.contains("redundant parentheses"))
         .collect()
 }
 
@@ -771,7 +771,7 @@ fn unused_and_parens_tagged_unnecessary() {
     );
     let parens = diagnostics
         .iter()
-        .find(|d| d.message.contains("unnecessary parentheses"))
+        .find(|d| d.message.contains("redundant parentheses"))
         .expect("parens diagnostic");
     assert_eq!(
         parens.tags,
