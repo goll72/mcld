@@ -5,7 +5,7 @@ use mcld::positions::byte_offset_to_position;
 use mcld::semantic_tokens;
 use mcld::semantic_tokens_legend;
 use mcld::state::State;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn doc_for(src: &str) -> Document {
     Document::new(
@@ -16,19 +16,28 @@ fn doc_for(src: &str) -> Document {
 }
 
 fn codes(doc: &Document) -> Vec<String> {
-    mcld::lints::compute(doc, &StdlibIndex::build(), &None)
-        .into_iter()
-        .filter_map(|diagnostic| match diagnostic.code {
-            Some(async_lsp::lsp_types::NumberOrString::String(code)) => Some(code),
-            _ => None,
-        })
-        .collect()
+    mcld::lints::compute(
+        doc,
+        &AsyncStdlibIndex::from_sync(StdlibIndex::build()),
+        &None,
+    )
+    .into_iter()
+    .filter_map(|diagnostic| match diagnostic.code {
+        Some(async_lsp::lsp_types::NumberOrString::String(code)) => Some(code),
+        _ => None,
+    })
+    .collect()
 }
 
 fn completion_at(src: &str, byte: usize) -> Vec<async_lsp::lsp_types::CompletionItem> {
     let doc = doc_for(src);
     let position = byte_offset_to_position(&doc.rope, byte);
-    CompletionContext::new(&State::new(StdlibIndex::build()), &doc, position).provide()
+    CompletionContext::new(
+        &State::new(AsyncStdlibIndex::from_sync(StdlibIndex::build())),
+        &doc,
+        position,
+    )
+    .provide()
 }
 
 fn documentation_text(item: &async_lsp::lsp_types::CompletionItem) -> String {
@@ -244,12 +253,12 @@ fn blank_line_inside_a_list_still_detaches_a_directive() {
 fn directive_semantic_tokens_do_not_overlap() {
     let source = "#[suppress(\"mcld/unused\")]\nlet x = 1\n";
     let doc = doc_for(source);
-    let analysis = doc.analysis(&StdlibIndex::build());
+    let analysis = doc.analysis(&AsyncStdlibIndex::from_sync(StdlibIndex::build()));
     let tokens = semantic_tokens::build_semantic_tokens_for_tree(
         &doc.ast,
         &doc.tree,
         source,
-        &StdlibIndex::build(),
+        &AsyncStdlibIndex::from_sync(StdlibIndex::build()),
         &analysis,
     );
     let positions = semantic_tokens::token_positions(&tokens);
@@ -288,12 +297,12 @@ fn directive_semantic_tokens_do_not_overlap() {
 fn doc_style_directive_semantic_tokens_do_not_overlap() {
     let source = "##[suppress(\"mcld/unused\")]\nlet x = 1\n";
     let doc = doc_for(source);
-    let analysis = doc.analysis(&StdlibIndex::build());
+    let analysis = doc.analysis(&AsyncStdlibIndex::from_sync(StdlibIndex::build()));
     let tokens = semantic_tokens::build_semantic_tokens_for_tree(
         &doc.ast,
         &doc.tree,
         source,
-        &StdlibIndex::build(),
+        &AsyncStdlibIndex::from_sync(StdlibIndex::build()),
         &analysis,
     );
     let positions = semantic_tokens::token_positions(&tokens);
@@ -347,7 +356,7 @@ fn suppress_completion_documents_builtin_lints_initially_and_on_resolve() {
     assert!(documentation.contains("never used"), "{documentation}");
 
     let doc = doc_for(source);
-    let state = State::new(StdlibIndex::build());
+    let state = State::new(AsyncStdlibIndex::from_sync(StdlibIndex::build()));
     let resolved = mcld::complete::resolve_completion_item_in_document(&state, &doc, item.clone());
     assert_eq!(documentation_text(&resolved), documentation);
 }

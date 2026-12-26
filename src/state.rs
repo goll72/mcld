@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::document::Document;
 use crate::positions::PositionEncoding;
-use crate::stdlib::StdlibIndex;
 
 /// One open document, shared with every request handler.
 ///
@@ -47,7 +46,7 @@ impl SharedDoc {
 }
 
 pub struct State {
-    pub stdlib: StdlibIndex,
+    pub stdlib: crate::stdlib::AsyncStdlibIndex,
     /// Encoding selected during LSP initialization.
     pub position_encoding: PositionEncoding,
     pub root: Option<PathBuf>,
@@ -56,7 +55,7 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(stdlib: StdlibIndex) -> Self {
+    pub fn new(stdlib: crate::stdlib::AsyncStdlibIndex) -> Self {
         Self {
             stdlib,
             position_encoding: PositionEncoding::Utf16,

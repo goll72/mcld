@@ -2,14 +2,14 @@ use async_lsp::lsp_types::Url;
 use mcld::document::Document;
 use mcld::goto;
 use mcld::positions::byte_offset_to_position;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 #[test]
 fn stdlib_goto_materializes_file() {
     let src = "import std.math\nprint sin(1)\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = src.find("sin").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
     let loc = goto::goto_definition(&stdlib, &doc, pos).expect("stdlib goto must resolve");
@@ -27,7 +27,7 @@ fn stdlib_goto_range_is_declaration() {
     let src = "import std.math\nprint sin(1)\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = src.find("sin").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
     let loc = goto::goto_definition(&stdlib, &doc, pos).expect("stdlib goto must resolve");
@@ -60,8 +60,8 @@ fn stdlib_goto_range_is_declaration() {
 /// iteration order.
 #[test]
 fn stdlib_lookup_deterministic() {
-    let a = StdlibIndex::build();
-    let b = StdlibIndex::build();
+    let a = AsyncStdlibIndex::from_sync(StdlibIndex::build());
+    let b = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     for name in [
         "Circle",
         "shift",
@@ -104,7 +104,7 @@ fn stdlib_lookup_deterministic() {
 /// W3.4: mesh leaders and operator kinds.
 #[test]
 fn stdlib_symbol_kinds() {
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let circle = stdlib.lookup_in("Circle", "std.mesh").expect("Circle");
     assert!(
         circle.params.iter().any(|p| p.name == "radius"),
@@ -133,7 +133,7 @@ fn stdlib_symbol_kinds() {
 /// siblings, and repeated builds reuse the same files.
 #[test]
 fn stdlib_materialization_is_safe_and_stable() {
-    let stdlib = mcld::stdlib::StdlibIndex::build();
+    let stdlib = mcld::stdlib::AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let mi = stdlib.module_symbols("std.math").unwrap();
     let path1 = std::path::PathBuf::from(&mi.path);
     assert!(path1.exists(), "stdlib path exists: {:?}", path1);
@@ -145,7 +145,7 @@ fn stdlib_materialization_is_safe_and_stable() {
     assert!(text.contains("let PI"), "math.mcl contents");
 
     // A second build resolves the same path (no clobbering of siblings).
-    let stdlib2 = mcld::stdlib::StdlibIndex::build();
+    let stdlib2 = mcld::stdlib::AsyncStdlibIndex::from_sync(StdlibIndex::build());
     assert_eq!(mi.path, stdlib2.module_symbols("std.math").unwrap().path);
     assert!(path1.exists(), "still there after the second build");
 }
@@ -166,7 +166,7 @@ fn stdlib_assets_dir_is_used_when_present() {
 /// names are used by *callers*, not within the module).
 #[test]
 fn stdlib_modules_lint_clean() {
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let assets =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("submodules/monocurl/assets/std/std");
     let mut checked = 0;
@@ -194,7 +194,7 @@ fn stdlib_modules_lint_clean() {
 /// unknown names — this is what made the stdlib corpus lint dirty.
 #[test]
 fn native_calls_are_not_unknown_names() {
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = "let x = __monocurl__native__ mk_dot([0, 0, 0])\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/native.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/native.mcl"), src);

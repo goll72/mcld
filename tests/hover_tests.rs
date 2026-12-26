@@ -4,7 +4,7 @@ use async_lsp::lsp_types::Url;
 use mcld::document::Document;
 use mcld::hover;
 use mcld::positions::byte_offset_to_position;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn doc_for(src: &str) -> Document {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
@@ -16,7 +16,7 @@ fn doc_for(src: &str) -> Document {
 fn hover_local_definition() {
     let src = "let x = 1\nprint x\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("print x").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -33,7 +33,7 @@ fn hover_operator_call() {
     // Hover on the operator name in an operator call
     let src = "import std.mesh\nlet c = center { x: 1, y: 2 }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Hover on "center"
     let byte = src.find("center").unwrap();
@@ -52,7 +52,7 @@ fn hover_operator_call_braces_show_help() {
     // The call hover includes the operator name and the braces.
     let src = "import std.mesh\nlet c = center { x: 1, y: 2 }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     for needle in ["{", "}"] {
         let byte = src.find(needle).unwrap();
@@ -73,7 +73,7 @@ fn hover_operator_call_argument_highlight() {
     // starting after the implicit target parameter.
     let src = "import std.mesh\nlet c = center { x: 1, y: 2 }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let first = src.find("x: 1").unwrap();
     let second = src.find("y: 2").unwrap();
@@ -102,7 +102,7 @@ fn hover_operator_call_argument_highlight() {
 fn hover_incomplete_operator_call_argument_highlight() {
     // Typing an operator call without its trailing target at top level still
     // parses as an operator call with a missing target.
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     for src in [
         "import std.mesh\nlet c = center { x: 1, y: 2 }\n",
         "import std.mesh\nlet c = center { x: 1, y: 2 }",
@@ -138,7 +138,7 @@ fn hover_operator_call_target_no_call_fallback() {
     // operator call's documentation.
     let src = "import std.mesh\nlet c = center { x: 1 } 5\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.rfind('5').unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -153,7 +153,7 @@ fn hover_operator_call_target_no_call_fallback() {
 fn hover_slide_header_including_anonymous() {
     let src = "import std.mesh\nslide \"First\"\n  let a = 1\nslide\n  let b = 2\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
 
     let hover_text = |needle: &str| -> (String, async_lsp::lsp_types::Range) {
@@ -195,7 +195,7 @@ fn hover_slide_header_including_anonymous() {
 fn hover_directional_literals_show_vector_value() {
     let src = "let a = 1r\nlet b = 2.5l\nlet c = 3u\nlet d = 4d\nlet e = 5f\nlet f = 6b\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     for (needle, value) in [
         ("1r", "[1, 0, 0]"),
@@ -227,7 +227,7 @@ fn hover_directional_literals_show_vector_value() {
 fn hover_degree_literal_shows_radian_float() {
     let src = "let angle = 90dg\nlet other = 45dg\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     for (needle, expected) in [
         ("90dg", std::f64::consts::FRAC_PI_2),
@@ -256,7 +256,7 @@ fn hover_regular_call() {
     // Hover on a regular function call
     let src = "import std.math\nlet x = sqrt(4)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("sqrt").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -273,7 +273,7 @@ fn hover_regular_call_argument_highlight() {
     // Hover should highlight the current argument in regular calls
     let src = "import std.math\nlet x = max(1, 2)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Hover inside the second argument
     let byte = src.find("2").unwrap();
@@ -292,7 +292,7 @@ fn hover_inside_block_expression() {
     // Hover on a mesh constructor inside a block expression
     let src = "import std.mesh\nlet c = block { . center { x: 1, y: 2 } }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("center").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -310,7 +310,7 @@ fn hover_inside_nested_block() {
     // Hover on a call inside a nested block
     let src = "import std.math\nlet x = block { let y = 1; block { sqrt(y) } }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("sqrt").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -326,7 +326,7 @@ fn hover_inside_nested_block() {
 fn hover_inside_anim_block() {
     let src = "import std.anim\nanim { let x = 1 }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Hover on "let" inside the anim block
     let byte = src.find("let").unwrap();
@@ -346,7 +346,7 @@ fn hover_inside_anim_block() {
 fn hover_lambda_binding_is_a_function() {
     let src = "let f = |a| {\n  return a\n}\nprint f(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Hover on the use of `f` …
     let byte = src.find("f(1)").unwrap();
@@ -374,7 +374,7 @@ fn hover_lambda_binding_is_a_function() {
 fn hover_inferred_curried_lambda_is_a_function() {
     let src = "let f = |x, y| |z| x - y / z\nlet g = f(1, 2)\nprint g(3)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let text = doc.text();
     for needle in ["let g", "print g"] {
         let byte = text.find(needle).unwrap() + needle.len() - 1;
@@ -394,7 +394,7 @@ fn hover_inferred_curried_lambda_is_a_function() {
 fn hover_non_lambda_call_result_stays_a_binding() {
     let src = "let f = |x| x + 1\nlet g = f(1)\nprint g\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = doc.text().find("print g").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
     let h = hover::hover(&stdlib, &doc, pos).expect("hover expected");
@@ -410,7 +410,7 @@ fn hover_non_lambda_call_result_stays_a_binding() {
 fn hover_plain_let_stays_a_binding() {
     let src = "let x = 1\nprint x\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("print x").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -436,7 +436,7 @@ fn hover_user_lambda_and_operator_include_doc_comments() {
         "print nudge{1} 2\n",
     );
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
 
     let byte = src.find("dbl(3)").unwrap();
     let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
@@ -475,7 +475,7 @@ fn hover_imported_user_module_symbol_includes_signature_and_docs() {
     std::fs::write(&main, main_src).unwrap();
     let url = Url::from_file_path(&main).unwrap();
     let doc = Document::new(url, main, main_src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = main_src.find("add(1, 2)").unwrap();
     let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
     let text = match h.contents {
@@ -499,7 +499,7 @@ fn hover_nested_user_lambda_includes_doc_comments() {
         "}\n",
     );
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = src.find("nested(1)").unwrap();
     let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
     let text = match h.contents {
@@ -521,7 +521,7 @@ fn hover_parenthesized_user_lambda_and_operator_keep_metadata() {
         "print op{1} 2\n",
     );
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
 
     let byte = src.find("f(1)").unwrap();
     let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
@@ -560,7 +560,7 @@ fn hover_imported_destructured_export_has_docs() {
     std::fs::write(&main, main_src).unwrap();
     let url = Url::from_file_path(&main).unwrap();
     let doc = Document::new(url, main, main_src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = main_src.find("print a").unwrap() + "print ".len();
     let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
     let text = match h.contents {
@@ -588,7 +588,7 @@ fn hover_user_module_includes_export_count() {
     let main_src = "import utils\n";
     std::fs::write(&main, main_src).unwrap();
     let doc = Document::new(Url::from_file_path(&main).unwrap(), main, main_src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = main_src.find("utils").unwrap();
     let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
     let text = match h.contents {
@@ -603,7 +603,7 @@ fn hover_user_module_includes_export_count() {
 fn hover_write_example_uses_standard_monocurl_fence() {
     let src = "import std.anim\nslide \"probe\"\n    play Write(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = src.find("Write").unwrap();
     let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
     let text = match h.contents {
@@ -624,7 +624,7 @@ fn hover_write_example_uses_standard_monocurl_fence() {
 fn hover_context_sensitive_example_keeps_fallback_fence() {
     let src = "import std.anim\nslide \"probe\"\n    play Wait(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = src.find("Wait").unwrap();
     let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte)).expect("hover");
     let text = match h.contents {
@@ -643,7 +643,7 @@ fn hover_suppress_argument_explains_builtin_lint() {
     for opener in ["#[", "##[", "#!["] {
         let src = format!("{opener}suppress(\"mcld/unused\")]\nlet x = 1\n");
         let doc = doc_for(&src);
-        let stdlib = StdlibIndex::build();
+        let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
         let byte = src.find("mcld/unused").unwrap() + 2;
         let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte))
             .expect("suppress lint hover");
@@ -661,7 +661,7 @@ fn hover_suppress_argument_explains_builtin_lint() {
 fn hover_suppress_argument_uses_the_hovered_lint_code() {
     let src = "#[suppress(\"mcld/unused\", \"mcld/expression-unused\")]\nlet x = 1\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = src.find("mcld/expression-unused").unwrap() + 2;
     let h = hover::hover(&stdlib, &doc, byte_offset_to_position(&doc.rope, byte))
         .expect("second suppress lint hover");
@@ -690,7 +690,7 @@ fn hover_directive_itself_explains_the_directive() {
         ),
     ] {
         let doc = doc_for(src);
-        let stdlib = StdlibIndex::build();
+        let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
         let byte = if hovered == "#" {
             0
         } else {

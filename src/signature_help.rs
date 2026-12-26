@@ -11,7 +11,7 @@ use crate::analysis;
 use crate::ast::{Expression, IdentifierExpr};
 use crate::cursor;
 use crate::document::Document;
-use crate::stdlib::{StdlibIndex, Symbol};
+use crate::stdlib::{AsyncStdlibIndex, Symbol};
 use async_lsp::lsp_types::{
     Documentation, ParameterInformation, ParameterLabel, Position, SignatureHelp,
     SignatureInformation,
@@ -19,7 +19,7 @@ use async_lsp::lsp_types::{
 
 /// Provide signature help at the given position.
 pub fn signature_help(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
 ) -> Option<SignatureHelp> {
@@ -51,7 +51,7 @@ pub fn signature_help(
 fn resolve_callee_symbol(
     callee: &Expression,
     analysis: &analysis::Analysis,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
 ) -> Option<Symbol> {
     match callee {
         Expression::Identifier(id) => {

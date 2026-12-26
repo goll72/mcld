@@ -15,7 +15,7 @@ use async_lsp::lsp_types::{Position, Range, TextEdit, Url, WorkspaceEdit};
 use crate::analysis::{Analysis, Use};
 use crate::document::Document;
 use crate::goto;
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 use crate::workspace::WorkspaceIndex;
 
 /// Monocurl reserved keywords (mirrors `crates/lexer/src/lexer.rs`).
@@ -144,12 +144,16 @@ fn resolve_after_rename(
 }
 
 /// `prepareRename`: the token range under the cursor, when renameable.
-pub fn prepare_rename(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option<Range> {
+pub fn prepare_rename(
+    stdlib: &AsyncStdlibIndex,
+    doc: &Document,
+    position: Position,
+) -> Option<Range> {
     prepare_rename_in_workspace(stdlib, doc, position, None, &[])
 }
 
 pub fn prepare_rename_in_workspace(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
     workspace: Option<&WorkspaceIndex>,
@@ -169,7 +173,7 @@ pub fn prepare_rename_in_workspace(
 /// `rename`: a `WorkspaceEdit` replacing every occurrence of the binding
 /// with `new_name` (single-file convenience wrapper).
 pub fn rename(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
     new_name: &str,
@@ -180,7 +184,7 @@ pub fn rename(
 /// Workspace-aware `rename`: produces edits across the defining module and
 /// every importing file in `open_docs` / `workspace`.
 pub fn rename_in_workspace(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
     new_name: &str,
@@ -193,7 +197,7 @@ pub fn rename_in_workspace(
 /// Result-returning variant used by the LSP server so semantic rename
 /// failures can be reported to the client instead of silently returning null.
 pub fn rename_in_workspace_result(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
     new_name: &str,
@@ -245,7 +249,7 @@ pub fn rename_in_workspace_result(
 /// importers need to ensure that edited imported uses do not become captures
 /// of a local binding with the proposed name.
 fn validate_rename_target(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     request_doc: &Document,
     target: &goto::RenameTarget,
     new_name: &str,
@@ -261,7 +265,7 @@ fn validate_rename_target(
 }
 
 fn validate_defining_document(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     request_doc: &Document,
     target: &goto::RenameTarget,
     new_name: &str,
@@ -296,7 +300,7 @@ fn validate_defining_document(
 }
 
 fn validate_document_definition(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     target: &goto::RenameTarget,
     new_name: &str,
@@ -315,7 +319,7 @@ fn validate_document_definition(
 }
 
 fn validate_imported_documents(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     request_doc: &Document,
     target: &goto::RenameTarget,
     new_name: &str,
@@ -364,7 +368,7 @@ fn validate_imported_documents(
 }
 
 fn validate_imported_document(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     target: &goto::RenameTarget,
     new_name: &str,
@@ -463,7 +467,7 @@ fn strip_sigil_range(
 }
 
 /// Occurrence ranges of the binding under `position` (for tests).
-pub fn rename_ranges(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Vec<Range> {
+pub fn rename_ranges(stdlib: &AsyncStdlibIndex, doc: &Document, position: Position) -> Vec<Range> {
     goto::occurrences(stdlib, doc, position)
         .map(|o| {
             o.spans

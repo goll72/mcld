@@ -2,7 +2,7 @@
 
 use async_lsp::lsp_types::Url;
 use mcld::document::Document;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 use mcld::workspace_symbols;
 use std::path::PathBuf;
 
@@ -23,7 +23,7 @@ fn workspace_symbols_search() {
     let src2 = "import std.mesh\nmesh box = shift { 1r } Circle(0.5)\n";
     let doc1 = doc_for_with_url(src1, "file:///tmp/file1.mcl");
     let doc2 = doc_for_with_url(src2, "file:///tmp/file2.mcl");
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let docs = vec![(doc1.url.clone(), doc1), (doc2.url.clone(), doc2)];
     let symbols = workspace_symbols::build_workspace_symbols(
         "ball",
@@ -42,7 +42,7 @@ fn workspace_symbols_search() {
 fn workspace_symbols_stdlib() {
     let src = "import std.mesh\nlet x = 1\n";
     let doc = doc_for_with_url(src, "file:///tmp/file.mcl");
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let docs = vec![(doc.url.clone(), doc)];
     let symbols = workspace_symbols::build_workspace_symbols(
         "PI",
@@ -60,7 +60,7 @@ fn workspace_symbols_stdlib() {
 fn workspace_symbols_stdlib_locations_are_real() {
     let src = "import std.math\nlet x = 1\n";
     let doc = doc_for_with_url(src, "file:///tmp/file.mcl");
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let docs = vec![(doc.url.clone(), doc)];
     let symbols = workspace_symbols::build_workspace_symbols(
         "PI",
@@ -92,7 +92,7 @@ fn workspace_symbols_stdlib_locations_are_real() {
 fn workspace_symbols_deterministic_order() {
     let src = "import std.math\nlet x = 1\n";
     let doc = doc_for_with_url(src, "file:///tmp/file.mcl");
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let docs = vec![(doc.url.clone(), doc)];
     let first = workspace_symbols::build_workspace_symbols(
         "",

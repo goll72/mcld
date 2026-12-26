@@ -21,11 +21,11 @@ use crate::ast::{unparen, CallArg, Expression, IdentifierRef, WalkEvent};
 use crate::document::Document;
 use crate::imports::ImportInfo;
 use crate::scope_lints::{bind_args, resolve_call_params};
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 
 /// Compute inlay hints for `doc` within `range` (inclusive of start, exclusive
 /// of end line/character when outside bounds).
-pub fn inlay_hints(stdlib: &StdlibIndex, doc: &Document, range: Range) -> Vec<InlayHint> {
+pub fn inlay_hints(stdlib: &AsyncStdlibIndex, doc: &Document, range: Range) -> Vec<InlayHint> {
     let imports = doc.imports(stdlib);
     let analysis = doc.analysis_with_modules(stdlib, &imports);
     inlay_hints_with_context(doc, &analysis, stdlib, &imports, range)
@@ -34,7 +34,7 @@ pub fn inlay_hints(stdlib: &StdlibIndex, doc: &Document, range: Range) -> Vec<In
 pub fn inlay_hints_with_context(
     doc: &Document,
     analysis: &Analysis,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     imports: &[ImportInfo],
     range: Range,
 ) -> Vec<InlayHint> {
@@ -80,7 +80,7 @@ fn collect_call_hints(
     args: &[CallArg],
     is_operator_call: bool,
     analysis: &Analysis,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     imports: &[ImportInfo],
     range: Range,
     out: &mut Vec<InlayHint>,

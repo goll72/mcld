@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use crate::ast::*;
 use crate::document::Document;
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
@@ -65,11 +65,15 @@ pub struct Context<'a> {
     pub cursor_byte: usize,
 }
 
-pub fn compute(doc: &Document, stdlib: &StdlibIndex) -> Vec<Action> {
+pub fn compute(doc: &Document, stdlib: &AsyncStdlibIndex) -> Vec<Action> {
     compute_with(doc, stdlib, None)
 }
 
-pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>) -> Vec<Action> {
+pub fn compute_with(
+    doc: &Document,
+    stdlib: &AsyncStdlibIndex,
+    ctx: Option<&Context>,
+) -> Vec<Action> {
     compute_with_roots(doc, stdlib, ctx, &[])
 }
 
@@ -78,7 +82,7 @@ pub fn compute_with(doc: &Document, stdlib: &StdlibIndex, ctx: Option<&Context>)
 /// directory is scanned as a fallback.
 pub fn compute_with_roots(
     doc: &Document,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     ctx: Option<&Context>,
     workspace_paths: &[std::path::PathBuf],
 ) -> Vec<Action> {
@@ -90,7 +94,7 @@ pub fn compute_with_roots(
 /// renames and can produce cross-file edits.
 pub fn compute_with_roots_and_workspace(
     doc: &Document,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     ctx: Option<&Context>,
     workspace_paths: &[std::path::PathBuf],
     workspace: Option<&crate::workspace::WorkspaceIndex>,

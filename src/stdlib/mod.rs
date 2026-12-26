@@ -4,13 +4,16 @@
 use crate::ast::Span;
 use crate::ast::{AstItem, Expression, IdentifierRef, Lambda, Pattern, Statement};
 use crate::stdlib::docs::extract;
+use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::ops::Range as StdRange;
+use std::sync::Arc;
 
 pub mod docs;
 
 pub use docs::Docs;
 
+/// A resolved stdlib symbol.
 /// A resolved stdlib symbol.
 #[derive(Debug, Clone)]
 pub struct Symbol {
@@ -45,6 +48,7 @@ pub struct Param {
     pub is_ref: bool,
 }
 
+#[derive(Debug, Clone)]
 pub struct ModuleIndex {
     pub name: &'static str,
     pub source: &'static str,
@@ -55,7 +59,7 @@ pub struct ModuleIndex {
 
 /// The embedded stdlib index, built once at startup.
 pub struct StdlibIndex {
-    pub modules: HashMap<&'static str, ModuleIndex>,
+    pub modules: HashMap<&'static str, Arc<ModuleIndex>>,
     /// Name index over a deterministic module order: maps a symbol
     /// name to `(module, index)` pairs in module-then-declaration order, so
     /// lookups never depend on `HashMap` iteration order.
@@ -111,13 +115,13 @@ impl StdlibIndex {
                 .unwrap_or_default();
             modules.insert(
                 name,
-                ModuleIndex {
+                Arc::new(ModuleIndex {
                     name,
                     source,
                     path,
                     symbols,
                     docs,
-                },
+                }),
             );
         }
 
@@ -137,36 +141,41 @@ impl StdlibIndex {
     }
 
     /// Symbols of module `std.x`.
-    pub fn module_symbols(&self, module: &str) -> Option<&ModuleIndex> {
-        self.modules.get(module)
+    pub fn module_symbols(&self, module: &str) -> Option<Arc<ModuleIndex>> {
+        self.modules.get(module).cloned()
     }
 
     /// All modules in deterministic (name-sorted) order.
-    pub fn modules_sorted(&self) -> Vec<&ModuleIndex> {
-        let mut v: Vec<&ModuleIndex> = self.modules.values().collect();
+    pub fn modules_sorted(&self) -> Vec<Arc<ModuleIndex>> {
+        let mut v: Vec<Arc<ModuleIndex>> = self.modules.values().cloned().collect();
         v.sort_by_key(|m| m.name);
         v
     }
 
     /// All symbols across all modules.
-    pub fn all_symbols(&self) -> impl Iterator<Item = &Symbol> {
-        self.modules.values().flat_map(|m| m.symbols.iter())
+    pub fn all_symbols(&self) -> Vec<Symbol> {
+        self.modules
+            .values()
+            .flat_map(|m| m.symbols.iter())
+            .cloned()
+            .collect()
     }
 
     /// Deterministic lookup of a stdlib symbol by name: the first
     /// declaration in module-then-declaration order. Names are unique
     /// across the current stdlib, so this equals `all_symbols().find(...)`
     /// today without depending on `HashMap` order.
-    pub fn lookup(&self, name: &str) -> Option<&Symbol> {
+    pub fn lookup(&self, name: &str) -> Option<Symbol> {
         let (module, idx) = self.by_name.get(name)?.first()?;
-        self.modules.get(module)?.symbols.get(*idx)
+        self.modules.get(module)?.symbols.get(*idx).cloned()
     }
 
     /// Lookup restricted to one module.
-    pub fn lookup_in(&self, name: &str, module: &str) -> Option<&Symbol> {
+    pub fn lookup_in(&self, name: &str, module: &str) -> Option<Symbol> {
         self.modules
             .get(module)
             .and_then(|mi| mi.symbols.iter().find(|s| s.name == name))
+            .cloned()
     }
 
     /// The module that exports the symbol with the given name, if any.
@@ -194,6 +203,167 @@ impl StdlibIndex {
             encoding,
         );
         Some(async_lsp::lsp_types::Location { uri, range })
+    }
+}
+
+/// Async wrapper around `StdlibIndex` that builds in the background.
+///
+/// The server starts accepting connections immediately while the stdlib
+/// index is parsed on a background threadpool. Until parsing completes,
+/// all lookups return `None` / empty / false, so request handlers degrade
+/// gracefully (plain variable classification, no stdlib hover/goto targets).
+pub struct AsyncStdlibIndex {
+    inner: Arc<ArcSwap<Option<Arc<StdlibIndex>>>>,
+}
+
+impl AsyncStdlibIndex {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(ArcSwap::new(Arc::new(None))),
+        }
+    }
+
+    /// Start building the stdlib index in the background. Returns immediately.
+    pub fn build_async(&self) {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let stdlib = Arc::new(StdlibIndex::build());
+            inner.store(Arc::new(Some(stdlib)));
+        });
+    }
+
+    /// Synchronously set the stdlib index (used by the CLI check command).
+    pub fn set_sync(&self, stdlib: StdlibIndex) {
+        self.inner.store(Arc::new(Some(Arc::new(stdlib))));
+    }
+
+    /// Create an `AsyncStdlibIndex` that is immediately ready with the given
+    /// index. Useful for tests and the CLI check command.
+    pub fn from_sync(stdlib: StdlibIndex) -> Self {
+        let s = Self::new();
+        s.set_sync(stdlib);
+        s
+    }
+
+    /// True once the background build has completed.
+    pub fn is_ready(&self) -> bool {
+        matches!(&**self.inner.load(), Some(_))
+    }
+
+    /// Symbols of module `std.x`. Returns `None` until the index is ready.
+    pub fn module_symbols(&self, module: &str) -> Option<Arc<ModuleIndex>> {
+        match &**self.inner.load() {
+            Some(arc) => arc.modules.get(module).cloned(),
+            None => None,
+        }
+    }
+
+    /// All modules in deterministic (name-sorted) order. Empty until ready.
+    pub fn modules_sorted(&self) -> Vec<Arc<ModuleIndex>> {
+        match &**self.inner.load() {
+            Some(arc) => {
+                let mut v: Vec<Arc<ModuleIndex>> = arc.modules.values().cloned().collect();
+                v.sort_by_key(|m| m.name);
+                v
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// All symbols across all modules. Empty until ready.
+    pub fn all_symbols(&self) -> Vec<Symbol> {
+        match &**self.inner.load() {
+            Some(arc) => arc
+                .modules
+                .values()
+                .flat_map(|m| m.symbols.iter())
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Deterministic lookup of a stdlib symbol by name. Returns `None` until ready.
+    pub fn lookup(&self, name: &str) -> Option<Symbol> {
+        match &**self.inner.load() {
+            Some(arc) => {
+                let idx = arc.by_name.get(name)?.first()?;
+                arc.modules.get(idx.0)?.symbols.get(idx.1).cloned()
+            }
+            None => None,
+        }
+    }
+
+    /// Lookup restricted to one module. Returns `None` until ready.
+    pub fn lookup_in(&self, name: &str, module: &str) -> Option<Symbol> {
+        match &**self.inner.load() {
+            Some(arc) => arc
+                .modules
+                .get(module)
+                .and_then(|mi| mi.symbols.iter().find(|s| s.name == name))
+                .cloned(),
+            None => None,
+        }
+    }
+
+    /// The module that exports the symbol with the given name, if any.
+    /// Returns `None` until ready.
+    pub fn symbol_module(&self, name: &str) -> Option<&'static str> {
+        self.lookup(name).map(|s| s.module)
+    }
+
+    /// Location of `sym`'s declaration in its module file. Returns `None` until ready.
+    pub fn symbol_location(&self, sym: &Symbol) -> Option<async_lsp::lsp_types::Location> {
+        self.symbol_location_with_encoding(sym, crate::positions::PositionEncoding::Utf16)
+    }
+
+    pub fn symbol_location_with_encoding(
+        &self,
+        sym: &Symbol,
+        encoding: crate::positions::PositionEncoding,
+    ) -> Option<async_lsp::lsp_types::Location> {
+        match &**self.inner.load() {
+            Some(arc) => {
+                let mi = arc.modules.get(sym.module)?;
+                let uri = async_lsp::lsp_types::Url::from_file_path(&mi.path).ok()?;
+                let range = crate::positions::byte_range_to_lsp_text_with_encoding(
+                    mi.source,
+                    sym.span_in_module.clone(),
+                    encoding,
+                );
+                Some(async_lsp::lsp_types::Location { uri, range })
+            }
+            None => None,
+        }
+    }
+
+    /// True if `name` is a stdlib module name. False until ready.
+    pub fn contains_module(&self, name: &str) -> bool {
+        matches!(&**self.inner.load(), Some(s) if s.modules.contains_key(name))
+    }
+
+    /// True if `path` is the path of a stdlib module file. False until ready.
+    pub fn is_stdlib_document_path(&self, path: &std::path::Path) -> bool {
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        match &**self.inner.load() {
+            Some(s) => s.modules.values().any(|m| {
+                !m.path.is_empty()
+                    && std::fs::canonicalize(std::path::Path::new(&m.path))
+                        .map(|p| p == canon)
+                        .unwrap_or(false)
+            }),
+            None => false,
+        }
+    }
+}
+
+impl Clone for AsyncStdlibIndex {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
     }
 }
 
@@ -716,10 +886,11 @@ mod tests {
     #[test]
     fn important_flags_parsed() {
         let index = StdlibIndex::build();
-        let important: Vec<&str> = index
+        let important: Vec<String> = index
             .all_symbols()
+            .into_iter()
             .filter(|s| s.important)
-            .map(|s| s.name.as_str())
+            .map(|s| s.name)
             .collect();
         assert!(
             !important.is_empty(),

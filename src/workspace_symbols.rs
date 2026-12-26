@@ -9,7 +9,7 @@
 
 use crate::document::Document;
 use crate::positions::{byte_offset_to_position_with_encoding, PositionEncoding};
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 use async_lsp::lsp_types::{Location, Range, SymbolInformation, SymbolKind, Url};
 
 /// Convert a byte span to an LSP Location.
@@ -39,7 +39,7 @@ fn span_to_location(
 pub fn build_workspace_symbols(
     query: &str,
     docs: &[(&Url, &Document)],
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     workspace: &crate::workspace::WorkspaceIndex,
 ) -> Vec<SymbolInformation> {
     build_workspace_symbols_with_encoding(query, docs, stdlib, workspace, PositionEncoding::Utf16)
@@ -49,7 +49,7 @@ pub fn build_workspace_symbols(
 pub fn build_workspace_symbols_with_encoding(
     query: &str,
     docs: &[(&Url, &Document)],
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     workspace: &crate::workspace::WorkspaceIndex,
     encoding: PositionEncoding,
 ) -> Vec<SymbolInformation> {
@@ -96,7 +96,7 @@ pub fn build_workspace_symbols_with_encoding(
     // Search stdlib symbols
     for sym in stdlib.all_symbols() {
         if sym.name.to_lowercase().contains(&query_lower) {
-            let location = stdlib_location(sym, stdlib, encoding);
+            let location = stdlib_location(&sym, stdlib, encoding);
             if let Some(loc) = location {
                 symbols.push(SymbolInformation {
                     name: sym.name.clone(),
@@ -395,7 +395,7 @@ fn symkind_to_lsp(kind: &crate::stdlib::SymKind) -> SymbolKind {
 
 fn stdlib_location(
     sym: &crate::stdlib::Symbol,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     encoding: PositionEncoding,
 ) -> Option<async_lsp::lsp_types::Location> {
     // Shared helper: the module file path plus the symbol's real

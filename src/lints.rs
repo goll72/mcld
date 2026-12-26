@@ -11,9 +11,13 @@ use crate::ast::{Ast, AstItem, Expression};
 use crate::document::Document;
 use crate::parse;
 use crate::state::SharedDoc;
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 
-pub fn compute(doc: &Document, stdlib: &StdlibIndex, root: &Option<PathBuf>) -> Vec<Diagnostic> {
+pub fn compute(
+    doc: &Document,
+    stdlib: &AsyncStdlibIndex,
+    root: &Option<PathBuf>,
+) -> Vec<Diagnostic> {
     // Direct/check callers only have a root path. Build a path-only index so
     // cross-module unused-export checks work without requiring an LSP session.
     let workspace = root.as_ref().map(|root| {
@@ -29,7 +33,7 @@ pub fn compute(doc: &Document, stdlib: &StdlibIndex, root: &Option<PathBuf>) -> 
 /// Open buffers take precedence over indexed files with the same path.
 pub fn compute_with_workspace(
     doc: &Document,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     _root: &Option<PathBuf>,
     workspace: Option<&crate::workspace::WorkspaceIndex>,
     open_docs: &[(Url, SharedDoc)],
@@ -250,11 +254,8 @@ pub fn compute_with_workspace(
     diagnostics
 }
 
-fn is_stdlib_document(doc: &Document, stdlib: &StdlibIndex) -> bool {
-    let path = canonical_path(&doc.path);
-    stdlib.modules.values().any(|module| {
-        !module.path.is_empty() && canonical_path(std::path::Path::new(&module.path)) == path
-    })
+fn is_stdlib_document(doc: &Document, stdlib: &AsyncStdlibIndex) -> bool {
+    stdlib.is_stdlib_document_path(&doc.path)
 }
 
 /// Physical-line width lint. Width is measured in Unicode scalar values, not
@@ -608,7 +609,7 @@ fn underscore_binding_uses(analysis: &analysis::Analysis, doc: &Document) -> Vec
 fn unused_binding(
     analysis: &analysis::Analysis,
     doc: &Document,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     root: &Option<PathBuf>,
     workspace: Option<&crate::workspace::WorkspaceIndex>,
     open_docs: &[(Url, SharedDoc)],
@@ -657,7 +658,7 @@ fn unused_binding(
 /// considered, with open buffers winning over their on-disk counterparts.
 fn collect_external_uses(
     current: &Document,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     root: &Option<PathBuf>,
     workspace: Option<&crate::workspace::WorkspaceIndex>,
     open_docs: &[(Url, SharedDoc)],
@@ -732,7 +733,7 @@ fn collect_external_uses_from_file(
     path: &Path,
     ast: &Ast,
     current_path: &Path,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     roots: &[PathBuf],
     wanted_names: &HashSet<String>,
     out: &mut HashSet<String>,
@@ -764,7 +765,7 @@ fn canonical_path(path: &Path) -> PathBuf {
 
 fn unresolved_import(
     doc: &Document,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     _root: &Option<std::path::PathBuf>,
 ) -> Vec<Diagnostic> {
     // user modules resolve relative to the importing file (then the

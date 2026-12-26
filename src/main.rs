@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_logging();
     match cli.command {
         Some(Command::Check { file }) => {
-            let stdlib = StdlibIndex::build();
+            let stdlib = mcld::stdlib::AsyncStdlibIndex::from_sync(StdlibIndex::build());
             if let Err(msg) = mcld::check::run_check(&file, &stdlib) {
                 eprintln!("{msg}");
                 std::process::exit(1);
@@ -148,14 +148,11 @@ fn init_logging() {
 }
 
 async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
-    let stdlib = StdlibIndex::build();
-    tracing::info!(
-        stdlib_modules = stdlib.modules.len(),
-        stdlib_symbols = stdlib.all_symbols().count(),
-        "mcld server starting"
-    );
+    let stdlib = mcld::stdlib::AsyncStdlibIndex::new();
+    stdlib.build_async();
+    tracing::info!("mcld server starting (stdlib index building in background)");
     let (mainloop, _client) = MainLoop::new_server(move |client| {
-        let backend = Backend::new(stdlib, client);
+        let backend = Backend::new(stdlib.clone(), client);
         let router = async_lsp::router::Router::from_language_server(backend);
         ServiceBuilder::new()
             .layer(TracingLayer::default())

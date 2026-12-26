@@ -1,7 +1,7 @@
 use mcld::analysis::analyze;
 use mcld::ast_build;
 use mcld::parse::MonocurlParser;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn parse(src: &str) -> mcld::ast::Ast {
     let mut parser = MonocurlParser::new().unwrap();
@@ -16,7 +16,7 @@ let x = 1
 let x = x
 "#;
     let ast = parse(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = analyze(&ast, &stdlib, &[]);
 
     let defs = analysis.definitions();
@@ -41,7 +41,7 @@ var x = 1
 var x = x
 "#;
     let ast = parse(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = analyze(&ast, &stdlib, &[]);
 
     let x_defs: Vec<_> = analysis

@@ -6,7 +6,7 @@ use mcld::ast::{AstItem, Statement};
 use mcld::document::Document;
 use mcld::parse::MonocurlParser;
 use mcld::positions::byte_offset_to_position;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn parse(src: &str) -> mcld::ast::Ast {
     let mut parser = MonocurlParser::new().unwrap();
@@ -125,7 +125,7 @@ fn completion_inside_play_offers_locals() {
     // value must offer it (this failed while `play` was dropped).
     let src = "slide \"foo\"\n\tlet t = Circle(2)\n\tplay Wait(t, tn)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = doc.text().find("tn").unwrap() + 1;
     let pos = byte_offset_to_position(&doc.rope, byte);
     let items = mcld::complete::CompletionContext::new(&mcld::state::State::new(stdlib), &doc, pos)
@@ -141,7 +141,7 @@ fn completion_inside_play_offers_locals() {
 fn hover_inside_play_resolves_the_local() {
     let src = "slide \"foo\"\n\tlet t = Circle(2)\n\tplay Wait(t)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = doc.text().find("Wait(").unwrap() + "Wait(".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
     let hover = mcld::hover::hover(&stdlib, &doc, pos).expect("hover inside play");
@@ -156,7 +156,7 @@ fn hover_inside_play_resolves_the_local() {
 fn goto_inside_play_resolves_the_local() {
     let src = "slide \"foo\"\n\tlet t = Circle(2)\n\tplay Wait(t)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = doc.text().find("Wait(").unwrap() + "Wait(".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
     let loc = mcld::goto::goto_definition(&stdlib, &doc, pos).expect("goto inside play");

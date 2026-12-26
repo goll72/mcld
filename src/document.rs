@@ -12,7 +12,9 @@
 use arc_swap::ArcSwap;
 use async_lsp::lsp_types::{Position, Range, Url};
 use ropey::Rope;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tree_sitter::{InputEdit, Tree};
@@ -21,7 +23,7 @@ use crate::analysis;
 use crate::ast_build;
 use crate::parse::MonocurlParser;
 use crate::positions::PositionEncoding;
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 
 pub struct Document {
     pub url: Url,
@@ -53,6 +55,10 @@ pub struct Document {
     /// Set by `replace_all` (full-sync change): the next `reparse` must do
     /// a full rebuild, not the no-op early return.
     full_rebuild: bool,
+    /// Hash of the source text of every top-level AST item. Used by
+    /// `analysis_with_modules` to skip re-analysis when the AST-relevant
+    /// content is unchanged across versions (e.g. comment-only edits).
+    ast_text_hash: u64,
     /// `map_cached_offset(s, &pending_edits)`, not a flat delta, because
     /// edits before/after/within an item affect it differently.
     cache_stats: ast_build::BuildStats,
@@ -85,8 +91,30 @@ struct ImportsEntry {
 #[derive(Debug)]
 struct AnalysisEntry {
     version: i32,
+    /// Hash of the document's top-level item source text at the time
+    /// the analysis was computed. If the document's `ast_text_hash`
+    /// matches this value, the cached analysis is still valid and can
+    /// be reused without re-walking the AST.
+    ast_text_hash: u64,
     imports: Vec<crate::imports::ImportInfo>,
     analysis: Arc<analysis::Analysis>,
+}
+
+/// Hash of the source text of every top-level AST item. Used by
+/// `analysis_with_modules` to skip re-analysis when the AST-relevant
+/// content is unchanged across versions (e.g. comment-only edits).
+fn compute_ast_text_hash(ast: &crate::ast::Ast, source: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for item in &ast.items {
+        let span = match item {
+            crate::ast::AstItem::Import(i) => i.span,
+            crate::ast::AstItem::Statement(s) => s.span(),
+            crate::ast::AstItem::Slide(s) => s.span,
+        };
+        (span.start, span.end).hash(&mut hasher);
+        source[span.start..span.end].hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl Document {
@@ -98,6 +126,7 @@ impl Document {
         let mut stats = ast_build::BuildStats::default();
         let ast = ast_build::build_with_cache(&tree, text, &mut ast_cache, &[], &mut stats);
         let comments = crate::parse::comments(&tree, text);
+        let ast_text_hash = compute_ast_text_hash(&ast, text);
         Self {
             url,
             path,
@@ -113,6 +142,7 @@ impl Document {
             pending_edits: Vec::new(),
             full_rebuild: false,
             cache_stats: stats,
+            ast_text_hash,
             analysis_cache: ArcSwap::from_pointee(Vec::new()),
             analysis_compute_lock: Mutex::new(()),
             imports_cache: Mutex::new(None),
@@ -166,14 +196,14 @@ impl Document {
     /// Scoped analysis for the current version, derived from the AST's
     /// own imports. Computed once per version and cached behind an
     /// ArcSwap for lock-free reads.
-    pub fn analysis(&self, stdlib: &StdlibIndex) -> Arc<analysis::Analysis> {
+    pub fn analysis(&self, stdlib: &AsyncStdlibIndex) -> Arc<analysis::Analysis> {
         let imports = self.imports(stdlib);
         self.analysis_with_modules(stdlib, &imports)
     }
 
     /// Local-only scoped analysis (no user imports resolved). Useful for
     /// features that intentionally need only local definitions and the stdlib.
-    pub fn local_analysis(&self, stdlib: &StdlibIndex) -> Arc<analysis::Analysis> {
+    pub fn local_analysis(&self, stdlib: &AsyncStdlibIndex) -> Arc<analysis::Analysis> {
         self.analysis_with_modules(stdlib, &[])
     }
 
@@ -181,7 +211,7 @@ impl Document {
     /// as an `Arc` slice so hits clone nothing. The filesystem
     /// fingerprint is computed once, outside the cache mutex; the lock
     /// is held only to compare and clone the `Arc`.
-    pub fn imports(&self, stdlib: &StdlibIndex) -> Arc<[crate::imports::ImportInfo]> {
+    pub fn imports(&self, stdlib: &AsyncStdlibIndex) -> Arc<[crate::imports::ImportInfo]> {
         let fingerprint = crate::imports::imports_fingerprint(&self.path, &self.ast, stdlib, &[]);
         if let Ok(cache) = self.imports_cache.lock() {
             if let Some(entry) = cache
@@ -211,7 +241,11 @@ impl Document {
         let cached = self.analysis_cache.load();
         cached
             .iter()
-            .find(|e| e.version == self.version && e.imports.as_slice() == imported)
+            .find(|e| {
+                e.version == self.version
+                    && e.imports.as_slice() == imported
+                    && e.ast_text_hash == self.ast_text_hash
+            })
             .map(|e| Arc::clone(&e.analysis))
     }
 
@@ -237,7 +271,7 @@ impl Document {
     /// callers serialize on a compute lock and reuse the first result.
     pub fn analysis_with_modules(
         &self,
-        stdlib: &StdlibIndex,
+        stdlib: &AsyncStdlibIndex,
         imported: &[crate::imports::ImportInfo],
     ) -> Arc<analysis::Analysis> {
         if let Some(a) = self.cached_analysis(imported) {
@@ -253,6 +287,7 @@ impl Document {
         let a = Arc::new(analysis::analyze(&self.ast, stdlib, imported));
         self.store_analysis(Arc::new(AnalysisEntry {
             version: self.version,
+            ast_text_hash: self.ast_text_hash,
             imports: imported.to_vec(),
             analysis: Arc::clone(&a),
         }));
@@ -268,6 +303,7 @@ impl Document {
     ) {
         self.store_analysis(Arc::new(AnalysisEntry {
             version: self.version,
+            ast_text_hash: self.ast_text_hash,
             imports: imported.to_vec(),
             analysis: a,
         }));
@@ -362,6 +398,7 @@ impl Document {
             self.comments = crate::parse::comments(&tree, &text);
             self.prev_tree = Some(std::mem::replace(&mut self.tree, tree));
             self.ast = ast;
+            self.ast_text_hash = compute_ast_text_hash(&self.ast, &text);
             self.ast_cache = cache;
             self.cache_stats = stats;
             self.version += 1;
@@ -388,6 +425,7 @@ impl Document {
         self.prev_tree = Some(old_tree);
         self.comments = crate::parse::comments(tree, &text);
         self.ast = ast;
+        self.ast_text_hash = compute_ast_text_hash(&self.ast, &text);
         self.cache_stats = stats;
         self.version += 1;
     }

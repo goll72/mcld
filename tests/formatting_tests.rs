@@ -4,7 +4,7 @@ use std::process::Command;
 use async_lsp::lsp_types::{DiagnosticSeverity, Url};
 use mcld::document::Document;
 use mcld::formatting::{diff_source, format, format_with_options, FormatOptions, SourceEdit};
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn assert_idempotent(source: &str) -> String {
     let once = format(source).expect("format source");
@@ -297,7 +297,11 @@ fn diagnostics(source: &str) -> Vec<async_lsp::lsp_types::Diagnostic> {
     let path = PathBuf::from("/tmp/mcld-formatting-lint.mcl");
     let url = Url::from_file_path(&path).unwrap();
     let doc = Document::new(url, path, source);
-    mcld::lints::compute(&doc, &StdlibIndex::build(), &None)
+    mcld::lints::compute(
+        &doc,
+        &AsyncStdlibIndex::from_sync(StdlibIndex::build()),
+        &None,
+    )
 }
 
 #[test]
@@ -305,7 +309,8 @@ fn multiline_parentheses_do_not_get_a_removal_quickfix() {
     let path = PathBuf::from("/tmp/mcld-multiline-parens.mcl");
     let url = Url::from_file_path(&path).unwrap();
     let doc = Document::new(url, path, "let x = (\n    1 + 2\n)\n");
-    let actions = mcld::code_actions::compute(&doc, &StdlibIndex::build());
+    let actions =
+        mcld::code_actions::compute(&doc, &AsyncStdlibIndex::from_sync(StdlibIndex::build()));
     assert!(!actions
         .iter()
         .any(|action| action.title == "remove redundant parentheses"));

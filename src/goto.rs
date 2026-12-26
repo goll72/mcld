@@ -11,7 +11,7 @@
 use crate::analysis;
 use crate::cursor::{self, HitKind};
 use crate::document::Document;
-use crate::stdlib::{StdlibIndex, Symbol};
+use crate::stdlib::{AsyncStdlibIndex, Symbol};
 use async_lsp::lsp_types::{Location, Position};
 
 /// A resolved goto target.
@@ -40,7 +40,7 @@ enum Target {
 }
 
 pub fn goto_definition(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
 ) -> Option<Location> {
@@ -77,14 +77,18 @@ pub fn goto_definition(
     }
 }
 
-pub fn goto_references(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Vec<Location> {
+pub fn goto_references(
+    stdlib: &AsyncStdlibIndex,
+    doc: &Document,
+    position: Position,
+) -> Vec<Location> {
     goto_references_in_workspace(stdlib, doc, position, None, &[])
 }
 
 /// Scope-correct references across `doc`, any other open buffers in `open_docs`,
 /// and (when provided) all indexed files in `workspace`.
 pub fn goto_references_in_workspace(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
     workspace: Option<&crate::workspace::WorkspaceIndex>,
@@ -240,7 +244,7 @@ fn collect_defining_module_occurrences(
     def_path: &std::path::Path,
     name: &str,
     fallback_span: crate::ast::Span,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
     encoding: crate::positions::PositionEncoding,
 ) -> Vec<(async_lsp::lsp_types::Url, async_lsp::lsp_types::Range)> {
@@ -336,7 +340,7 @@ fn file_imports_module(
 fn collect_importer_uses(
     def_path: &std::path::Path,
     name: &str,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     current_doc: &Document,
     workspace: Option<&crate::workspace::WorkspaceIndex>,
     open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
@@ -413,7 +417,7 @@ fn collect_stdlib_workspace_uses(
     module: &str,
     name: &str,
     is_operator: bool,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     current_doc: &Document,
     workspace: Option<&crate::workspace::WorkspaceIndex>,
     open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
@@ -545,7 +549,7 @@ pub struct RenameTarget {
 /// export. Returns `None` for non-renameable targets (stdlib, builtins,
 /// slides, attributes, module paths).
 pub fn rename_target_in_workspace(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
     workspace: Option<&crate::workspace::WorkspaceIndex>,
@@ -652,7 +656,7 @@ fn module_file_location(path: &std::path::Path) -> Option<Location> {
     })
 }
 
-fn target_at(stdlib: &StdlibIndex, doc: &Document, byte: usize) -> Option<Target> {
+fn target_at(stdlib: &AsyncStdlibIndex, doc: &Document, byte: usize) -> Option<Target> {
     let analysis = doc.analysis(stdlib);
     let hit = cursor::resolve(&doc.ast, byte)?;
     match hit.kind {
@@ -670,9 +674,9 @@ fn target_at(stdlib: &StdlibIndex, doc: &Document, byte: usize) -> Option<Target
             // Strict stdlib resolution: only modules imported in the file.
             if let Some(sym) = imported_stdlib_symbol(&analysis, stdlib, &hit.name) {
                 return Some(if hit.kind == HitKind::OperatorName {
-                    Target::Operator { sym: sym.clone() }
+                    Target::Operator { sym }
                 } else {
-                    Target::Stdlib { sym: sym.clone() }
+                    Target::Stdlib { sym }
                 });
             }
             // Imported user module exporting this name.
@@ -729,12 +733,12 @@ fn target_at(stdlib: &StdlibIndex, doc: &Document, byte: usize) -> Option<Target
 }
 
 /// Deterministic stdlib lookup restricted to the document's imports.
-fn imported_stdlib_symbol<'a>(
+fn imported_stdlib_symbol(
     analysis: &analysis::Analysis,
-    stdlib: &'a StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     name: &str,
-) -> Option<&'a Symbol> {
-    let sym = stdlib.lookup(name)?;
+) -> Option<Symbol> {
+    let sym = stdlib.lookup(name)?.clone();
     if analysis.imported_modules().iter().any(|m| *m == sym.module) {
         Some(sym)
     } else {
@@ -765,7 +769,7 @@ pub struct Occurrences {
 
 /// Occurrences of the binding under `position` in the current document.
 pub fn occurrences(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
 ) -> Option<Occurrences> {

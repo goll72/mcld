@@ -4,7 +4,7 @@ use async_lsp::lsp_types::Url;
 use mcld::document::Document;
 use mcld::goto;
 use mcld::positions::byte_offset_to_position;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn doc_for(src: &str) -> Document {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
@@ -16,7 +16,7 @@ fn doc_for(src: &str) -> Document {
 fn goto_definition_local() {
     let src = "let x = 1\nprint x\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("print x").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -31,7 +31,7 @@ fn goto_definition_local() {
 fn goto_definition_stdlib() {
     let src = "import std.math\nlet y = PI\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("PI").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -43,7 +43,7 @@ fn goto_definition_stdlib() {
 fn goto_references_stdlib() {
     let src = "import std.math\nlet y = PI\nlet z = PI\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("PI").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -60,7 +60,7 @@ fn goto_definition_mesh_leader() {
     // Need explicit target for the operator call
     let src = "import std.mesh\nmesh ball = center { x: 1 } circle\nball.pos = 2r\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Hover on "ball" in the mutation
     let byte = src.find("ball.pos").unwrap();
@@ -75,7 +75,7 @@ fn goto_definition_mesh_leader() {
 fn goto_definition_operator_call() {
     let src = "import std.mesh\nlet c = center { x: 1 }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("center").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -90,7 +90,7 @@ fn goto_references_mesh_leader() {
     let src =
         "import std.mesh\nmesh ball = center { x: 1 } circle\nball.pos = 2r\nball.radius = 1\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("mesh ball").unwrap() + "mesh ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -107,7 +107,7 @@ fn goto_references_mesh_leader() {
 fn goto_references_operator_call() {
     let src = "import std.mesh\nlet c1 = center { x: 1 }\nlet c2 = center { x: 2 }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("center").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -130,7 +130,7 @@ fn goto_references_operator_call() {
 fn goto_local_not_hijacked_by_operator_call() {
     let src = "import std.mesh\nshift { delta: 1r } Circle(1)\nlet center = 5\nprint center\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("print center").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -153,7 +153,7 @@ fn goto_local_not_hijacked_by_operator_call() {
 fn goto_operator_name_has_real_range() {
     let src = "import std.mesh\nshift { delta: 1r } Circle(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("shift").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -182,7 +182,7 @@ fn goto_operator_name_has_real_range() {
 fn goto_nested_operator_calls_resolve_at_cursor() {
     let src = "import std.mesh\nshift { delta: 1r } center { x: 1 } Circle(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Cursor on the inner `center`.
     let byte = src.find("center").unwrap();
@@ -209,7 +209,7 @@ fn goto_nested_operator_calls_resolve_at_cursor() {
 fn references_operator_include_definition_and_sites() {
     let src = "import std.mesh\nlet a = shift { delta: 1r } Circle(1)\nlet b = shift { delta: 2r } Sphere(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("shift").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -230,7 +230,7 @@ fn references_operator_include_definition_and_sites() {
 fn references_scope_correct_under_shadowing() {
     let src = "let x = 1\nlet f = |x| x + 1\nprint x\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // References on the outer `x` (in `print x`).
     let byte = src.find("print x").unwrap() + "print ".len();
@@ -260,7 +260,7 @@ fn references_scope_correct_under_shadowing() {
 fn references_stdlib_excludes_local_shadow() {
     let src = "import std.math\nlet PI = 1\nprint PI\nprint PI\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Goto on the first `PI` — it resolves to the local let-binding.
     let byte = src.find("print PI").unwrap() + "print ".len();
@@ -276,7 +276,7 @@ fn references_stdlib_excludes_local_shadow() {
 fn goto_mesh_leader_name_range() {
     let src = "mesh ball = Circle(1)\nlet x = ball\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("mesh ball").unwrap() + "mesh ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -291,7 +291,7 @@ fn goto_mesh_leader_name_range() {
 fn goto_stdlib_requires_import() {
     let src = "let c = Circle(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("Circle").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -307,7 +307,7 @@ fn goto_stdlib_requires_import() {
 fn goto_stdlib_import_of_other_module_does_not_resolve() {
     let src = "import std.math\nlet c = Circle(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("Circle").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);

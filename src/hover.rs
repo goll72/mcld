@@ -10,7 +10,7 @@ use crate::analysis;
 use crate::ast::{Expression, IdentifierExpr, Lambda, Literal};
 use crate::cursor::{self, HitKind};
 use crate::document::Document;
-use crate::stdlib::{StdlibIndex, Symbol};
+use crate::stdlib::{AsyncStdlibIndex, Symbol};
 use async_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 
 /// Return the code portion of a documentation example without its fences.
@@ -76,7 +76,7 @@ fn format_example(ex: &str) -> String {
     }
 }
 
-pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option<Hover> {
+pub fn hover(stdlib: &AsyncStdlibIndex, doc: &Document, position: Position) -> Option<Hover> {
     let byte = doc.position_to_byte(position);
     if let Some(hover) = hover_for_directive(doc, byte) {
         return Some(hover);
@@ -95,7 +95,6 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
                     // Call-aware hover when the token is a callee: show the
                     // signature, parameters and the active argument.
                     if let Some(call) = cursor::call_for_callee(&doc.ast, hit.span) {
-                        let sym = sym.clone();
                         return Some(with_range(
                             hover_for_stdlib_call(
                                 &sym,
@@ -106,7 +105,6 @@ pub fn hover(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Option
                             range,
                         ));
                     }
-                    let sym = sym.clone();
                     return Some(with_range(hover_for_stdlib_symbol(&sym), range));
                 }
                 // Imported user-module export: show signature + doc block.
@@ -422,7 +420,7 @@ fn call_span(doc: &Document, callee: &Expression) -> Range {
 fn resolve_callee_symbol(
     callee: &Expression,
     analysis: &analysis::Analysis,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
 ) -> Option<Symbol> {
     match callee {
         Expression::Identifier(id) => {
@@ -430,7 +428,7 @@ fn resolve_callee_symbol(
             if analysis.resolve(name, id.span.start).is_some() {
                 return None;
             }
-            imported_stdlib_symbol(analysis, stdlib, name).cloned()
+            imported_stdlib_symbol(analysis, stdlib, name)
         }
         Expression::Operator(inner) => resolve_callee_symbol(inner, analysis, stdlib),
         Expression::Parenthesized { inner, .. } => resolve_callee_symbol(inner, analysis, stdlib),
@@ -438,12 +436,12 @@ fn resolve_callee_symbol(
     }
 }
 
-fn imported_stdlib_symbol<'a>(
+fn imported_stdlib_symbol(
     analysis: &analysis::Analysis,
-    stdlib: &'a StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     name: &str,
-) -> Option<&'a Symbol> {
-    let sym = stdlib.lookup(name)?;
+) -> Option<Symbol> {
+    let sym = stdlib.lookup(name)?.clone();
     if analysis.imported_modules().iter().any(|m| *m == sym.module) {
         Some(sym)
     } else {
@@ -454,7 +452,7 @@ fn imported_stdlib_symbol<'a>(
 fn hover_for_operator_expression(
     doc: &Document,
     byte: usize,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
 ) -> Option<Hover> {
     // `let center = operator |target| …` — the cursor is inside the wrapped
     // lambda, whose leading identifier names the stdlib operator.
@@ -471,7 +469,7 @@ fn hover_for_operator_expression(
                 }
                 if let Some(sym) = stdlib.lookup(name).filter(|s| s.is_operator) {
                     let range = doc.byte_range_to_lsp(id.span.start..id.span.end);
-                    result = Some(with_range(hover_for_stdlib_operator(sym), range));
+                    result = Some(with_range(hover_for_stdlib_operator(&sym), range));
                 }
             }
         }

@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::*;
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 
 /// Observability hook: counts `analyze` invocations so tests (and
 /// diagnostics) can assert the document analysis cache prevents
@@ -404,7 +404,7 @@ struct InferredFunction {
 
 pub fn analyze(
     ast: &Ast,
-    _stdlib: &StdlibIndex,
+    _stdlib: &AsyncStdlibIndex,
     imported: &[crate::imports::ImportInfo],
 ) -> Analysis {
     ANALYZE_CALLS.fetch_add(1, Ordering::SeqCst);

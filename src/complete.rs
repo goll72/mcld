@@ -114,8 +114,8 @@ fn resolve_completion_item_inner(
     match data {
         CompletionResolveData::StdlibSymbol { module, name } => {
             if let Some(symbol) = state.stdlib.lookup_in(&name, &module) {
-                item.detail = stdlib_detail(symbol);
-                item.documentation = stdlib_documentation(symbol);
+                item.detail = stdlib_detail(&symbol);
+                item.documentation = stdlib_documentation(&symbol);
             }
         }
         CompletionResolveData::StdlibModule { module } => {
@@ -1030,7 +1030,7 @@ impl<'a> CompletionContext<'a> {
         for mi in stdlib.modules_sorted() {
             let already = imported.iter().any(|m| m.module == mi.name);
             for s in &mi.symbols {
-                let item = stdlib_item(s, mi, already, self.import_edit(mi));
+                let item = stdlib_item(s, &mi, already, self.import_edit(&mi));
                 out.push(item);
             }
         }

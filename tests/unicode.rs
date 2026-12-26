@@ -7,7 +7,7 @@
 use async_lsp::lsp_types::Url;
 use mcld::document::Document;
 use mcld::positions::{byte_offset_to_position, byte_range_to_lsp, position_to_byte};
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 use std::path::PathBuf;
 
 fn doc_for(src: &str) -> Document {
@@ -20,7 +20,7 @@ fn positions_around_multibyte_strings() {
     // `é` is 2 bytes / 1 UTF-16 unit; `😀` is 4 bytes / 2 UTF-16 units.
     let src = "let s = \"héllo 😀\"\nprint s\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
 
     // The identifier `s` after the multibyte string is at byte 21 but
     // UTF-16 character 20.
@@ -72,7 +72,7 @@ fn did_change_across_multibyte_text() {
 fn hover_after_multibyte_slide_name() {
     let src = "slide \"café ☕\"\n  let a = 1\n  print a\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let text = doc.text();
     let byte = text.find("print a").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -91,7 +91,7 @@ fn hover_after_multibyte_slide_name() {
 fn goto_on_identifier_after_emoji_comment() {
     let src = "# emoji 😀😀\nlet a = 1\nprint a\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let text = doc.text();
     let byte = text.find("print a").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -104,7 +104,7 @@ fn goto_on_identifier_after_emoji_comment() {
 fn semantic_tokens_utf16_columns_with_emoji() {
     let src = "let s = \"😀😀\" + a\nlet a = 1\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = doc.analysis(&stdlib);
     let syntax = mcld::parse::syntax_tokens(&doc.tree, &doc.text());
     let tokens = mcld::semantic_tokens::build_semantic_tokens(
@@ -161,7 +161,7 @@ fn every_utf8_boundary_round_trips_through_lsp_positions() {
 fn unicode_identifiers_are_defined_used_and_navigable() {
     let src = "let café = 1\nprint café\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = doc.analysis(&stdlib);
     assert!(analysis
         .definitions()
@@ -188,7 +188,7 @@ fn unicode_identifier_completion() {
     let src = "let café = 1\nprint caf\n";
     let doc = doc_for(src);
     let byte = src.find("caf").unwrap() + "caf".len();
-    let state = mcld::state::State::new(StdlibIndex::build());
+    let state = mcld::state::State::new(AsyncStdlibIndex::from_sync(StdlibIndex::build()));
     let items = mcld::complete::CompletionContext::new(
         &state,
         &doc,
@@ -215,7 +215,7 @@ fn incremental_edit_across_emoji_and_unicode_identifier() {
 fn semantic_tokens_cover_unicode_import_paths() {
     let src = "import naïve\nlet x = 1\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = doc.analysis(&stdlib);
     let tokens = mcld::semantic_tokens::build_semantic_tokens_for_tree(
         &doc.ast, &doc.tree, src, &stdlib, &analysis,
@@ -291,7 +291,7 @@ fn utf8_document_edits_use_byte_columns() {
 fn utf8_semantic_tokens_use_byte_columns_and_lengths() {
     let src = "let s = 1\nprint \"😀\" + s\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = doc.analysis(&stdlib);
     let syntax = mcld::parse::syntax_tokens(&doc.tree, src);
     let encoding = mcld::positions::PositionEncoding::Utf8;
@@ -329,7 +329,7 @@ fn utf8_symbol_builders_use_encoded_name_lengths() {
     let workspace_symbols = mcld::workspace_symbols::build_workspace_symbols_with_encoding(
         "café",
         &docs,
-        &StdlibIndex::build(),
+        &AsyncStdlibIndex::from_sync(StdlibIndex::build()),
         &workspace,
         encoding,
     );
@@ -350,7 +350,7 @@ fn utf8_goto_uses_byte_ranges() {
     let doc = doc_for(src).with_position_encoding(mcld::positions::PositionEncoding::Utf8);
     let byte = src.rfind("café").unwrap();
     let location = mcld::goto::goto_definition(
-        &StdlibIndex::build(),
+        &AsyncStdlibIndex::from_sync(StdlibIndex::build()),
         &doc,
         doc.byte_offset_to_position(byte),
     )

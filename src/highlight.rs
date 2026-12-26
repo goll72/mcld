@@ -5,11 +5,11 @@
 use crate::ast::{AssignOp, Expression, IdentifierRef, Statement};
 use crate::document::Document;
 use crate::goto;
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 use async_lsp::lsp_types::{DocumentHighlight, Position, Range};
 
 pub fn document_highlight(
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     doc: &Document,
     position: Position,
 ) -> Option<Vec<DocumentHighlight>> {
@@ -62,7 +62,11 @@ fn assignment_targets(ast: &crate::ast::Ast) -> std::collections::HashSet<crate:
 }
 
 /// Convenience for tests/rename: ranges of all occurrences.
-pub fn highlight_ranges(stdlib: &StdlibIndex, doc: &Document, position: Position) -> Vec<Range> {
+pub fn highlight_ranges(
+    stdlib: &AsyncStdlibIndex,
+    doc: &Document,
+    position: Position,
+) -> Vec<Range> {
     document_highlight(stdlib, doc, position)
         .unwrap_or_default()
         .into_iter()

@@ -3,7 +3,7 @@
 use async_lsp::lsp_types::Url;
 use mcld::document::Document;
 use mcld::positions::byte_offset_to_position;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn doc_for(src: &str) -> Document {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
@@ -34,7 +34,7 @@ fn line_of(doc: &Document, needle: &str) -> u32 {
 fn prepare_rename_on_local() {
     let src = "let x = 1\nprint x\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at_in(&doc, "print x", "print ".len());
     let range = mcld::rename::prepare_rename(&stdlib, &doc, pos).expect("renameable");
     assert_eq!(range.start.line, 1);
@@ -49,7 +49,7 @@ fn prepare_rename_on_local() {
 fn rename_local_rewrites_all_occurrences() {
     let src = "let x = 1\nprint x\nlet y = x + 2\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at_in(&doc, "print x", "print ".len());
     let edit = mcld::rename::rename(&stdlib, &doc, pos, "renamed").expect("edit");
     let changes = edit.changes.unwrap();
@@ -67,7 +67,7 @@ fn rename_local_rewrites_all_occurrences() {
 fn rename_respects_shadowing() {
     let src = "let x = 1\nlet f = |x| x + 1\nprint x\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at_in(&doc, "print x", "print ".len());
     let edit = mcld::rename::rename(&stdlib, &doc, pos, "outer").expect("edit");
     let edits = edit.changes.unwrap().remove(&doc.url).unwrap();
@@ -83,7 +83,7 @@ fn rename_respects_shadowing() {
 fn rename_rejects_capture_of_an_existing_binding() {
     let src = "let x = 2\nlet y = 3\n\nlet u = 5 * x + 7 * y\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at_in(&doc, "let y", "let ".len());
     assert!(
         mcld::rename::rename(&stdlib, &doc, pos, "x").is_none(),
@@ -97,7 +97,7 @@ fn rename_rejects_capture_of_an_existing_binding() {
 
 #[test]
 fn rename_rejects_nested_capture_but_allows_safe_shadowing() {
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let capturing = doc_for("let x = 1\nlet f = |y| x + y\n");
     let pos = pos_at_in(&capturing, "|y|", 1);
     assert!(
@@ -117,7 +117,7 @@ fn rename_rejects_nested_capture_but_allows_safe_shadowing() {
 fn rename_mesh_leader_name_only() {
     let src = "mesh ball = Circle(1)\nlet x = ball\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at_in(&doc, "mesh ball", "mesh ".len());
     let edit = mcld::rename::rename(&stdlib, &doc, pos, "sphere").expect("edit");
     let edits = edit.changes.unwrap().remove(&doc.url).unwrap();
@@ -131,7 +131,7 @@ fn rename_mesh_leader_name_only() {
 fn rename_stdlib_symbol_is_rejected() {
     let src = "import std.math\nprint PI\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at(&doc, "print PI");
     assert!(
         mcld::rename::prepare_rename(&stdlib, &doc, pos).is_none(),
@@ -147,7 +147,7 @@ fn rename_stdlib_symbol_is_rejected() {
 fn highlight_reads_and_writes() {
     let src = "var v = 1\nv = 2\nprint v\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at_in(&doc, "print v", "print ".len());
     let highlights = mcld::highlight::document_highlight(&stdlib, &doc, pos).expect("highlights");
     assert_eq!(
@@ -177,7 +177,7 @@ fn highlight_reads_and_writes() {
 fn highlight_shadowed_binding_only() {
     let src = "let x = 1\nlet f = |x| x + 1\nprint x\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at_in(&doc, "print x", "print ".len());
     let highlights = mcld::highlight::document_highlight(&stdlib, &doc, pos).expect("highlights");
     let lines: Vec<u32> = highlights.iter().map(|h| h.range.start.line).collect();
@@ -309,7 +309,7 @@ fn selection_range_multiple_positions() {
 fn references_and_rename_agree() {
     let src = "let x = 1\nprint x\nlet y = x + 2\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at_in(&doc, "print x", "print ".len());
     let refs = mcld::goto::goto_references(&stdlib, &doc, pos);
     let ranges = mcld::rename::rename_ranges(&stdlib, &doc, pos);
@@ -324,7 +324,7 @@ fn references_and_rename_agree() {
 fn rename_preserves_ref_and_stateful_sigils() {
     let src = "param radius = 1\nmesh c = Circle($radius)\nlet f = |&x| x\nlet g = f(&radius)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let pos = pos_at_in(&doc, "param radius", "param ".len());
     let edit = mcld::rename::rename(&stdlib, &doc, pos, "size").expect("edit");
     let edits = edit.changes.unwrap().remove(&doc.url).unwrap();

@@ -6,9 +6,9 @@ use crate::document::Document;
 use crate::lints;
 use async_lsp::lsp_types::{DiagnosticSeverity, Url};
 
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 
-pub fn run_check(file: &Path, stdlib: &StdlibIndex) -> Result<(), String> {
+pub fn run_check(file: &Path, stdlib: &AsyncStdlibIndex) -> Result<(), String> {
     let text = std::fs::read_to_string(file)
         .map_err(|e| format!("cannot read '{}': {e}", file.display()))?;
     let path = file

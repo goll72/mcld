@@ -3,9 +3,9 @@
 use async_lsp::lsp_types::{SemanticToken, Url};
 use mcld::document::Document;
 use mcld::semantic_tokens;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
-fn build(doc: &Document, stdlib: &StdlibIndex) -> Vec<SemanticToken> {
+fn build(doc: &Document, stdlib: &AsyncStdlibIndex) -> Vec<SemanticToken> {
     let analysis = doc.analysis(stdlib);
     mcld::semantic_tokens::build_semantic_tokens_for_tree(
         &doc.ast,
@@ -46,7 +46,7 @@ fn sorted_non_overlapping(tokens: &[SemanticToken], src: &str) {
 fn semantic_tokens_basic() {
     let src = "import std.mesh\nlet x = 1\nmesh ball = center { x: 1 }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     assert!(!tokens.is_empty(), "expected semantic tokens");
     sorted_non_overlapping(&tokens, &doc.text());
@@ -59,7 +59,7 @@ fn semantic_tokens_basic() {
 fn semantic_tokens_if_else_no_panic_and_sorted() {
     let src = "if true {\n  let a = 1\n  print a\n} else {\n  print 2\n}\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     assert!(!tokens.is_empty());
     sorted_non_overlapping(&tokens, &doc.text());
@@ -81,7 +81,7 @@ fn semantic_tokens_if_else_no_panic_and_sorted() {
 fn semantic_tokens_import_no_overlap() {
     let src = "import std.math\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     sorted_non_overlapping(&tokens, &doc.text());
     let positions = semantic_tokens::token_positions(&tokens);
@@ -96,7 +96,7 @@ fn semantic_tokens_import_no_overlap() {
 fn semantic_tokens_utf16_columns() {
     let src = "print \"ééé\" + x\nlet x = 1\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     sorted_non_overlapping(&tokens, &doc.text());
     let positions = semantic_tokens::token_positions(&tokens);
@@ -115,7 +115,7 @@ fn semantic_tokens_utf16_columns() {
 fn semantic_tokens_local_named_b_is_variable() {
     let src = "let b = 1\nprint b\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     sorted_non_overlapping(&tokens, &doc.text());
     let positions = semantic_tokens::token_positions(&tokens);
@@ -128,7 +128,7 @@ fn semantic_tokens_local_named_b_is_variable() {
 fn semantic_tokens_range_filter() {
     let src = "import std.mesh\nlet x = 1\nprint x\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     // Only the last line.
     let filtered = semantic_tokens::filter_range(&tokens, 2, 0, 2, 8);
@@ -147,7 +147,7 @@ fn semantic_tokens_range_filter() {
 fn semantic_tokens_positions_match_rope() {
     let src = "let s = \"éé\"\nprint s\nlet t = 2\nprint t\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     let text = doc.text();
     for (line, char, length) in semantic_tokens::token_positions(&tokens) {
@@ -183,7 +183,7 @@ fn semantic_tokens_golden_stream() {
     use mcld::semantic_tokens_legend::TOKEN_TYPES;
     let src = "import std.math\n## [overview]\n## docs\nlet x = 1\nprint x\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     sorted_non_overlapping(&tokens, &doc.text());
     let kw = mcld::semantic_tokens_legend::token_type_index(
@@ -294,7 +294,7 @@ fn semantic_tokens_golden_stream() {
 fn semantic_tokens_stdlib_classification() {
     let src = "import std.math\nlet x = PI\nlet PI = 1\nprint PI\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     sorted_non_overlapping(&tokens, &doc.text());
     let variable = mcld::semantic_tokens_legend::token_type_index(
@@ -331,7 +331,7 @@ fn semantic_tokens_stdlib_classification() {
 fn semantic_tokens_local_named_b_not_number() {
     let src = "let b = 1\nprint b\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     let variable = mcld::semantic_tokens_legend::token_type_index(
         &async_lsp::lsp_types::SemanticTokenType::VARIABLE,
@@ -415,7 +415,7 @@ const KEYWORD: u32 = 15;
 fn doc_comment_section_titles_are_decorators() {
     let src = "## [overview]\n## Euler's number.\n## [description]\n## The base.\nlet E = 2.7\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     sorted_non_overlapping(&tokens, src);
     let with_text = token_texts(&tokens, src);
@@ -440,7 +440,7 @@ fn doc_comment_section_titles_are_decorators() {
 fn fenced_example_code_is_highlighted_as_monocurl() {
     let src = "## [example]\n## ```\n## let wave = |x| sin(x * TAU)\n## print wave(1)\n## ```\nlet E = 2.7\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     sorted_non_overlapping(&tokens, src);
     let with_text = token_texts(&tokens, src);
@@ -477,7 +477,7 @@ fn doc_comment_code_fences_outside_example_stay_comments() {
     // Fences are only code inside `[example]`.
     let src = "## [overview]\n## ```\n## let wave = |x| sin(x)\n## ```\nlet E = 2.7\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     sorted_non_overlapping(&tokens, src);
     let with_text = token_texts(&tokens, src);
@@ -491,7 +491,7 @@ fn doc_comment_code_fences_outside_example_stay_comments() {
 fn plain_comments_stay_plain() {
     let src = "# a plain comment\nlet a = 1\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     let with_text = token_texts(&tokens, src);
     let comment = with_text.iter().find(|(_, t)| t.contains("plain comment"));
@@ -510,7 +510,7 @@ fn crlf_comment_semantic_token_includes_carriage_return() {
     let src = "# comment\r\n";
     let doc = doc_for(src);
     assert_eq!(doc.comments[0].text, "# comment\r");
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let tokens = build(&doc, &stdlib);
     sorted_non_overlapping(&tokens, src);
     let with_text = token_texts(&tokens, src);
@@ -535,7 +535,7 @@ fn semantic_tokens_classify_imported_user_symbols() {
     let src = "import lib\nprint add(1)\nprint answer\n";
     std::fs::write(&main, src).unwrap();
     let doc = Document::new(Url::from_file_path(&main).unwrap(), main, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = doc.analysis(&stdlib);
     let tokens = semantic_tokens::build_semantic_tokens_for_tree(
         &doc.ast,

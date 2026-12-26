@@ -20,7 +20,7 @@ use crate::ast::{
 };
 use crate::parse::{self, SyntaxToken, SyntaxTokenKind};
 use crate::semantic_tokens_legend::{self, modifiers};
-use crate::stdlib::{StdlibIndex, SymKind};
+use crate::stdlib::{AsyncStdlibIndex, SymKind};
 use async_lsp::lsp_types::{SemanticToken, SemanticTokenType};
 
 /// A token in absolute (line, encoded character) coordinates, before delta encoding.
@@ -130,7 +130,7 @@ pub fn filter_range(
 pub fn build_semantic_tokens(
     ast: &Ast,
     source: &str,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     analysis: &Analysis,
     syntax: &[SyntaxToken],
 ) -> Vec<SemanticToken> {
@@ -148,7 +148,7 @@ pub fn build_semantic_tokens(
 pub fn build_semantic_tokens_with_encoding(
     ast: &Ast,
     source: &str,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     analysis: &Analysis,
     syntax: &[SyntaxToken],
     encoding: crate::positions::PositionEncoding,
@@ -175,7 +175,7 @@ pub fn build_semantic_tokens_for_tree(
     ast: &Ast,
     tree: &tree_sitter::Tree,
     source: &str,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     analysis: &Analysis,
 ) -> Vec<SemanticToken> {
     build_semantic_tokens_for_tree_with_encoding(
@@ -193,7 +193,7 @@ pub fn build_semantic_tokens_for_tree_with_encoding(
     ast: &Ast,
     tree: &tree_sitter::Tree,
     source: &str,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     analysis: &Analysis,
     encoding: crate::positions::PositionEncoding,
 ) -> Vec<SemanticToken> {
@@ -365,7 +365,7 @@ impl SourceIndex {
 struct SemanticTokenBuilder<'a> {
     source: &'a str,
     index: &'a SourceIndex,
-    stdlib: &'a StdlibIndex,
+    stdlib: &'a AsyncStdlibIndex,
     analysis: &'a Analysis,
     encoding: crate::positions::PositionEncoding,
     /// Where a span in a *sub*-source (a fenced example block) lands in
@@ -901,7 +901,7 @@ impl SemanticTokenBuilder<'_> {
             {
                 imported_user_token(imported_user.expect("checked above"), name)
             } else {
-                stdlib_token(sym)
+                stdlib_token(&sym)
             }
         } else if let Some(info) = imported_user {
             imported_user_token(info, name)

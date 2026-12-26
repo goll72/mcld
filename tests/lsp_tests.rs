@@ -1,5 +1,5 @@
 use mcld::server::Backend;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 use ropey::Rope;
 
 #[tokio::test]
@@ -35,7 +35,7 @@ async fn mainloop_constructs() {
     // M1/M3: the Backend + Router + Lifecycle wiring must construct without
     // panicking (the full stdio handshake is exercised by the Python smoke
     // test / editors).
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let (_server_io, _client_io) = tokio::io::duplex(1024);
     let (_mainloop, _client_socket) = async_lsp::MainLoop::new_server(move |client| {
         let backend = Backend::new(stdlib, client);

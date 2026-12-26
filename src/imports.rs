@@ -5,7 +5,7 @@
 //! exported names to scope analysis.
 
 use crate::ast::{Ast, AstItem, Pattern, Span, Statement};
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -511,7 +511,11 @@ pub fn uses_by_name(ast: &Ast) -> std::collections::HashMap<String, Vec<Span>> {
 }
 
 /// All resolvable imports of a document, in source order.
-pub fn resolve_imports(importing_file: &Path, ast: &Ast, stdlib: &StdlibIndex) -> Vec<ImportInfo> {
+pub fn resolve_imports(
+    importing_file: &Path,
+    ast: &Ast,
+    stdlib: &AsyncStdlibIndex,
+) -> Vec<ImportInfo> {
     resolve_imports_with_roots(importing_file, ast, stdlib, &[])
 }
 
@@ -524,7 +528,7 @@ pub type ImportsFingerprint = Vec<(String, Option<PathBuf>, Option<std::time::Sy
 pub fn imports_fingerprint(
     importing_file: &Path,
     ast: &Ast,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     roots: &[PathBuf],
 ) -> ImportsFingerprint {
     let mut out = Vec::new();
@@ -548,7 +552,7 @@ pub fn imports_fingerprint(
 pub fn resolve_imports_with_roots(
     importing_file: &Path,
     ast: &Ast,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     roots: &[PathBuf],
 ) -> Vec<ImportInfo> {
     let mut out = Vec::new();
@@ -578,17 +582,17 @@ pub fn resolve_imports_with_roots(
 }
 
 /// Whether an import resolves at all (diagnostics).
-pub fn import_resolves(importing_file: &Path, module: &str, stdlib: &StdlibIndex) -> bool {
+pub fn import_resolves(importing_file: &Path, module: &str, stdlib: &AsyncStdlibIndex) -> bool {
     import_resolves_with_roots(importing_file, module, stdlib, &[])
 }
 
 pub fn import_resolves_with_roots(
     importing_file: &Path,
     module: &str,
-    stdlib: &StdlibIndex,
+    stdlib: &AsyncStdlibIndex,
     roots: &[PathBuf],
 ) -> bool {
-    if stdlib.modules.contains_key(module) {
+    if stdlib.contains_module(module) {
         return true;
     }
     resolve_user_import_with_roots(importing_file, module, roots).is_some()

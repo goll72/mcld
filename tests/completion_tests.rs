@@ -5,7 +5,7 @@ use mcld::complete;
 use mcld::document::Document;
 use mcld::positions::byte_offset_to_position;
 use mcld::state::State;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn doc_for(src: &str) -> Document {
     // Use a path in a clean directory to avoid picking up test artifacts.
@@ -14,7 +14,7 @@ fn doc_for(src: &str) -> Document {
     Document::new(url, path, src)
 }
 
-fn make_state(stdlib: StdlibIndex) -> State {
+fn make_state(stdlib: AsyncStdlibIndex) -> State {
     State::new(stdlib)
 }
 
@@ -30,7 +30,7 @@ fn resolve(
 fn completion_mesh_constructors() {
     let src = "import std.mesh\nlet c = Cir\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("Cir").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -49,7 +49,7 @@ fn completion_mesh_constructors() {
 fn completion_operators() {
     let src = "import std.mesh\nlet c = center { x: 1 } shi\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("shi").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -68,7 +68,7 @@ fn completion_operators() {
 fn completion_animations() {
     let src = "import std.anim\nlet c = Ler\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("Ler").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -87,7 +87,7 @@ fn completion_animations() {
 fn completion_directions() {
     let src = "import std.mesh\nlet c = center { x: 1r, y: 1\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("1").unwrap() + 1; // after "1"
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -107,7 +107,7 @@ fn completion_directions() {
 fn completion_constants() {
     let src = "import std.math\nlet x = P\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("P").unwrap() + 1;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -127,7 +127,7 @@ fn completion_constants() {
 fn completion_stdlib_symbols_derived_from_index() {
     let src = "let c = Cir\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("Cir").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -167,7 +167,7 @@ fn completion_stdlib_symbols_derived_from_index() {
 fn completion_no_auto_import_when_imported() {
     let src = "import std.mesh\nlet c = Cir\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("Cir").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -186,7 +186,7 @@ fn completion_no_auto_import_when_imported() {
 fn completion_operators_from_index() {
     let src = "import std.mesh\nlet c = center { x: 1 } shi\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("shi").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -203,7 +203,7 @@ fn completion_operators_from_index() {
 fn completion_operator_signature_moves_target_after_braces() {
     let src = "import std.mesh\nlet c = cent\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("cent").unwrap() + 4;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -227,7 +227,7 @@ fn completion_operator_signature_moves_target_after_braces() {
 fn completion_local_operator_signature_moves_target_after_braces() {
     let src = "let op = operator |target, x, y| [target, x, y]\nprint o\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("print o").unwrap() + "print o".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -246,7 +246,7 @@ fn completion_local_operator_signature_moves_target_after_braces() {
 fn completion_direction_suffixes() {
     let src = "let x = 1\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("1").unwrap() + 1;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -267,7 +267,7 @@ fn completion_direction_suffixes() {
 fn completion_keywords_are_real_keywords() {
     let src = "le\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("le").unwrap() + 2;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -295,7 +295,7 @@ fn completion_keywords_are_real_keywords() {
 fn completion_locals_scoped_to_cursor() {
     let src = "let a = 1\nprint a\nlet b = 2\nprint b\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Cursor on the first `print a`.
     let byte = src.find("print a").unwrap() + 6;
@@ -315,7 +315,7 @@ fn completion_locals_scoped_to_cursor() {
 fn completion_member_after_dot() {
     let src = "let b = ball.pos\nprint b\nlet x = c.";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("c.").unwrap() + 2;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -333,7 +333,7 @@ fn completion_member_after_dot() {
 fn completion_doc_parameters_from_ast() {
     let src = "## [parameters]\n## a: the first\n## \nlet f = |a, &b = 2| a + b\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("## \n").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -358,7 +358,7 @@ fn completion_doc_parameters_from_ast() {
 fn completion_doc_parameters_crlf() {
     let src = "## [parameters]\r\n## a: the first\r\n## \r\nlet f = |a, &b = 2| a + b\r\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("## \r\n").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -383,7 +383,7 @@ fn auto_import_inserts_at_top_of_file() {
     // No leading imports: the import belongs at byte 0.
     let src = "let x = 1\nlet c = Cir\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("Cir").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -409,7 +409,7 @@ fn auto_import_inserts_at_top_of_file() {
 fn auto_import_appends_to_leading_import_block() {
     let src = "import std.math\nlet x = 1\nlet c = Cir\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("Cir").unwrap() + 3;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -434,7 +434,7 @@ fn auto_import_appends_to_leading_import_block() {
 fn completion_lambda_local_is_a_function() {
     let src = "let f = |a| a\nprint f\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("print f").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -454,7 +454,7 @@ fn completion_lambda_local_is_a_function() {
 fn completion_inferred_curried_lambda_is_a_function() {
     let src = "let f = |x, y| |z| x - y / z\nlet g = f(1, 2)\nprint g\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = doc.text().find("print g").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
     let state = make_state(stdlib);
@@ -471,7 +471,7 @@ fn import_module_completion_enters_module_context() {
     // enter import-context mode (only modules offered, no symbols like Circle/PI).
     let src = "import \n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = src.find("import ").unwrap() + "import ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
     let items = mcld::complete::CompletionContext::new(&mcld::state::State::new(stdlib), &doc, pos)
@@ -506,7 +506,7 @@ fn import_module_completion_filters_by_prefix() {
     // Cursor inside `std.ma` (a prefix that matches `std.math` but not `std.mesh`).
     let src = "import std.ma\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = src.find("std.ma").unwrap() + "std.ma".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
     let items = mcld::complete::CompletionContext::new(&mcld::state::State::new(stdlib), &doc, pos)
@@ -527,7 +527,7 @@ fn import_module_completion_filters_by_prefix() {
 fn completion_local_definition_includes_user_docs() {
     let src = "## Doubles the input.\nlet dbl = |x| x * 2\nprint dbl\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let byte = src.find("print dbl").unwrap() + "print ".len();
     let pos = byte_offset_to_position(&doc.rope, byte);
     let state = State::new(stdlib);
@@ -574,7 +574,7 @@ fn completion_imported_exports_and_module_docs_are_structured() {
     )
     .unwrap();
     let url = Url::from_file_path(&main).unwrap();
-    let state = State::new(StdlibIndex::build());
+    let state = State::new(AsyncStdlibIndex::from_sync(StdlibIndex::build()));
     let documentation_text = |item: &async_lsp::lsp_types::CompletionItem| match item
         .documentation
         .as_ref()

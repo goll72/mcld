@@ -19,7 +19,7 @@ use crate::ast::*;
 use crate::document::Document;
 use crate::imports::ImportInfo;
 use crate::lints::make_diag_code;
-use crate::stdlib::{StdlibIndex, SymKind};
+use crate::stdlib::{AsyncStdlibIndex, SymKind};
 use async_lsp::lsp_types::{Diagnostic, DiagnosticSeverity};
 
 const REF_SYNTAX: &str = "mcld/ref-syntax";
@@ -91,7 +91,7 @@ pub fn bind_args(params: &[ParamInfo], args: &[CallArg]) -> BoundArgs {
 pub fn resolve_call_params(
     callee: &Expression,
     analysis: &Analysis,
-    stdlib: Option<&StdlibIndex>,
+    stdlib: Option<&AsyncStdlibIndex>,
     imports: Option<&[ImportInfo]>,
 ) -> Option<(Vec<ParamInfo>, bool)> {
     match unparen(callee) {
@@ -173,7 +173,7 @@ pub fn compute_with_context(
     ast: &Ast,
     doc: &Document,
     analysis: &Analysis,
-    stdlib: Option<&StdlibIndex>,
+    stdlib: Option<&AsyncStdlibIndex>,
     imports: Option<&[ImportInfo]>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
@@ -244,7 +244,7 @@ fn check_call(
     is_operator_call: bool,
     call_span: Span,
     analysis: &Analysis,
-    stdlib: Option<&StdlibIndex>,
+    stdlib: Option<&AsyncStdlibIndex>,
     imports: Option<&[ImportInfo]>,
     doc: &Document,
     out: &mut Vec<Diagnostic>,

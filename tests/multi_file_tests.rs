@@ -6,7 +6,7 @@ use mcld::document::Document;
 use mcld::goto;
 use mcld::lints;
 use mcld::positions::byte_offset_to_position;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 use std::path::PathBuf;
 
 /// The fixtures live next to this test file.
@@ -43,7 +43,7 @@ fn doc_for_path(path: &PathBuf, src: &str) -> Document {
 fn user_import_resolves_without_diagnostic() {
     let (_dir, importer, src) = scratch_pair();
     let doc = doc_for_path(&importer, &src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = lints::compute(&doc, &stdlib, &None);
     let unresolved: Vec<String> = diagnostics
         .into_iter()
@@ -76,7 +76,7 @@ fn missing_import_is_a_diagnostic() {
     let src = "import nonexistent\nlet x = 1\n";
     std::fs::write(&path, src).unwrap();
     let doc = doc_for_path(&path, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = lints::compute(&doc, &stdlib, &None);
     assert!(
         diagnostics
@@ -103,7 +103,7 @@ fn missing_import_is_a_diagnostic() {
 fn goto_definition_lands_in_imported_file() {
     let (_dir, importer, src) = scratch_pair();
     let doc = doc_for_path(&importer, &src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("helper(1)").unwrap();
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -124,7 +124,7 @@ fn goto_definition_lands_in_imported_file() {
 fn goto_references_include_imported_file() {
     let (_dir, importer, src) = scratch_pair();
     let doc = doc_for_path(&importer, &src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // References on the *library's* own use of `unit` (inside lib.mcl) are
     // about lib.mcl's bindings — covered there. Here: references on the
@@ -151,7 +151,7 @@ fn exports_top_level_binding_references_reach_importing_files() {
     // (shallow, name-based cross-file references).
     let (_dir, importer, src) = scratch_pair();
     let doc = doc_for_path(&importer, &src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // `unit` is imported from lib.mcl: references on its use here include
     // the definition and uses in lib.mcl.
@@ -216,7 +216,7 @@ fn workspace_symbols_cover_indexed_files() {
     index.set_roots(vec![dir.clone()]);
     index.scan();
 
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let _docs: Vec<(Url, Document)> = Vec::new();
     let open: Vec<(&Url, &Document)> = Vec::new();
     let symbols =
@@ -274,7 +274,7 @@ fn workspace_references_and_rename_across_importers() {
     ws.set_roots(vec![dir.clone()]);
     ws.scan();
 
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let lib_doc = doc_for_path(&lib_path, lib_src);
     let a_doc = doc_for_path(&a_path, a_src);
 
@@ -351,7 +351,7 @@ fn argument_validation_for_imported_user_module() {
     std::fs::write(&main_path, main_src).unwrap();
 
     let doc = doc_for_path(&main_path, main_src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diags = lints::compute(&doc, &stdlib, &None);
     assert!(
         diags.iter().any(|d| d
@@ -384,7 +384,7 @@ fn unused_export_used_by_another_module_is_not_reported() {
     std::fs::write(&main_path, main_src).unwrap();
 
     let doc = doc_for_path(&lib_path, &lib_src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = lints::compute(&doc, &stdlib, &Some(dir.clone()));
     assert!(
         !diagnostics.iter().any(|d| d.message == "unused 'helper'"),
@@ -439,7 +439,7 @@ fn underscore_prefix_quickfix_renames_across_workspace() {
     let ws = mcld::workspace::WorkspaceIndex::new();
     ws.set_roots(vec![dir.clone()]);
     ws.scan();
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let lib_doc = doc_for_path(&lib_path, lib_src);
     let main_doc = doc_for_path(&main_path, main_src);
     let lib_url = lib_doc.url.clone();

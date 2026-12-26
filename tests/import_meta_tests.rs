@@ -60,7 +60,7 @@ fn module_exports_use_scanner_and_return_spans() {
     let resolved = imports::resolve_imports(
         &dir.join("main.mcl"),
         &parse_ast("import data\n"),
-        &mcld::stdlib::StdlibIndex::build(),
+        &mcld::stdlib::AsyncStdlibIndex::from_sync(mcld::stdlib::StdlibIndex::build()),
     );
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].symbols, vec!["big", "m"]);

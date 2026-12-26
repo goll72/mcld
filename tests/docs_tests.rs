@@ -142,7 +142,7 @@ fn doc_examples_parse() {
 /// The embedded stdlib still extracts identically (parity guard).
 #[test]
 fn stdlib_docs_still_extract() {
-    let stdlib = mcld::stdlib::StdlibIndex::build();
+    let stdlib = mcld::stdlib::AsyncStdlibIndex::from_sync(mcld::stdlib::StdlibIndex::build());
     let clamp = stdlib.lookup("clamp").expect("clamp");
     assert!(clamp.docs.overview.is_some(), "clamp overview");
     let circle = stdlib.lookup("Circle").expect("Circle");
@@ -151,10 +151,11 @@ fn stdlib_docs_still_extract() {
         !circle.docs.parameters.is_empty() || !circle.params.is_empty(),
         "Circle params or parameter docs"
     );
-    let important: Vec<&str> = stdlib
+    let important: Vec<String> = stdlib
         .all_symbols()
+        .into_iter()
         .filter(|s| s.important)
-        .map(|s| s.name.as_str())
+        .map(|s| s.name)
         .collect();
     assert!(!important.is_empty(), "important flags still detected");
 }

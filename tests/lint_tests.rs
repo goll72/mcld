@@ -3,7 +3,7 @@
 use async_lsp::lsp_types::Url;
 use mcld::document::Document;
 use mcld::lints;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn messages(src: &str) -> Vec<String> {
     messages_in(src, "mcl")
@@ -20,7 +20,7 @@ fn diagnostics_in(src: &str, ext: &str) -> Vec<async_lsp::lsp_types::Diagnostic>
     let path = format!("/tmp/x.{ext}");
     let url = Url::from_file_path(std::path::Path::new(&path)).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from(path), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     lints::compute(&doc, &stdlib, &None)
 }
 
@@ -91,7 +91,7 @@ fn argument_count_validation_local_and_stdlib() {
         let path = "/tmp/arg_check.mcl";
         let url = Url::from_file_path(std::path::Path::new(path)).unwrap();
         let doc = Document::new(url, std::path::PathBuf::from(path), src);
-        let stdlib = StdlibIndex::build();
+        let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
         lints::compute(&doc, &stdlib, &None)
     };
 
@@ -206,7 +206,7 @@ fn unknown_attribute_and_constant_condition_lints() {
         let path = "/tmp/quality_lints.mcl";
         let url = Url::from_file_path(std::path::Path::new(path)).unwrap();
         let doc = Document::new(url, std::path::PathBuf::from(path), src);
-        let stdlib = StdlibIndex::build();
+        let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
         lints::compute(&doc, &stdlib, &None)
     };
 
@@ -415,7 +415,7 @@ fn sibling_scope_defs_do_not_leak() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url, path, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = doc.analysis(&stdlib);
     // The second use of x (after the if) must resolve to nothing local.
     let uses: Vec<_> = analysis.uses().iter().filter(|u| u.name == "x").collect();
@@ -433,7 +433,7 @@ fn inner_def_shadows_outer_for_resolution() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url, path, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = doc.analysis(&stdlib);
     let u = analysis.uses().iter().find(|u| u.name == "x").unwrap();
     let d = analysis.resolve_use(u).expect("use must resolve");
@@ -610,7 +610,7 @@ fn repeated_underscore_lambda_uses_the_last_binding() {
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let url = Url::from_file_path(&path).unwrap();
     let doc = Document::new(url, path, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let analysis = doc.analysis(&stdlib);
     let usage = analysis
         .uses()
@@ -781,7 +781,7 @@ slide "Test"
     print 1
 "#,
     );
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
     let msgs: Vec<_> = diagnostics.into_iter().map(|d| d.message).collect();
     assert!(
@@ -875,7 +875,7 @@ fn redeclaration_points_at_first_declaration() {
         std::path::PathBuf::from("/tmp/x.mcl"),
         "let x = 1\nlet x = 2\n",
     );
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = lints::compute(&doc, &stdlib, &None);
     let redecl = diagnostics
         .iter()
@@ -898,7 +898,7 @@ fn unused_and_parens_tagged_unnecessary() {
         std::path::PathBuf::from("/tmp/x.mcl"),
         "let x = (1 + 2)\nlet unused_var = 3\n",
     );
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = lints::compute(&doc, &stdlib, &None);
     let unused = diagnostics
         .iter()
@@ -926,7 +926,7 @@ fn diagnostics_sorted_by_position() {
         std::path::PathBuf::from("/tmp/x.mcl"),
         "let b = 1\nlet a = 2\nprint a\nprint b\n",
     );
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = lints::compute(&doc, &stdlib, &None);
     let positions: Vec<(u32, u32)> = diagnostics
         .iter()
@@ -945,7 +945,7 @@ fn severities_come_from_the_table() {
         std::path::PathBuf::from("/tmp/x.mcl"),
         "var v = 1\nlet f = |x| v\nprint unknownx\n",
     );
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = lints::compute(&doc, &stdlib, &None);
     let capture = diagnostics
         .iter()
@@ -1066,7 +1066,7 @@ fn effectless_expressions_are_unused_warnings() {
     let src = "1 + 2\nlet x = 5\nx\nprint x\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcs")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcs"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diags = lints::compute(&doc, &stdlib, &None);
     let unused: Vec<_> = diags
         .iter()
@@ -1088,7 +1088,7 @@ fn single_effectless_expression_is_reported_once() {
     let src = "let x = 1\nx";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diags = lints::compute(&doc, &stdlib, &None);
     let unused: Vec<_> = diags
         .iter()

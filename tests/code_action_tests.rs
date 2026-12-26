@@ -3,13 +3,13 @@
 use async_lsp::lsp_types::Url;
 use mcld::code_actions;
 use mcld::document::Document;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn actions_for(src: &str) -> Vec<(String, String)> {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url, path, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     code_actions::compute(&doc, &stdlib)
         .into_iter()
         .map(|a| (a.title, a.new_text))
@@ -162,7 +162,7 @@ fn context_actions_keyed_to_diagnostics() {
     let src = "let x = (1 + 2)\nvar v = 1\nlet y = v\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
 
     // Diagnostic for the redundant parens only.
     let paren_start = src.find("(1 + 2)").unwrap();
@@ -202,7 +202,7 @@ fn context_actions_is_preferred() {
     let src = "let x = (1 + 2)\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let paren_start = src.find("(1 + 2)").unwrap();
     let parens = [diag(
         src,
@@ -233,7 +233,7 @@ fn context_actions_only_filter() {
     let src = "let x = (1 + 2)\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let paren_start = src.find("(1 + 2)").unwrap();
     let parens = [diag(
         src,
@@ -272,7 +272,7 @@ fn to_lsp_actions_carries_kind_and_diagnostic() {
     let src = "let x = (1 + 2)\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url.clone(), std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let paren_start = src.find("(1 + 2)").unwrap();
     let parens = [diag(
         src,
@@ -300,7 +300,7 @@ fn expression_unused_quickfix() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url.clone(), path.clone(), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
     let diag = diagnostics
         .iter()
@@ -348,7 +348,7 @@ fn unknown_name_quickfix_adds_stdlib_import() {
     let src = "let c = Circle(1)\nprint c\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let start = src.find("Circle").unwrap();
     let diagnostics = [diag(
         src,
@@ -389,7 +389,7 @@ fn unknown_name_quickfix_adds_user_module_import() {
     let path = dir.join("main.mcl");
     let url = Url::from_file_path(&path).unwrap();
     let doc = Document::new(url, path.clone(), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
     let unknown = diagnostics
         .iter()
@@ -431,7 +431,7 @@ fn unused_import_quickfix_removes_line() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url.clone(), path.clone(), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
     let unused = diagnostics
         .iter()
@@ -474,7 +474,7 @@ fn organize_imports_sorts_and_dedupes() {
     let src = "import std.util\nimport std.color\nimport std.util\nlet x = 1\nprint x\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let cursor = src.find("std.util").unwrap();
     let c = ctx(&[], cursor);
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
@@ -516,7 +516,7 @@ fn organize_imports_respects_only_filter() {
     let src = "import std.util\nimport std.color\nlet x = 1\nprint x\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let cursor = src.find("std.util").unwrap();
 
     let quickfix = vec![async_lsp::lsp_types::CodeActionKind::QUICKFIX];
@@ -564,7 +564,7 @@ fn organize_imports_requires_import_statement_context() {
     let src = "import std.util\n# between imports\nimport std.color\nlet x = 1\nprint x\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     for cursor in [
         src.find("# between imports").unwrap(),
         src.find("let x").unwrap(),
@@ -591,7 +591,7 @@ fn organize_imports_preserves_comments_and_blank_line_groups() {
     let src = "import std.zeta # zeta trailing\n# alpha docs\nimport std.alpha\n\n# beta docs\nimport std.yeta\nimport std.beta\nlet x = 1\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let c = ctx(&[], src.find("std.zeta").unwrap());
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
     let org = actions
@@ -612,7 +612,7 @@ fn organize_imports_does_not_reorder_across_blank_line_groups() {
     let src = "import std.zeta\n\nimport std.alpha\nlet x = 1\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let c = ctx(&[], src.find("std.zeta").unwrap());
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
     assert!(actions
@@ -625,7 +625,7 @@ fn organize_imports_preserves_standalone_comment_groups() {
     let src = "import std.z\n\n# standalone\n\n\nimport std.b\nimport std.a\nlet x = 1\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let c = ctx(&[], src.find("std.b").unwrap());
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
     let org = actions
@@ -646,7 +646,7 @@ fn organize_imports_preserves_crlf_when_sorting() {
     let src = "import std.z\r\nimport std.a";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let c = ctx(&[], src.find("std.z").unwrap());
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
     let org = actions
@@ -661,7 +661,7 @@ fn organize_imports_preserves_crlf_comment_lines() {
     let src = "import std.z\r\n# z docs\r\nimport std.a\r\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let c = ctx(&[], src.find("std.z").unwrap());
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
     let org = actions
@@ -678,7 +678,7 @@ fn organize_imports_preserves_comment_cr_without_final_newline() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url.clone(), path.clone(), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let c = ctx(&[], src.find("std.z").unwrap());
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
     let org = actions
@@ -702,7 +702,7 @@ fn organize_imports_does_not_duplicate_comment_cr_before_suffix() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url.clone(), path.clone(), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let c = ctx(&[], src.find("std.z").unwrap());
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
     let org = actions
@@ -727,7 +727,7 @@ fn organize_imports_noop_when_sorted() {
     let src = "import std.color\nimport std.util\nlet x = 1\nprint x\n";
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let c = ctx(&[], 0);
     let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
     assert!(
@@ -745,7 +745,7 @@ fn unused_lambda_argument_prefix_action_uses_definition_resolution() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url.clone(), path.clone(), src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
     let unused = diagnostics
         .iter()
@@ -781,7 +781,7 @@ fn prefixed_underscore_rename_updates_definition_and_all_uses() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url, path, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
     // Invoke from the second reference to exercise definition-based matching.
     let use_start = src.rfind("print _value").unwrap() + "print ".len();
@@ -839,7 +839,7 @@ fn exact_underscore_rename_is_command_only_and_targets_the_resolved_use() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url, path, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
     let use_start = src.find("print _").unwrap() + "print ".len();
     let c = ctx(&diagnostics, use_start);
@@ -893,7 +893,7 @@ fn exported_prefixed_underscore_rename_uses_workspace_edit() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url, path, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
     let use_start = src.find("print _value").unwrap() + "print ".len();
     let c = ctx(&diagnostics, use_start);
@@ -916,7 +916,7 @@ fn underscore_prefix_quickfix_rejects_capture_instead_of_prompting() {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
     let path = std::path::PathBuf::from("/tmp/x.mcl");
     let doc = Document::new(url, path, src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
     let use_start = src.rfind("_x").unwrap();
     let c = ctx(&diagnostics, use_start);

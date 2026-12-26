@@ -243,7 +243,7 @@ fn analysis_computed_once_per_change() {
     use mcld::analysis::ANALYZE_CALLS;
     use std::sync::atomic::Ordering;
 
-    let stdlib = mcld::stdlib::StdlibIndex::build();
+    let stdlib = mcld::stdlib::AsyncStdlibIndex::from_sync(mcld::stdlib::StdlibIndex::build());
     let mut doc = make_doc("let a = 1\nprint a\n");
 
     let before = ANALYZE_CALLS.load(Ordering::SeqCst);

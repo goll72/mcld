@@ -5,7 +5,7 @@ use mcld::document::Document;
 use mcld::document_links::document_links;
 use mcld::positions::byte_range_to_lsp;
 use mcld::state::State;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn test_dir(name: &str) -> std::path::PathBuf {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -27,7 +27,7 @@ fn links_cover_only_resolved_module_paths() {
     std::fs::write(&utils, "let add = |x| x\n").unwrap();
     let src = "import std.math\nimport   utils   \nimport missing\n";
     let doc = Document::new(Url::from_file_path(&main).unwrap(), main, src);
-    let state = State::new(StdlibIndex::build());
+    let state = State::new(AsyncStdlibIndex::from_sync(StdlibIndex::build()));
 
     let links = document_links(&state, &doc);
     assert_eq!(links.len(), 2, "unresolved imports have no link: {links:?}");
@@ -70,7 +70,7 @@ fn links_use_workspace_roots_for_user_modules() {
     std::fs::write(&module, "let add = |x| x\n").unwrap();
     let src = "import lib.utils\n";
     let doc = Document::new(Url::from_file_path(&main).unwrap(), main, src);
-    let state = State::new(StdlibIndex::build());
+    let state = State::new(AsyncStdlibIndex::from_sync(StdlibIndex::build()));
     state.workspace.set_roots(vec![dir.clone()]);
 
     let links = document_links(&state, &doc);

@@ -22,7 +22,7 @@ use crate::live;
 use crate::positions::PositionEncoding;
 use crate::semantic_tokens_legend;
 use crate::state::{Docs, SharedDoc, State};
-use crate::stdlib::StdlibIndex;
+use crate::stdlib::AsyncStdlibIndex;
 
 /// Commands exposed through `workspace/executeCommand`.
 const LIVE_COMMANDS: &[&str] = &[
@@ -861,7 +861,7 @@ fn compute_semantic_token_edits(
 }
 
 impl Backend {
-    pub fn new(stdlib: StdlibIndex, client: ClientSocket) -> Self {
+    pub fn new(stdlib: AsyncStdlibIndex, client: ClientSocket) -> Self {
         let docs = Arc::new(Docs::default());
         let state = Arc::new(RwLock::new(State::new(stdlib)));
         let shared = Arc::new(Shared {
@@ -1230,6 +1230,18 @@ impl LanguageServer for Backend {
             text: text.clone(),
         });
         tokio::spawn(async move {
+            // Wait for the stdlib index to finish building in the background.
+            // Diagnostics depend on stdlib symbols, so we must not compute them
+            // until the index is ready.
+            loop {
+                let st = state.read().await;
+                if st.stdlib.is_ready() {
+                    drop(st);
+                    break;
+                }
+                drop(st);
+                tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+            }
             let st = state.read().await;
             // Use the incarnation captured at didOpen, not a re-fetch:
             // after close+reopen a re-fetch would find the new document.
@@ -1475,6 +1487,17 @@ impl LanguageServer for Backend {
         let docs = self.docs.clone();
         let uri = params.text_document.uri;
         Box::pin(async move {
+            // Wait for the stdlib index to finish building in the background.
+            // Document links for stdlib imports require the index to be ready.
+            loop {
+                let st = state.read().await;
+                if st.stdlib.is_ready() {
+                    drop(st);
+                    break;
+                }
+                drop(st);
+                tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+            }
             let st = state.read().await;
             let Some(shared) = docs.get(&uri) else {
                 tracing::warn!(uri = %uri, "document links for an unknown document");

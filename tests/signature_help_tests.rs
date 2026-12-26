@@ -3,7 +3,7 @@
 use async_lsp::lsp_types::Url;
 use mcld::document::Document;
 use mcld::positions::byte_offset_to_position;
-use mcld::stdlib::StdlibIndex;
+use mcld::stdlib::{AsyncStdlibIndex, StdlibIndex};
 
 fn doc_for(src: &str) -> Document {
     let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
@@ -15,7 +15,7 @@ fn doc_for(src: &str) -> Document {
 fn signature_help_operator_call() {
     let src = "import std.mesh\nlet c = center { x: 1, y: 2 }\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Position inside the center call, after "y: "
     let byte = src.find("y: ").unwrap() + 3;
@@ -37,7 +37,7 @@ fn signature_help_operator_call() {
 fn signature_help_lambda() {
     let src = "let f = |x, y| x + y\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Position inside the lambda parameter 'y' (not at the end)
     let byte = src.find("|x, y|").unwrap() + 4; // on 'y' (position 12)
@@ -57,7 +57,7 @@ fn signature_help_lambda() {
 fn signature_help_regular_call() {
     let src = "import std.math\nlet x = max(1, 2)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("max").unwrap() + 1; // on 'a' in max
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -79,7 +79,7 @@ fn signature_help_regular_call() {
 fn signature_help_label_offsets_match_param_text() {
     let src = "import std.math\nlet x = clamp(1, 2, 3)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("clamp(").unwrap() + 6;
     let pos = byte_offset_to_position(&doc.rope, byte);
@@ -113,7 +113,7 @@ fn signature_help_label_offsets_match_param_text() {
 fn signature_help_innermost_call() {
     let src = "import std.mesh\nlet c = Circle(Sphere(1))\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Cursor inside Sphere(...)'s argument list.
     let byte = src.find("Sphere(1)").unwrap() + "Sphere(".len();
@@ -133,7 +133,7 @@ fn signature_help_innermost_call() {
 fn signature_help_zero_arg_operator_call() {
     let src = "import std.mesh\nlet c = uprank{} Circle(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Cursor between the braces and the target.
     let byte = src.find("uprank{}").unwrap() + "uprank{".len();
@@ -159,7 +159,7 @@ fn signature_help_zero_arg_operator_call() {
 fn signature_help_operator_call_target() {
     let src = "import std.mesh\nlet c = shift { delta: 1r } Circle(1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     // Cursor on the whitespace just before the target.
     let byte = src.find("} Circle").unwrap() + 1;
@@ -178,7 +178,7 @@ fn signature_help_operator_call_target() {
 fn signature_help_labeled_argument_active_param() {
     let src = "import std.mesh\nlet c = Circle(radius: 1)\n";
     let doc = doc_for(src);
-    let stdlib = StdlibIndex::build();
+    let stdlib = AsyncStdlibIndex::from_sync(StdlibIndex::build());
     let src = doc.text();
     let byte = src.find("radius: 1").unwrap() + 1;
     let pos = byte_offset_to_position(&doc.rope, byte);
