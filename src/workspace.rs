@@ -5,6 +5,7 @@
 //! `workspace/didChangeWatchedFiles`.
 
 use crate::ast::Ast;
+use crate::imports::resolve_user_import_with_roots;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,11 @@ struct WorkspaceFiles {
     paths: Vec<PathBuf>,
     /// Files parsed on demand; shared cache entries keep their AST/source.
     parsed: HashMap<PathBuf, Arc<IndexedFile>>,
+    /// Reverse dependency map: imported module path -> set of importing file paths.
+    /// Built lazily on first `files_importing` call; invalidated by scan/invalidate.
+    reverse_deps: HashMap<PathBuf, HashSet<PathBuf>>,
+    /// Whether `reverse_deps` reflects the current set of parsed files.
+    reverse_deps_dirty: bool,
 }
 
 pub struct WorkspaceIndex {
@@ -41,6 +47,8 @@ impl WorkspaceIndex {
             files: Mutex::new(WorkspaceFiles {
                 paths: Vec::new(),
                 parsed: HashMap::new(),
+                reverse_deps: HashMap::new(),
+                reverse_deps_dirty: true,
             }),
         }
     }
@@ -77,6 +85,9 @@ impl WorkspaceIndex {
 
     /// (Re)scan the workspace roots for `.mcl` / `.mcs` files. This only walks
     /// directories and stats candidates: no file is read or parsed here.
+    /// Parsed entries for files that remain indexed are retained; entries for
+    /// deleted files are dropped. The reverse dependency map is marked dirty
+    /// and rebuilt lazily on the next `files_importing` call.
     pub fn scan(&self) {
         let roots = self.roots();
         let mut paths = BTreeSet::new();
@@ -85,8 +96,14 @@ impl WorkspaceIndex {
             scan_dir(root, &mut seen_dirs, &mut paths);
         }
         if let Ok(mut files) = self.files.lock() {
-            files.paths = paths.into_iter().collect();
-            files.parsed.clear();
+            let new_paths: Vec<PathBuf> = paths.into_iter().collect();
+            // Drop parsed entries for files no longer indexed, but retain
+            // entries for unchanged files (avoids re-parsing on rescan).
+            files
+                .parsed
+                .retain(|path, _| new_paths.binary_search(path).is_ok());
+            files.paths = new_paths;
+            files.reverse_deps_dirty = true;
         }
     }
 
@@ -102,6 +119,13 @@ impl WorkspaceIndex {
         };
         for path in paths {
             files.parsed.remove(path);
+            // Remove this path from reverse_deps values (it may be an importer
+            // of other modules) and as a key (it may be an imported module).
+            files.reverse_deps.retain(|_, importers| {
+                importers.remove(path);
+                !importers.is_empty()
+            });
+            files.reverse_deps.remove(path);
             if let Ok(pos) = files.paths.binary_search(path) {
                 files.paths.remove(pos);
             }
@@ -111,6 +135,7 @@ impl WorkspaceIndex {
                 }
             }
         }
+        files.reverse_deps_dirty = true;
     }
 
     /// Every indexed path (sorted), without reading or parsing any file.
@@ -134,7 +159,9 @@ impl WorkspaceIndex {
         out
     }
 
-    fn parsed_file(&self, path: &Path) -> Option<Arc<IndexedFile>> {
+    /// Return the cached parsed file for `path`, parsing it lazily if needed
+    /// and not already indexed. Returns `None` if `path` is not an indexed path.
+    pub fn parsed_file(&self, path: &Path) -> Option<Arc<IndexedFile>> {
         if let Ok(files) = self.files.lock() {
             if let Some(file) = files.parsed.get(path) {
                 return Some(Arc::clone(file));
@@ -153,6 +180,61 @@ impl WorkspaceIndex {
             }
         }
         Some(file)
+    }
+
+    /// Build the reverse dependency map from all currently indexed files.
+    /// Parses each indexed file (through the shared mtime cache) to scan its
+    /// imports. Called under `files` lock with `roots` already cloned
+    /// (lock order: roots -> files).
+    fn build_reverse_deps_locked(files: &mut WorkspaceFiles, roots: &[PathBuf]) {
+        files.reverse_deps.clear();
+        for path in &files.paths {
+            let loaded = match crate::imports::module_with_source(path) {
+                Some(l) => l,
+                None => continue,
+            };
+            for item in &loaded.ast.items {
+                if let crate::ast::AstItem::Import(imp) = item {
+                    let resolved = resolve_user_import_with_roots(path, &imp.module, roots);
+                    if let Some(resolved) = resolved {
+                        let canon = Self::canonicalize_path(&resolved);
+                        files
+                            .reverse_deps
+                            .entry(canon)
+                            .or_default()
+                            .insert(path.clone());
+                    }
+                }
+            }
+        }
+        files.reverse_deps_dirty = false;
+    }
+
+    /// Return the indexed file paths that import `target` (a canonicalized
+    /// module path). Builds the reverse dependency map lazily on first call
+    /// and after any scan/invalidate.
+    pub fn files_importing(&self, target: &Path) -> Vec<PathBuf> {
+        let target_canon = Self::canonicalize_path(target);
+        let roots = self.roots().clone();
+        let mut files = match self.files.lock() {
+            Ok(f) => f,
+            Err(_) => return Vec::new(),
+        };
+        if files.reverse_deps_dirty {
+            Self::build_reverse_deps_locked(&mut files, &roots);
+        }
+        files
+            .reverse_deps
+            .get(&target_canon)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
+    /// Canonicalize a path for identity comparisons.
+    fn canonicalize_path(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 }
 

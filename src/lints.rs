@@ -702,9 +702,9 @@ fn collect_external_uses(
     }
 
     if let Some(workspace) = workspace {
-        // Load files lazily and skip open/current buffers before reading them
-        // from disk. This also lets us stop as soon as all candidates are found.
-        for path in workspace.paths() {
+        // Only inspect files that (per the reverse dependency map) actually
+        // import the current module, instead of scanning every workspace file.
+        for path in workspace.files_importing(&current_path) {
             if !seen.insert(canonical_path(&path)) {
                 continue;
             }

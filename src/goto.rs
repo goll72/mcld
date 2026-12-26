@@ -372,15 +372,18 @@ fn collect_importer_uses(
 
     // Indexed workspace files not already open in the editor.
     if let Some(ws) = workspace {
-        for (path, file) in ws.entries() {
+        // Only inspect files that (per the reverse dependency map) actually
+        // import the defining module, instead of scanning every workspace file.
+        // Use the cached parsed AST when available to avoid re-parsing.
+        for path in ws.files_importing(def_path) {
             let canon = canonical_path(&path);
             if !seen.insert(canon) {
                 continue;
             }
-            if !file_imports_module(&path, &file.ast, &def_canon, &roots) {
-                continue;
-            }
             let Ok(uri) = async_lsp::lsp_types::Url::from_file_path(&path) else {
+                continue;
+            };
+            let Some(file) = ws.parsed_file(&path) else {
                 continue;
             };
             let other_imports =

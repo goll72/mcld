@@ -8,6 +8,7 @@
 //! sigils on reference and stateful uses.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_lsp::lsp_types::{Position, Range, TextEdit, Url, WorkspaceEdit};
 
@@ -205,7 +206,7 @@ pub fn rename_in_workspace_result(
     else {
         return Ok(None);
     };
-    validate_rename_target(stdlib, doc, &target, new_name, open_docs)?;
+    validate_rename_target(stdlib, doc, &target, new_name, workspace, open_docs)?;
     if target.locations.is_empty() {
         return Ok(None);
     }
@@ -248,13 +249,14 @@ fn validate_rename_target(
     request_doc: &Document,
     target: &goto::RenameTarget,
     new_name: &str,
+    workspace: Option<&WorkspaceIndex>,
     open_docs: &[(&Url, &Document)],
 ) -> Result<(), String> {
     if target.name == new_name {
         return Ok(());
     }
-    validate_defining_document(stdlib, request_doc, target, new_name, open_docs)?;
-    validate_imported_documents(stdlib, request_doc, target, new_name, open_docs)?;
+    validate_defining_document(stdlib, request_doc, target, new_name, workspace, open_docs)?;
+    validate_imported_documents(stdlib, request_doc, target, new_name, workspace, open_docs)?;
     Ok(())
 }
 
@@ -263,6 +265,7 @@ fn validate_defining_document(
     request_doc: &Document,
     target: &goto::RenameTarget,
     new_name: &str,
+    workspace: Option<&WorkspaceIndex>,
     open_docs: &[(&Url, &Document)],
 ) -> Result<(), String> {
     if same_path(&target.definition_path, &request_doc.path) {
@@ -274,7 +277,17 @@ fn validate_defining_document(
         }
     }
 
-    let loaded = crate::imports::module_with_source(&target.definition_path)
+    // Prefer the workspace-cached parsed module (avoids re-parsing a module
+    // already loaded into the index); fall back to the on-disk parse cache.
+    let loaded = workspace
+        .and_then(|ws| ws.parsed_file(&target.definition_path))
+        .map(|file| crate::imports::LoadedModule {
+            path: target.definition_path.clone(),
+            ast: file.ast.clone(),
+            source: file.source.clone(),
+            comments: Arc::new(Vec::new()),
+        })
+        .or_else(|| crate::imports::module_with_source(&target.definition_path))
         .ok_or_else(|| "cannot read the defining module for rename validation".to_string())?;
     let url = Url::from_file_path(&target.definition_path)
         .map_err(|_| "defining module has an invalid file URI".to_string())?;
@@ -306,6 +319,7 @@ fn validate_imported_documents(
     request_doc: &Document,
     target: &goto::RenameTarget,
     new_name: &str,
+    workspace: Option<&WorkspaceIndex>,
     open_docs: &[(&Url, &Document)],
 ) -> Result<(), String> {
     let mut by_uri: HashMap<Url, Vec<Range>> = HashMap::new();
@@ -332,7 +346,16 @@ fn validate_imported_documents(
         let path = uri
             .to_file_path()
             .map_err(|_| "cannot validate rename in a non-file document".to_string())?;
-        let loaded = crate::imports::module_with_source(&path)
+        // Prefer the workspace-cached parsed module; fall back to disk.
+        let loaded = workspace
+            .and_then(|ws| ws.parsed_file(&path))
+            .map(|file| crate::imports::LoadedModule {
+                path: path.clone(),
+                ast: file.ast.clone(),
+                source: file.source.clone(),
+                comments: Arc::new(Vec::new()),
+            })
+            .or_else(|| crate::imports::module_with_source(&path))
             .ok_or_else(|| "cannot read an importing module for rename validation".to_string())?;
         let owned = Document::new(uri.clone(), path, loaded.source.as_ref());
         validate_imported_document(stdlib, &owned, target, new_name, &ranges)?;
