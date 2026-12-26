@@ -1,6 +1,6 @@
-# mcld — Monocurl Language Server
+# mcld
 
-`mcld` is a language server for Monocurl scene (`.mcs`) and library (`.mcl`)
+mcld is a language server for Monocurl scene (`.mcs`) and library (`.mcl`)
 files. It is built in Rust on [async-lsp](https://github.com/oxalica/async-lsp),
 uses a [tree-sitter grammar](https://github.com/goll72/tree-sitter-monocurl) for
 incremental parsing, and embeds a copy of the Monocurl standard library.
@@ -11,8 +11,11 @@ incremental parsing, and embeds a copy of the Monocurl standard library.
 # LSP server over stdio (for editors)
 mcld
 
-# One-shot parse and lint check of a file
+# Parse a file for syntax errors, check and report lints
 mcld check path/to/file.mcl
+
+# Format a file in-place to follow existing Monocurl conventions
+mcld fmt -i path/to/file.mcl
 ```
 
 ## Features
@@ -56,7 +59,7 @@ mcld check path/to/file.mcl
 
 ### Live Bridge
 
-`mcld` discovers a running Monocurl desktop app over its local JSON-RPC socket,
+mcld discovers a running Monocurl desktop app over its local JSON-RPC socket,
 syncs open/edited buffers for live previews, merges app compile/runtime
 diagnostics and `print` transcript entries into `publishDiagnostics`,
 reconnects across app restarts, exposes `workspace/executeCommand` actions, and
@@ -108,7 +111,8 @@ file boundaries, and workspace symbols include them.
 ## Development
 
 ```sh
-cargo test              # unit + integration tests (drives the real binary over stdio)
+# unit, integration, regression tests
+cargo test
 cargo check --all-targets
 cargo fmt --check
 ```
