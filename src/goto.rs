@@ -825,6 +825,23 @@ pub fn occurrences(
                         .collect();
                 }
                 (hit.name.clone(), None, false)
+            } else if let Some(_) =
+                crate::imports::module_exporting(&doc.imports(stdlib), &hit.name)
+            {
+                // Imported user-module symbol: highlight all uses in the
+                // current document that reference this imported symbol
+                // (not a local definition). The definition lives in another
+                // file and cannot be highlighted here (its byte offsets are
+                // in a different document's coordinate system).
+                spans.extend(
+                    analysis
+                        .uses()
+                        .iter()
+                        .filter(|u| u.name == hit.name)
+                        .filter(|u| analysis.resolve_use(u).is_none())
+                        .map(|u| u.span),
+                );
+                (hit.name.clone(), None, false)
             } else {
                 return None;
             }
