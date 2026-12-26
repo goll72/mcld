@@ -62,6 +62,18 @@ fn doc_block_attaches_to_following_declaration() {
 }
 
 #[test]
+fn crlf_doc_comments_keep_cr_in_spans_but_not_documentation() {
+    let src = "## [overview]\r\n## Summary.\r\nlet f = |x| x\r\n";
+    let (comments, ast) = analyze(src);
+    assert!(comments.iter().all(|comment| comment.text.ends_with('\r')));
+    let docs = extract(src, &comments, &decls(&ast));
+    assert_eq!(
+        docs.get("f").and_then(|docs| docs.overview.as_deref()),
+        Some("Summary.")
+    );
+}
+
+#[test]
 fn doc_line_inside_multiline_string_does_not_attach() {
     // The `## [overview]` line is string content, not a comment.
     let src = "let s = [==[\nx\n## [overview] ]==]\nlet f = |x| x\n";

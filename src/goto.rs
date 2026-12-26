@@ -530,6 +530,11 @@ pub struct RenameTarget {
     /// Every `(uri, range)` occurrence to replace (full span; `rename` strips
     /// leading `&`/`$` sigils so reference/stateful syntax is preserved).
     pub locations: Vec<(async_lsp::lsp_types::Url, async_lsp::lsp_types::Range)>,
+    /// Source location of the definition being renamed. This lets the rename
+    /// validator analyze the defining module even when the request came from
+    /// an importing document.
+    pub definition_path: std::path::PathBuf,
+    pub definition_span: crate::ast::Span,
 }
 
 /// Resolve a renameable target at `position`, spanning the workspace when
@@ -577,6 +582,8 @@ pub fn rename_target_in_workspace(
                 name: def.name,
                 token: doc.byte_range_to_lsp(hit.span.start..hit.span.end),
                 locations,
+                definition_path: doc.path.clone(),
+                definition_span: def.span,
             })
         }
         Target::UserFile { name, path, span } => {
@@ -603,6 +610,8 @@ pub fn rename_target_in_workspace(
                 name,
                 token: doc.byte_range_to_lsp(hit.span.start..hit.span.end),
                 locations,
+                definition_path: path.clone(),
+                definition_span: span,
             })
         }
         Target::Stdlib { .. }
@@ -645,6 +654,13 @@ fn target_at(stdlib: &StdlibIndex, doc: &Document, byte: usize) -> Option<Target
     let hit = cursor::resolve(&doc.ast, byte)?;
     match hit.kind {
         HitKind::Use | HitKind::OperatorName => {
+            if let Some(def_idx) = analysis.use_at(byte).and_then(|usage| usage.def_idx) {
+                if let Some(definition) = analysis.definitions().get(def_idx) {
+                    return Some(Target::Local {
+                        def: definition.clone(),
+                    });
+                }
+            }
             if let Some(d) = analysis.resolve(&hit.name, byte) {
                 return Some(Target::Local { def: d.clone() });
             }

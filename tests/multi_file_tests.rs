@@ -420,3 +420,107 @@ fn unused_export_used_by_another_module_is_not_reported() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn underscore_prefix_quickfix_renames_across_workspace() {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir =
+        std::env::temp_dir().join(format!("mcld-underscore-rename-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib_path = dir.join("lib.mcl");
+    let main_path = dir.join("main.mcl");
+    let lib_src = "let _helper = 1\nlet result = _helper\n";
+    let main_src = "import lib\nlet local = _helper\n";
+    std::fs::write(&lib_path, lib_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let ws = mcld::workspace::WorkspaceIndex::new();
+    ws.set_roots(vec![dir.clone()]);
+    ws.scan();
+    let stdlib = StdlibIndex::build();
+    let lib_doc = doc_for_path(&lib_path, lib_src);
+    let main_doc = doc_for_path(&main_path, main_src);
+    let lib_url = lib_doc.url.clone();
+    let main_url = main_doc.url.clone();
+    let borrowed = [(&lib_url, &lib_doc), (&main_url, &main_doc)];
+    let diagnostics = lints::compute(&lib_doc, &stdlib, &None);
+    let cursor = lib_src.rfind("_helper").unwrap();
+    let context = mcld::code_actions::Context {
+        diagnostics: &diagnostics,
+        only: None,
+        cursor_byte: cursor,
+    };
+    let actions = mcld::code_actions::compute_with_roots_and_workspace(
+        &lib_doc,
+        &stdlib,
+        Some(&context),
+        &ws.paths(),
+        Some(&ws),
+        &borrowed,
+    );
+    let fix = actions
+        .iter()
+        .find(|action| action.code == Some("mcld/underscore-prefix-used"))
+        .expect("workspace underscore-prefix quickfix");
+    assert!(fix.command.is_none());
+    let edit = fix
+        .workspace_edit
+        .as_ref()
+        .expect("cross-file workspace edit");
+    let changes = edit.changes.as_ref().unwrap();
+    assert!(changes.contains_key(&lib_doc.url));
+    assert!(changes.contains_key(&main_doc.url));
+
+    fn apply(doc: &Document, source: &str, edit: &async_lsp::lsp_types::WorkspaceEdit) -> String {
+        let mut edits: Vec<_> = edit
+            .changes
+            .as_ref()
+            .unwrap()
+            .get(&doc.url)
+            .into_iter()
+            .flatten()
+            .map(|edit| {
+                (
+                    doc.position_to_byte(edit.range.start),
+                    doc.position_to_byte(edit.range.end),
+                    edit.new_text.clone(),
+                )
+            })
+            .collect();
+        edits.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut result = source.to_string();
+        for (start, end, replacement) in edits {
+            result.replace_range(start..end, &replacement);
+        }
+        result
+    }
+    assert_eq!(
+        apply(&lib_doc, lib_src, edit),
+        "let helper = 1\nlet result = helper\n"
+    );
+    assert_eq!(
+        apply(&main_doc, main_src, edit),
+        "import lib\nlet local = helper\n"
+    );
+
+    let unsafe_src = "import lib\nlet helper = 10\nlet local = _helper\n";
+    let unsafe_doc = doc_for_path(&main_path, unsafe_src);
+    let unsafe_url = unsafe_doc.url.clone();
+    let unsafe_borrowed = [(&lib_url, &lib_doc), (&unsafe_url, &unsafe_doc)];
+    let position = byte_offset_to_position(&lib_doc.rope, lib_src.rfind("_helper").unwrap());
+    assert!(
+        mcld::rename::rename_in_workspace_result(
+            &stdlib,
+            &lib_doc,
+            position,
+            "helper",
+            Some(&ws),
+            &unsafe_borrowed,
+        )
+        .is_err(),
+        "an importer's local helper must not capture the renamed import"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

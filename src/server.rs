@@ -1566,10 +1566,17 @@ impl LanguageServer for Backend {
         let context = params.context;
         Box::pin(async move {
             let st = state.read().await;
-            let Some(shared) = docs.get(&text_document.uri) else {
+            let open = docs.entries();
+            let mut locked: Vec<(lsp_types::Url, std::sync::RwLockReadGuard<'_, Document>)> =
+                Vec::with_capacity(open.len());
+            for (uri, shared) in &open {
+                locked.push((uri.clone(), shared.read()));
+            }
+            let Some((_, doc)) = locked.iter().find(|(uri, _)| uri == &text_document.uri) else {
                 return Ok(None);
             };
-            let doc = shared.read();
+            let borrowed: Vec<(&lsp_types::Url, &Document)> =
+                locked.iter().map(|(uri, doc)| (uri, &**doc)).collect();
             let cursor_byte = doc.position_to_byte(range.start);
             let ctx = crate::code_actions::Context {
                 diagnostics: &context.diagnostics,
@@ -1577,13 +1584,15 @@ impl LanguageServer for Backend {
                 cursor_byte,
             };
             let workspace_paths = st.workspace.paths();
-            let actions = crate::code_actions::compute_with_roots(
-                &doc,
+            let actions = crate::code_actions::compute_with_roots_and_workspace(
+                doc,
                 &st.stdlib,
                 Some(&ctx),
                 &workspace_paths,
+                Some(&st.workspace),
+                &borrowed,
             );
-            let result = crate::code_actions::to_lsp_actions(&doc, actions);
+            let result = crate::code_actions::to_lsp_actions(doc, actions);
             Ok(Some(result))
         })
     }
@@ -1904,14 +1913,17 @@ impl LanguageServer for Backend {
             };
             let borrowed: Vec<(&lsp_types::Url, &Document)> =
                 locked.iter().map(|(u, d)| (u, &**d)).collect();
-            Ok(crate::rename::rename_in_workspace(
+            match crate::rename::rename_in_workspace_result(
                 &st.stdlib,
                 doc,
                 position,
                 &new_name,
                 Some(&st.workspace),
                 &borrowed,
-            ))
+            ) {
+                Ok(edit) => Ok(edit),
+                Err(message) => Err(ResponseError::new(ErrorCode::INVALID_PARAMS, message)),
+            }
         })
     }
 

@@ -15,6 +15,7 @@ pub const LINT_CODES: &[&str] = &[
     "mcld/constant-condition",
     "mcld/default-lvalue-ref",
     "mcld/destructuring",
+    "mcld/duplicate-argument",
     "mcld/duplicate-pattern",
     "mcld/expression-unused",
     "mcld/lambda-capture",
@@ -35,6 +36,8 @@ pub const LINT_CODES: &[&str] = &[
     "mcld/unknown-name",
     "mcld/unreachable",
     "mcld/unresolved-import",
+    "mcld/underscore-prefix-used",
+    "mcld/underscore-used",
     "mcld/unused",
     "mcld/unused-import",
 ];
@@ -63,6 +66,9 @@ pub fn explanation(code: &str) -> Option<&'static str> {
         }
         "mcld/default-lvalue-ref" => "Checks reference (`&`) usage in lambda default arguments.",
         "mcld/destructuring" => "Checks destructuring patterns and literal-list arity.",
+        "mcld/duplicate-argument" => {
+            "Warns when a lambda or operator argument list binds the same name more than once. The discard binding `_` may be repeated."
+        }
         "mcld/duplicate-pattern" => {
             "Warns when a destructuring pattern binds the same name more than once."
         }
@@ -97,6 +103,12 @@ pub fn explanation(code: &str) -> Option<&'static str> {
             "Warns about code that cannot be reached after a terminating statement."
         }
         "mcld/unresolved-import" => "Reports imports whose modules cannot be resolved.",
+        "mcld/underscore-prefix-used" => {
+            "Notes when a binding whose name starts with `_` is referenced; such names are intended to remain unused."
+        }
+        "mcld/underscore-used" => {
+            "Warns when a binding named exactly `_` is referenced. Rename the binding instead of using the discard name."
+        }
         "mcld/unused" => "Warns about bindings that are never used.",
         "mcld/unused-import" => "Warns about explicit imports that are never used.",
         _ => return None,

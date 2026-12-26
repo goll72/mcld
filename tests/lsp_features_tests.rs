@@ -80,6 +80,40 @@ fn rename_respects_shadowing() {
 }
 
 #[test]
+fn rename_rejects_capture_of_an_existing_binding() {
+    let src = "let x = 2\nlet y = 3\n\nlet u = 5 * x + 7 * y\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let pos = pos_at_in(&doc, "let y", "let ".len());
+    assert!(
+        mcld::rename::rename(&stdlib, &doc, pos, "x").is_none(),
+        "renaming y to x would capture the existing use of x"
+    );
+    assert!(
+        mcld::rename::rename_in_workspace_result(&stdlib, &doc, pos, "x", None, &[]).is_err(),
+        "the LSP-facing path reports the semantic rename failure"
+    );
+}
+
+#[test]
+fn rename_rejects_nested_capture_but_allows_safe_shadowing() {
+    let stdlib = StdlibIndex::build();
+    let capturing = doc_for("let x = 1\nlet f = |y| x + y\n");
+    let pos = pos_at_in(&capturing, "|y|", 1);
+    assert!(
+        mcld::rename::rename(&stdlib, &capturing, pos, "x").is_none(),
+        "the outer x use would be captured by the renamed lambda argument"
+    );
+
+    let safe = doc_for("let x = 1\nlet f = |y| y\nprint x\n");
+    let pos = pos_at_in(&safe, "|y|", 1);
+    assert!(
+        mcld::rename::rename(&stdlib, &safe, pos, "x").is_some(),
+        "shadowing an outer binding is safe when no outer use is captured"
+    );
+}
+
+#[test]
 fn rename_mesh_leader_name_only() {
     let src = "mesh ball = Circle(1)\nlet x = ball\n";
     let doc = doc_for(src);

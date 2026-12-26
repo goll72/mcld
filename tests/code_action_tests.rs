@@ -16,6 +16,32 @@ fn actions_for(src: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn apply_workspace_edit(
+    doc: &Document,
+    source: &str,
+    edit: &async_lsp::lsp_types::WorkspaceEdit,
+) -> String {
+    let changes = edit.changes.as_ref().expect("workspace edit changes");
+    let mut edits: Vec<(usize, usize, String)> = changes
+        .get(&doc.url)
+        .into_iter()
+        .flatten()
+        .map(|edit| {
+            (
+                doc.position_to_byte(edit.range.start),
+                doc.position_to_byte(edit.range.end),
+                edit.new_text.clone(),
+            )
+        })
+        .collect();
+    edits.sort_by(|left, right| right.0.cmp(&left.0));
+    let mut result = source.to_string();
+    for (start, end, replacement) in edits {
+        result.replace_range(start..end, &replacement);
+    }
+    result
+}
+
 #[test]
 fn var_to_let_and_unused_prefix() {
     let src = "var v = 1\nlet x = v\n";
@@ -630,6 +656,71 @@ fn organize_imports_preserves_crlf_when_sorting() {
     assert_eq!(org.new_text, "import std.a\r\nimport std.z");
 }
 
+#[test]
+fn organize_imports_preserves_crlf_comment_lines() {
+    let src = "import std.z\r\n# z docs\r\nimport std.a\r\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let doc = Document::new(url, std::path::PathBuf::from("/tmp/x.mcl"), src);
+    let stdlib = StdlibIndex::build();
+    let c = ctx(&[], src.find("std.z").unwrap());
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let org = actions
+        .iter()
+        .find(|action| action.kind == code_actions::ActionKind::OrganizeImports)
+        .expect("organize imports action with a CRLF comment line");
+    assert!(org.new_text.contains("# z docs\r\n"), "{}", org.new_text);
+    assert!(!org.new_text.contains("\r\r"), "{}", org.new_text);
+}
+
+#[test]
+fn organize_imports_preserves_comment_cr_without_final_newline() {
+    let src = "import std.z # z docs\r\nimport std.a";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let doc = Document::new(url.clone(), path.clone(), src);
+    let stdlib = StdlibIndex::build();
+    let c = ctx(&[], src.find("std.z").unwrap());
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let org = actions
+        .iter()
+        .find(|action| action.kind == code_actions::ActionKind::OrganizeImports)
+        .expect("organize imports action");
+    let edited = format!("{}{}{}", &src[..org.start], org.new_text, &src[org.end..]);
+    let reparsed = Document::new(url, path, &edited);
+    assert!(
+        reparsed
+            .comments
+            .iter()
+            .any(|comment| comment.text == "# z docs\r"),
+        "comment CR must survive the edit: {edited:?}"
+    );
+}
+
+#[test]
+fn organize_imports_does_not_duplicate_comment_cr_before_suffix() {
+    let src = "import std.z # z docs\r\nimport std.a\r\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let doc = Document::new(url.clone(), path.clone(), src);
+    let stdlib = StdlibIndex::build();
+    let c = ctx(&[], src.find("std.z").unwrap());
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let org = actions
+        .iter()
+        .find(|action| action.kind == code_actions::ActionKind::OrganizeImports)
+        .expect("organize imports action");
+    let edited = format!("{}{}{}", &src[..org.start], org.new_text, &src[org.end..]);
+    assert!(!edited.contains("\r\r"), "duplicate CR: {edited:?}");
+    let reparsed = Document::new(url, path, &edited);
+    assert!(
+        reparsed
+            .comments
+            .iter()
+            .any(|comment| comment.text == "# z docs\r"),
+        "comment text must remain unchanged: {edited:?}"
+    );
+}
+
 /// Already-sorted, unique imports need no organize-imports action.
 #[test]
 fn organize_imports_noop_when_sorted() {
@@ -645,5 +736,199 @@ fn organize_imports_noop_when_sorted() {
             .all(|a| a.kind != code_actions::ActionKind::OrganizeImports),
         "{:?}",
         actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn unused_lambda_argument_prefix_action_uses_definition_resolution() {
+    let src = "let f = |x| 1\nlet x = 2\nprint f(3)\nprint x\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let doc = Document::new(url.clone(), path.clone(), src);
+    let stdlib = StdlibIndex::build();
+    let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
+    let unused = diagnostics
+        .iter()
+        .find(|d| {
+            d.message == "unused 'x'"
+                && matches!(&d.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/unused")
+        })
+        .expect("unused lambda argument diagnostic");
+    let cursor = doc.position_to_byte(unused.range.start);
+    let c = ctx(&diagnostics, cursor);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let fix = actions
+        .iter()
+        .find(|a| a.code == Some("mcld/unused") && a.new_text == "_x")
+        .expect("unused lambda argument quickfix");
+    let argument = src.find("|x|").unwrap() + 1;
+    assert_eq!((fix.start, fix.end), (argument, argument + 1));
+
+    let mut fixed = src.to_string();
+    fixed.replace_range(fix.start..fix.end, &fix.new_text);
+    assert!(fixed.contains("let f = |_x| 1"), "{fixed}");
+    let fixed_doc = Document::new(url, path, &fixed);
+    let fixed_diagnostics = mcld::lints::compute(&fixed_doc, &stdlib, &None);
+    assert!(
+        !fixed_diagnostics.iter().any(|d| d.message == "unused 'x'"),
+        "{fixed_diagnostics:?}"
+    );
+}
+
+#[test]
+fn prefixed_underscore_rename_updates_definition_and_all_uses() {
+    let src = "let f = |_value| { print _value; print _value; return nil; }\nprint f(1)\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let doc = Document::new(url, path, src);
+    let stdlib = StdlibIndex::build();
+    let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
+    // Invoke from the second reference to exercise definition-based matching.
+    let use_start = src.rfind("print _value").unwrap() + "print ".len();
+    let c = ctx(&diagnostics, use_start);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let fix = actions
+        .iter()
+        .find(|a| a.code == Some("mcld/underscore-prefix-used"))
+        .expect("prefixed underscore rename quickfix");
+    assert_eq!(fix.new_text, "value");
+    assert!(fix.preferred);
+    assert_eq!(
+        fix.diagnostic.as_ref().unwrap().range.start.character,
+        doc.byte_offset_to_position(use_start).character
+    );
+    let workspace_edit = fix.workspace_edit.as_ref().expect("rename workspace edit");
+    let edit_count = workspace_edit
+        .changes
+        .as_ref()
+        .unwrap()
+        .get(&doc.url)
+        .map_or(0, Vec::len);
+    assert_eq!(edit_count, 3, "definition plus two resolved uses");
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| a.code == Some("mcld/underscore-prefix-used"))
+            .count(),
+        1,
+        "one action per binding, not one per use"
+    );
+
+    let fixed = apply_workspace_edit(&doc, src, workspace_edit);
+    assert_eq!(
+        fixed,
+        "let f = |value| { print value; print value; return nil; }\nprint f(1)\n"
+    );
+    let fixed_doc = Document::new(
+        Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap(),
+        std::path::PathBuf::from("/tmp/x.mcl"),
+        &fixed,
+    );
+    let fixed_diagnostics = mcld::lints::compute(&fixed_doc, &stdlib, &None);
+    assert!(
+        !fixed_diagnostics.iter().any(|d| {
+            matches!(&d.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/underscore-prefix-used")
+        }),
+        "{fixed_diagnostics:?}"
+    );
+}
+
+#[test]
+fn exact_underscore_rename_is_command_only_and_targets_the_resolved_use() {
+    let src = "let f = |_, _| { print _; return nil; }\nprint f(0, 10)\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let doc = Document::new(url, path, src);
+    let stdlib = StdlibIndex::build();
+    let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
+    let use_start = src.find("print _").unwrap() + "print ".len();
+    let c = ctx(&diagnostics, use_start);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let fix = actions
+        .iter()
+        .find(|a| a.code == Some("mcld/underscore-used"))
+        .expect("exact underscore rename command");
+    assert!(!fix.apply_edit);
+    let command = fix.command.as_ref().expect("rename command");
+    assert_eq!(command.command, "mcld/rename");
+    let arguments = command.arguments.as_ref().expect("rename arguments");
+    assert_eq!(arguments[0]["position"]["line"], 0);
+    assert_eq!(
+        arguments[0]["position"]["character"],
+        doc.byte_offset_to_position(use_start).character
+    );
+
+    let lsp = code_actions::to_lsp_actions(&doc, actions);
+    let action = lsp
+        .iter()
+        .find_map(|item| match item {
+            async_lsp::lsp_types::CodeActionOrCommand::CodeAction(action)
+                if action.title == "rename '_'" =>
+            {
+                Some(action)
+            }
+            _ => None,
+        })
+        .expect("LSP rename command action");
+    assert!(action.edit.is_none());
+    assert_eq!(
+        action.command.as_ref().map(|c| c.command.as_str()),
+        Some("mcld/rename")
+    );
+
+    // The command position resolves to the second `_` parameter (the one
+    // bound to 10), not to the first parameter or both parameters.
+    let occurrences =
+        mcld::goto::occurrences(&stdlib, &doc, doc.byte_offset_to_position(use_start))
+            .expect("rename occurrences");
+    let underscore_bytes: Vec<usize> = src.match_indices('_').map(|(i, _)| i).collect();
+    assert_eq!(occurrences.spans.len(), 2);
+    assert_eq!(occurrences.spans[0].start, underscore_bytes[1]);
+    assert_ne!(occurrences.spans[0].start, underscore_bytes[0]);
+}
+
+#[test]
+fn exported_prefixed_underscore_rename_uses_workspace_edit() {
+    let src = "let _value = 1\nprint _value\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let doc = Document::new(url, path, src);
+    let stdlib = StdlibIndex::build();
+    let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
+    let use_start = src.find("print _value").unwrap() + "print ".len();
+    let c = ctx(&diagnostics, use_start);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    let fix = actions
+        .iter()
+        .find(|a| a.code == Some("mcld/underscore-prefix-used"))
+        .expect("exported underscore rename quickfix");
+    assert!(fix.command.is_none());
+    let workspace_edit = fix.workspace_edit.as_ref().expect("workspace rename edit");
+    assert_eq!(
+        apply_workspace_edit(&doc, src, workspace_edit),
+        "let value = 1\nprint value\n"
+    );
+}
+
+#[test]
+fn underscore_prefix_quickfix_rejects_capture_instead_of_prompting() {
+    let src = "let x = 2\nlet _x = 3\nlet u = 5 * x + 7 * _x\n";
+    let url = Url::from_file_path(std::path::Path::new("/tmp/x.mcl")).unwrap();
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let doc = Document::new(url, path, src);
+    let stdlib = StdlibIndex::build();
+    let diagnostics = mcld::lints::compute(&doc, &stdlib, &None);
+    let use_start = src.rfind("_x").unwrap();
+    let c = ctx(&diagnostics, use_start);
+    let actions = code_actions::compute_with(&doc, &stdlib, Some(&c));
+    assert!(
+        actions
+            .iter()
+            .all(|action| action.code != Some("mcld/underscore-prefix-used")),
+        "an unsafe automatic rename must not fall back to a prompt: {:?}",
+        actions
+            .iter()
+            .map(|action| &action.title)
+            .collect::<Vec<_>>()
     );
 }

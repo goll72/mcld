@@ -506,6 +506,23 @@ fn plain_comments_stay_plain() {
 }
 
 #[test]
+fn crlf_comment_semantic_token_includes_carriage_return() {
+    let src = "# comment\r\n";
+    let doc = doc_for(src);
+    assert_eq!(doc.comments[0].text, "# comment\r");
+    let stdlib = StdlibIndex::build();
+    let tokens = build(&doc, &stdlib);
+    sorted_non_overlapping(&tokens, src);
+    let with_text = token_texts(&tokens, src);
+    assert!(
+        with_text
+            .iter()
+            .any(|(ty, text)| *ty == COMMENT && text == "# comment\r"),
+        "comment token must include the CR: {with_text:?}"
+    );
+}
+
+#[test]
 fn semantic_tokens_classify_imported_user_symbols() {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

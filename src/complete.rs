@@ -255,7 +255,10 @@ fn doc_context(doc: &Document, byte: usize) -> DocCtx {
 }
 
 fn comment_content(text: &str) -> &str {
-    text.trim_start().trim_start_matches("##").trim_start()
+    let content = text.trim_start().trim_start_matches("##").trim_start();
+    // Comment tokens include the CR in CRLF; it is not part of the
+    // documentation directive or section name being matched.
+    content.strip_suffix('\r').unwrap_or(content)
 }
 
 fn only_whitespace_between(source: &str, from: usize, to: usize) -> bool {

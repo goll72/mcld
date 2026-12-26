@@ -56,6 +56,35 @@ fn lambdas_patterns_and_multiline_parentheses_are_stable() {
 }
 
 #[test]
+fn expression_lambda_body_does_not_force_short_arguments_to_break() {
+    let source = "let f = |x, y| some_function_with_a_very_long_name(x, y, third_argument, fourth_argument, fifth_argument, sixth_argument, seventh_argument)\n";
+    let formatted = assert_idempotent(source);
+    assert!(
+        formatted.contains("let f =\n    |x, y|\n    some_function_with_a_very_long_name("),
+        "short arguments must remain on one line: {formatted}"
+    );
+    assert!(!formatted.contains("|\n    x,"), "{formatted}");
+}
+
+#[test]
+fn over_width_lambda_arguments_still_break() {
+    let source = "let f = |first_argument_with_a_long_name, second_argument_with_a_long_name, third_argument_with_a_long_name, fourth_argument_with_a_long_name| x + y\n";
+    let formatted = assert_idempotent(source);
+    assert!(
+        formatted.contains("first_argument_with_a_long_name,\n"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("second_argument_with_a_long_name,\n"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("third_argument_with_a_long_name,\n"),
+        "{formatted}"
+    );
+}
+
+#[test]
 fn comments_semicolons_and_multiline_literals_are_preserved() {
     let source = "## [overview]\n## A value.\nlet x=1 # trailing\nlet y = a + # plus\n    b\nif (x) { print 1 } # between\nelse { print 2 }\nlet z=[=[\n  hello  \nworld\n]=]\n";
     let formatted = assert_idempotent(source);
@@ -144,6 +173,66 @@ fn invalid_empty_and_line_ending_options_are_conservative() {
 
     let crlf = assert_idempotent("let   x=1\r\nprint   x\r\n");
     assert_eq!(crlf, "let x = 1\r\nprint x\r\n");
+}
+
+#[test]
+fn revised_binary_operators_can_break_after_operator() {
+    for operator in ["*", "/", "//", "^", ".."] {
+        let names = [
+            "first_long_operand",
+            "first_long_operand",
+            "first_long_operand",
+            "first_long_operand",
+            "first_long_operand",
+            "first_long_operand",
+            "second_long_operand",
+        ];
+        let separator = format!(" {operator}\n");
+        let source = format!("let result = {}\n", names.join(&separator));
+        let formatted = assert_idempotent(&source);
+        assert!(
+            formatted.contains(&separator),
+            "operator {operator:?} should have a legal break: {formatted:?}"
+        );
+        assert!(
+            formatted.lines().all(|line| line.chars().count() <= 120),
+            "operator {operator:?} exceeded the line width: {formatted:?}"
+        );
+    }
+}
+
+#[test]
+fn revised_unary_operators_can_break_without_changing_flat_style() {
+    for (prefix, operand_len, operator) in [("not ", 115, "not"), ("-", 116, "-")] {
+        let source = format!("let x = {prefix}{}\n", "x".repeat(operand_len));
+        let formatted = assert_idempotent(&source);
+        assert!(
+            formatted.contains(&format!("{operator}\n")),
+            "unary {operator:?} should have a legal break: {formatted:?}"
+        );
+        assert!(
+            formatted.lines().all(|line| line.chars().count() <= 120),
+            "unary {operator:?} exceeded the line width: {formatted:?}"
+        );
+    }
+    assert_eq!(format("let x = not y\n").unwrap(), "let x = not y\n");
+    assert_eq!(format("let x = -y\n").unwrap(), "let x = -y\n");
+}
+
+#[test]
+fn crlf_comments_are_preserved_without_duplicate_cr() {
+    let source = "let   x=1\r\n# middle\r\nprint   x # trailing\r\n";
+    let expected = "let x = 1\r\n# middle\r\nprint x # trailing\r\n";
+    assert_eq!(assert_idempotent(source), expected);
+
+    let no_final_newline = FormatOptions {
+        insert_final_newline: false,
+        ..FormatOptions::default()
+    };
+    assert_eq!(
+        format_with_options("let   x=1\r\n# comment\r\n", &no_final_newline).unwrap(),
+        "let x = 1\r\n# comment\r"
+    );
 }
 
 fn apply_edits(source: &str, edits: &[SourceEdit]) -> String {

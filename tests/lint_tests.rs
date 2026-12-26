@@ -10,14 +10,18 @@ fn messages(src: &str) -> Vec<String> {
 }
 
 fn messages_in(src: &str, ext: &str) -> Vec<String> {
+    diagnostics_in(src, ext)
+        .into_iter()
+        .map(|d| d.message)
+        .collect()
+}
+
+fn diagnostics_in(src: &str, ext: &str) -> Vec<async_lsp::lsp_types::Diagnostic> {
     let path = format!("/tmp/x.{ext}");
     let url = Url::from_file_path(std::path::Path::new(&path)).unwrap();
     let doc = Document::new(url, std::path::PathBuf::from(path), src);
     let stdlib = StdlibIndex::build();
     lints::compute(&doc, &stdlib, &None)
-        .into_iter()
-        .map(|d| d.message)
-        .collect()
 }
 
 #[test]
@@ -38,6 +42,47 @@ fn required_args_before_defaults() {
             .any(|m| m.contains("required arguments must come before default arguments")),
         "{msgs:?}"
     );
+}
+
+#[test]
+fn duplicate_lambda_and_operator_argument_bindings_are_reported() {
+    for source in [
+        "let f = |x, y, x| x\nprint f(1, 2, 3)\n",
+        "let f = operator |x, x| x\n",
+    ] {
+        let diagnostics = diagnostics_in(source, "mcl");
+        let duplicates: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                matches!(&diagnostic.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/duplicate-argument")
+            })
+            .collect();
+        assert_eq!(duplicates.len(), 1, "{diagnostics:?}");
+        assert!(duplicates[0]
+            .message
+            .contains("duplicate argument binding 'x'"));
+        assert_eq!(
+            duplicates[0].severity,
+            Some(async_lsp::lsp_types::DiagnosticSeverity::WARNING)
+        );
+        assert!(
+            !diagnostics.iter().any(|diagnostic| {
+                matches!(&diagnostic.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/redeclaration")
+            }),
+            "duplicate arguments should use their specific lint: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_discard_arguments_are_not_duplicate_argument_lints() {
+    let diagnostics = diagnostics_in(
+        "let f = |_, _| { print _; return nil; }\nprint f(0, 10)\n",
+        "mcl",
+    );
+    assert!(!diagnostics.iter().any(|diagnostic| {
+        matches!(&diagnostic.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/duplicate-argument")
+    }));
 }
 
 #[test]
@@ -501,6 +546,90 @@ fn wildcard_redeclaration_not_flagged() {
 }
 
 #[test]
+fn unused_lambda_argument_is_not_hidden_by_same_named_outer_use() {
+    let src = "let f = |x| 1\nlet x = 2\nprint f(3)\nprint x\n";
+    let diagnostics = diagnostics_in(src, "mcl");
+    let unused: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| {
+            d.message == "unused 'x'"
+                && matches!(&d.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/unused")
+        })
+        .collect();
+    assert_eq!(unused.len(), 1, "{diagnostics:?}");
+    assert_eq!(unused[0].range.start.line, 0, "{unused:?}");
+}
+
+#[test]
+fn exact_underscore_use_is_a_warning() {
+    let src = "let _ = 1\nprint _\n";
+    let diagnostics = diagnostics_in(src, "mcl");
+    let diagnostic = diagnostics
+        .iter()
+        .find(|d| {
+            matches!(&d.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/underscore-used")
+        })
+        .expect("exact underscore use diagnostic");
+    assert_eq!(
+        diagnostic.severity,
+        Some(async_lsp::lsp_types::DiagnosticSeverity::WARNING)
+    );
+    assert_eq!(diagnostic.range.start.line, 1);
+    assert!(!diagnostics.iter().any(|d| d.message == "unused '_'"));
+}
+
+#[test]
+fn prefixed_underscore_use_is_informational() {
+    let src = "let _value = 1\nprint _value\n";
+    let diagnostics = diagnostics_in(src, "mcl");
+    let diagnostic = diagnostics
+        .iter()
+        .find(|d| {
+            matches!(&d.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/underscore-prefix-used")
+        })
+        .expect("prefixed underscore use diagnostic");
+    assert_eq!(
+        diagnostic.severity,
+        Some(async_lsp::lsp_types::DiagnosticSeverity::INFORMATION)
+    );
+    assert_eq!(diagnostic.range.start.line, 1);
+}
+
+#[test]
+fn repeated_underscore_lambda_uses_the_last_binding() {
+    let src = "let f = |_, _| { print _; return nil; }\nprint f(0, 10)\n";
+    let diagnostics = diagnostics_in(src, "mcl");
+    let diagnostic = diagnostics
+        .iter()
+        .find(|d| {
+            matches!(&d.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/underscore-used")
+        })
+        .expect("the reference to the second underscore argument is a use");
+    assert_eq!(diagnostic.range.start.line, 0);
+
+    let path = std::path::PathBuf::from("/tmp/x.mcl");
+    let url = Url::from_file_path(&path).unwrap();
+    let doc = Document::new(url, path, src);
+    let stdlib = StdlibIndex::build();
+    let analysis = doc.analysis(&stdlib);
+    let usage = analysis
+        .uses()
+        .iter()
+        .find(|u| {
+            u.name == "_"
+                && &src[u.span.start..u.span.end] == "_"
+                && u.span.start > src.find("print _").unwrap()
+        })
+        .expect("print underscore use");
+    let definition = analysis
+        .resolve_use(usage)
+        .expect("resolved underscore argument");
+    let underscore_bytes: Vec<usize> = src.match_indices('_').map(|(i, _)| i).collect();
+    assert_eq!(definition.span.start, underscore_bytes[1]);
+    assert_ne!(definition.span.start, underscore_bytes[0]);
+}
+
+#[test]
 fn unused_inner_shadow_flagged_outer_not() {
     // Outer x is used after the if; inner x never used.
     let msgs = messages("let x = 1\nif (true) { let x = 2 }\nprint x\n");
@@ -833,6 +962,23 @@ fn severities_come_from_the_table() {
     assert_eq!(
         unknown.severity,
         Some(async_lsp::lsp_types::DiagnosticSeverity::WARNING)
+    );
+}
+
+#[test]
+fn power_operator_newline_uses_right_associative_precedence() {
+    let diagnostics = diagnostics_in("let x = 1 ^\n(2 ^ 3)\n", "mcl");
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d.message.starts_with("syntax error")),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            matches!(&diagnostic.code, Some(async_lsp::lsp_types::NumberOrString::String(code)) if code == "mcld/redundant-parens")
+        }),
+        "right-associative power parentheses should be redundant: {diagnostics:?}"
     );
 }
 

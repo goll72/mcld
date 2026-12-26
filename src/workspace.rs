@@ -45,6 +45,25 @@ impl WorkspaceIndex {
         }
     }
 
+    /// Build an index for an explicit set of files. This is useful for
+    /// callers that already have a workspace file list but no root index.
+    pub fn from_paths(paths: Vec<PathBuf>) -> Self {
+        let roots = paths
+            .iter()
+            .filter_map(|path| path.parent().map(Path::to_path_buf))
+            .collect();
+        let index = Self::new();
+        index.set_roots(roots);
+        if let Ok(mut files) = index.files.lock() {
+            files.paths = paths
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+        }
+        index
+    }
+
     /// Set the workspace roots (from `initialize`).
     pub fn set_roots(&self, roots: Vec<PathBuf>) {
         if let Ok(mut r) = self.roots.lock() {

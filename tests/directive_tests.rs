@@ -205,6 +205,42 @@ fn fmt_skip_preserves_only_the_target_item() {
 }
 
 #[test]
+fn fmt_skip_can_target_a_list_item() {
+    for directive in ["#[fmt::skip]", "##[fmt::skip]"] {
+        let source = format!("let x = [\n    {directive}\n    foo,\n    bar\n]\n");
+        let doc = doc_for(&source);
+        assert!(
+            !codes(&doc)
+                .iter()
+                .any(|code| code == "mcld/directive-unattached"),
+            "list item should be a directive target: {source}"
+        );
+        let directives = mcld::directives::collect(&doc);
+        let target = directives
+            .directives
+            .iter()
+            .find(|directive| directive.name == "fmt::skip")
+            .and_then(|directive| directive.target)
+            .expect("list item target");
+        assert_eq!(&source[target.start..target.end], "foo");
+
+        let formatted = mcld::formatting::format(&source).unwrap();
+        assert!(
+            formatted.contains(&format!("{directive}\n    foo")),
+            "the directive and its target must stay together: {formatted}"
+        );
+    }
+}
+
+#[test]
+fn blank_line_inside_a_list_still_detaches_a_directive() {
+    let source = "let x = [\n    #[fmt::skip]\n\n    foo,\n    bar\n]\n";
+    assert!(codes(&doc_for(source))
+        .iter()
+        .any(|code| code == "mcld/directive-unattached"));
+}
+
+#[test]
 fn directive_semantic_tokens_do_not_overlap() {
     let source = "#[suppress(\"mcld/unused\")]\nlet x = 1\n";
     let doc = doc_for(source);

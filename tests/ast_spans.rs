@@ -161,6 +161,22 @@ fn span_binary_covers_operands() {
 }
 
 #[test]
+fn power_binary_with_newline_preserves_operator_and_span() {
+    let src = "let x = 1 ^\n2\n";
+    let ast = parse(src);
+    let value = let_value(&ast);
+    assert_eq_span(value, src, "1 ^\n2");
+    match value {
+        Expression::Binary { lhs, op, rhs } => {
+            assert_eq!(*op, mcld::ast::BinaryOp::Power);
+            assert_eq_span(lhs, src, "1");
+            assert_eq_span(rhs, src, "2");
+        }
+        other => panic!("expected power binary, got {other:?}"),
+    }
+}
+
+#[test]
 fn span_parenthesized_covers_parens() {
     let src = "let x = (1 + 2)\n";
     let ast = parse(src);

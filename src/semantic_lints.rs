@@ -26,6 +26,7 @@ use crate::lints::make_diag_code;
 
 const PARAM_CONTEXT: &str = "mcld/param-context";
 const DUPLICATE_PATTERN: &str = "mcld/duplicate-pattern";
+const DUPLICATE_ARGUMENT: &str = "mcld/duplicate-argument";
 const EXPRESSION_UNUSED: &str = "mcld/expression-unused";
 const STATEFUL_RETURN: &str = "mcld/stateful-return";
 const STATEFUL_STORAGE: &str = "mcld/stateful-storage";
@@ -54,6 +55,27 @@ pub fn duplicate_patterns(ast: &Ast) -> Vec<(Span, String)> {
             if let Some(p) = pattern {
                 let mut seen = HashSet::new();
                 collect_duplicates(p, &mut seen, &mut out);
+            }
+        }
+    });
+    out
+}
+
+/// A duplicate binding in one lambda or operator argument list. The span is
+/// the duplicate occurrence (the second or later one). Repeated `_` bindings
+/// are intentional discard parameters and are not diagnosed.
+pub fn duplicate_arguments(ast: &Ast) -> Vec<(Span, String)> {
+    let mut out = Vec::new();
+    crate::ast::walk_events(ast, &mut |ev| {
+        if let WalkEvent::Expr(Expression::Lambda(lambda)) = ev {
+            let mut seen = HashSet::new();
+            for arg in &lambda.args {
+                if arg.name == "_" {
+                    continue;
+                }
+                if !seen.insert(arg.name.as_str()) {
+                    out.push((arg.name_span.unwrap_or(arg.span), arg.name.clone()));
+                }
             }
         }
     });
@@ -89,6 +111,16 @@ pub fn compute(ast: &Ast, doc: &Document, analysis: &Analysis) -> Vec<Diagnostic
             DiagnosticSeverity::ERROR,
             format!("duplicate binding pattern identifier '{name}'"),
             DUPLICATE_PATTERN,
+        ));
+    }
+
+    for (span, name) in duplicate_arguments(ast) {
+        out.push(make_diag_code(
+            doc,
+            span,
+            DiagnosticSeverity::WARNING,
+            format!("duplicate argument binding '{name}'"),
+            DUPLICATE_ARGUMENT,
         ));
     }
 

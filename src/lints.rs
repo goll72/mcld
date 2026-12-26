@@ -170,13 +170,16 @@ pub fn compute_with_workspace(
     // 3. Assignment to immutable binding (Error).
     check_assignments(&doc.ast, &analysis, doc, &mut diagnostics);
 
-    // 4. Redeclaration (Warning), pointing at the first declaration.
-    let duplicate_pattern_spans: std::collections::HashSet<crate::ast::Span> =
+    // 4. Redeclaration (Warning), pointing at the first declaration. Duplicate
+    // patterns and argument bindings have more specific diagnostics below;
+    // don't also report them as generic redeclarations.
+    let duplicate_binding_spans: std::collections::HashSet<crate::ast::Span> =
         crate::semantic_lints::duplicate_patterns(&doc.ast)
             .into_iter()
+            .chain(crate::semantic_lints::duplicate_arguments(&doc.ast))
             .map(|(span, _)| span)
             .collect();
-    for d in redeclaration(&analysis, doc, &duplicate_pattern_spans) {
+    for d in redeclaration(&analysis, doc, &duplicate_binding_spans) {
         diagnostics.push(d);
     }
 
@@ -184,6 +187,10 @@ pub fn compute_with_workspace(
     for d in unused_binding(&analysis, doc, stdlib, _root, workspace, open_docs) {
         diagnostics.push(d);
     }
+
+    // Underscore-prefixed bindings are intentionally unused. If one is
+    // referenced, report the use so the binding can be renamed instead.
+    diagnostics.extend(underscore_binding_uses(&analysis, doc));
 
     // 6. Unresolved import (Error).
     for d in unresolved_import(doc, stdlib, _root) {
@@ -292,6 +299,7 @@ fn severity_for(code: &str) -> DiagnosticSeverity {
         "mcld/unknown-name" => DiagnosticSeverity::WARNING,
         "mcld/line-too-long" => DiagnosticSeverity::WARNING,
         "mcld/redeclaration" => DiagnosticSeverity::WARNING,
+        "mcld/duplicate-argument" => DiagnosticSeverity::WARNING,
         "mcld/shadow-param" => DiagnosticSeverity::ERROR,
         "mcld/lambda-capture" => DiagnosticSeverity::ERROR,
         "mcld/assign-let" => DiagnosticSeverity::ERROR,
@@ -316,6 +324,8 @@ fn severity_for(code: &str) -> DiagnosticSeverity {
         | "mcld/unreachable"
         | "mcld/unknown-attribute"
         | "mcld/constant-condition" => DiagnosticSeverity::WARNING,
+        "mcld/underscore-used" => DiagnosticSeverity::WARNING,
+        "mcld/underscore-prefix-used" => DiagnosticSeverity::INFORMATION,
         "mcld/unused" | "mcld/unused-import" | "mcld/redundant-parens" => DiagnosticSeverity::HINT,
         _ => DiagnosticSeverity::HINT,
     }
@@ -505,14 +515,14 @@ fn check_assignments(
 fn redeclaration(
     analysis: &analysis::Analysis,
     doc: &Document,
-    duplicate_pattern_spans: &std::collections::HashSet<crate::ast::Span>,
+    duplicate_binding_spans: &std::collections::HashSet<crate::ast::Span>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<(usize, &str)> = std::collections::HashSet::new();
     for d in analysis.definitions() {
         // `_` is a wildcard/discard binding: repeated `let _ = ...` (notably
         // the unused-expression quickfix) is intentional, not a redeclaration.
-        if d.is_builtin || d.name == "_" || duplicate_pattern_spans.contains(&d.span) {
+        if d.is_builtin || d.name == "_" || duplicate_binding_spans.contains(&d.span) {
             continue;
         }
         if !seen.insert((d.scope_id, d.name.as_str())) {
@@ -541,6 +551,44 @@ fn redeclaration(
             }
             out.push(diag);
         }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Uses of intentionally-unused underscore bindings
+// ---------------------------------------------------------------------------
+
+/// Report references to local bindings whose names mark them as intentionally
+/// unused. Resolution through `Use::def_idx` is important here: a same-named
+/// binding in a sibling or nested scope must not be blamed for this use.
+fn underscore_binding_uses(analysis: &analysis::Analysis, doc: &Document) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for usage in analysis.uses() {
+        let Some(def_idx) = usage.def_idx else {
+            continue;
+        };
+        let Some(def) = analysis.definitions().get(def_idx) else {
+            continue;
+        };
+        if def.is_builtin || !def.name.starts_with('_') {
+            continue;
+        }
+        let (code, message) = if def.name == "_" {
+            (
+                "mcld/underscore-used",
+                "binding '_' is used; rename the discard binding".to_string(),
+            )
+        } else {
+            (
+                "mcld/underscore-prefix-used",
+                format!(
+                    "underscore-prefixed binding '{}' is used; rename the binding",
+                    def.name
+                ),
+            )
+        };
+        out.push(make_diag(doc, usage.span, message, code));
     }
     out
 }

@@ -354,6 +354,28 @@ fn completion_doc_parameters_from_ast() {
     assert!(labels.contains(&"## skeleton"), "skeleton: {labels:?}");
 }
 
+#[test]
+fn completion_doc_parameters_crlf() {
+    let src = "## [parameters]\r\n## a: the first\r\n## \r\nlet f = |a, &b = 2| a + b\r\n";
+    let doc = doc_for(src);
+    let stdlib = StdlibIndex::build();
+    let src = doc.text();
+    let byte = src.find("## \r\n").unwrap() + 3;
+    let pos = byte_offset_to_position(&doc.rope, byte);
+    let state = make_state(stdlib);
+    let ctx = complete::CompletionContext::new(&state, &doc, pos);
+    let items = ctx.provide();
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    assert!(
+        labels.contains(&"b:"),
+        "undocumented param b offered: {labels:?}"
+    );
+    assert!(
+        !labels.contains(&"a:"),
+        "documented param a not offered again: {labels:?}"
+    );
+}
+
 /// Auto-import must insert at the top of the file (before the first
 /// statement), not after it — imports must precede all statements.
 #[test]

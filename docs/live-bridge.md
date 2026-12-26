@@ -23,8 +23,9 @@ editor buffers to it and merges the app's compile/runtime diagnostics and
 - `textDocument/didOpen` sends `document/open` with `focus: false`.
 - `textDocument/didChange` sends `document/setText` with the full editor
   buffer.
-- `textDocument/didClose` forgets the tracked editor buffer but intentionally
-  does **not** close the tab in Monocurl.
+- `textDocument/didClose` sends `document/close` and forgets the tracked editor
+  buffer. Closes received while disconnected are replayed after reconnecting, so
+  the app cannot retain a stale open tab.
 - `diagnostics/changed` and `transcript/changed` are merged into
   `publishDiagnostics` for the matching open editor buffer. Updates whose
   `sync.contentHash` does not match the editor buffer are dropped as stale.
@@ -103,3 +104,34 @@ On `workspace/didChangeWatchedFiles`, `mcld`:
 
 This keeps diagnostics for an open importer up to date when an imported module
 changes, is created, or is deleted on disk.
+
+## Real live-bridge integration tests
+
+`tests/real_live_bridge.rs` contains opt-in tests that drive the real `monocurl
+live` CLI and a dedicated Monocurl desktop app, rather than a mock bridge. The
+harness creates a new temporary live directory and isolated config, data and
+state directories for each test, launches the app itself, waits for
+`live status --pid`, and cleans up the app and temporary directory afterwards.
+No externally supplied live directory is needed.
+
+Run them with a desktop-capable Monocurl installation and a working graphical
+display:
+
+```sh
+MCLD_REAL_LIVE=1 cargo test --test real_live_bridge -- --ignored --test-threads=1
+```
+
+`MONOCURL_BIN` can select a specific Monocurl executable; it defaults to
+`monocurl`:
+
+```sh
+MCLD_REAL_LIVE=1 MONOCURL_BIN=/path/to/monocurl \
+  cargo test --test real_live_bridge -- --ignored --test-threads=1
+```
+
+The tests are ignored by default and require both `MCLD_REAL_LIVE=1` and the
+`--ignored` test flag. Use `--test-threads=1` because the tests launch separate
+applications and exercise shared desktop resources. Coverage includes opening
+and snapshotting scenes, listing and closing documents, valid and invalid
+diagnostics, watch notifications, seeking and transcript output, PNG capture,
+and live-protocol error propagation.

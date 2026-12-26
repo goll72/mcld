@@ -66,7 +66,9 @@ tracks document/playback notifications. See
 ## Diagnostics
 
 All diagnostics emit stable `mcld/*` codes and use LSP tags (e.g.
-`UNNECESSARY`) where appropriate:
+`UNNECESSARY`) where appropriate. See the [builtin lint reference](docs/lints.md)
+for every suppressible code and the [directive reference](docs/directives.md)
+for directive syntax, placement, and examples.
 
 - **Syntax & placement** — parse errors with explanations for restricted
   constructs, misplaced imports, and `play` context.

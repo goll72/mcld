@@ -538,20 +538,18 @@ fn is_full_line(source: &str, node: Node) -> bool {
 
 fn next_item_target(node: Node, source: &str) -> Option<Span> {
     let mut sibling = node.next_sibling();
-    let mut previous_end = node.end_byte();
     while let Some(next) = sibling {
-        // Comments may be skipped, but a blank line ends the attachment.  In
-        // particular, `#[...]` followed by an empty line must not suppress or
-        // fmt::skip the declaration below that empty line.
-        if has_blank_line_between(source, previous_end, next.start_byte()) {
+        // Check from the directive itself, rather than from the last skipped
+        // newline token. Otherwise two adjacent newline tokens can hide a
+        // blank line between the directive and its target.
+        if has_blank_line_between(source, node.end_byte(), next.start_byte()) {
             return None;
         }
         if next.kind() == "comment" {
-            previous_end = next.end_byte();
             sibling = next.next_sibling();
             continue;
         }
-        if is_item_node(next) {
+        if is_item_node(next) || is_sequence_item_node(next) {
             return Some(Span::new(next.start_byte(), next.end_byte()));
         }
         if next.is_named() {
@@ -562,13 +560,28 @@ fn next_item_target(node: Node, source: &str) -> Option<Span> {
             .chars()
             .all(|character| character.is_whitespace() || character == ';')
         {
-            previous_end = next.end_byte();
             sibling = next.next_sibling();
             continue;
         }
         return None;
     }
     None
+}
+
+/// A directive can also target an element of a delimited sequence. In
+/// particular, tree-sitter exposes a list identifier as a direct child of
+/// `list`, not as a statement, so the statement-oriented `is_item_node` check
+/// above does not recognize it.
+fn is_sequence_item_node(node: Node) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "list" | "list_pattern" => node.is_named() && node.kind() != "comment",
+        "argument_list" => node.kind() == "argument",
+        "map" => node.kind() == "map_entry",
+        _ => false,
+    }
 }
 
 /// Return whether the source between two CST nodes contains an empty or

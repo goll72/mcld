@@ -32,6 +32,16 @@ pub struct Action {
     pub start: usize,
     pub end: usize,
     pub new_text: String,
+    /// A complete workspace edit, used when a rename spans multiple files.
+    pub workspace_edit: Option<async_lsp::lsp_types::WorkspaceEdit>,
+    /// Whether the primary `start`/`end`/`new_text` edit should be emitted.
+    /// Command-only actions leave this false.
+    pub apply_edit: bool,
+    /// A client-side command to run instead of, or after, an edit.
+    pub command: Option<async_lsp::lsp_types::Command>,
+    /// Definition identity for matching a diagnostic on any reference to the
+    /// binding, not only the reference used as the action's anchor.
+    pub definition: Option<crate::ast::Span>,
     /// The lint code this action fixes (quickfixes only).
     pub code: Option<&'static str>,
     /// The diagnostic this action resolves, when produced for one.
@@ -72,9 +82,33 @@ pub fn compute_with_roots(
     ctx: Option<&Context>,
     workspace_paths: &[std::path::PathBuf],
 ) -> Vec<Action> {
+    compute_with_roots_and_workspace(doc, stdlib, ctx, workspace_paths, None, &[])
+}
+
+/// Workspace-aware variant used by the LSP server. Open buffers are supplied
+/// alongside the index so automatic renames use the same snapshots as manual
+/// renames and can produce cross-file edits.
+pub fn compute_with_roots_and_workspace(
+    doc: &Document,
+    stdlib: &StdlibIndex,
+    ctx: Option<&Context>,
+    workspace_paths: &[std::path::PathBuf],
+    workspace: Option<&crate::workspace::WorkspaceIndex>,
+    open_docs: &[(&async_lsp::lsp_types::Url, &Document)],
+) -> Vec<Action> {
+    // Preserve cross-file rename behavior for callers that provide only a
+    // file list rather than a fully initialized WorkspaceIndex.
+    let temporary_workspace = if workspace.is_none() && !workspace_paths.is_empty() {
+        Some(crate::workspace::WorkspaceIndex::from_paths(
+            workspace_paths.to_vec(),
+        ))
+    } else {
+        None
+    };
+    let workspace = workspace.or(temporary_workspace.as_ref());
     let imports = doc.imports(stdlib);
     let analysis = doc.analysis_with_modules(stdlib, imports.clone());
-    let used: HashSet<&str> = analysis.uses().iter().map(|u| u.name.as_str()).collect();
+    let used_definitions = analysis.used_def_indices();
     let mutated = mutated_names(&doc.ast);
 
     let mut out = Vec::new();
@@ -107,6 +141,10 @@ pub fn compute_with_roots(
             preferred: false,
             kind: ActionKind::Quickfix,
             anchor: Some(imp.span),
+            apply_edit: true,
+            workspace_edit: None,
+            command: None,
+            definition: None,
         });
     }
 
@@ -137,6 +175,10 @@ pub fn compute_with_roots(
             preferred: false,
             kind: ActionKind::Quickfix,
             anchor: Some(u.span),
+            apply_edit: true,
+            workspace_edit: None,
+            command: None,
+            definition: None,
         });
     }
 
@@ -164,29 +206,96 @@ pub fn compute_with_roots(
                     preferred: false,
                     kind: ActionKind::Quickfix,
                     anchor: None,
+                    apply_edit: true,
+                    workspace_edit: None,
+                    command: None,
+                    definition: None,
                 });
             }
         }
     });
 
-    // unused binding -> prefix with '_'.
-    for d in analysis.definitions() {
-        if d.is_builtin {
+    // Unused binding (including a lambda argument) -> prefix with '_'. Use
+    // definition identity rather than a document-wide name set: a same-named
+    // binding in another scope does not make this definition used.
+    for (def_idx, d) in analysis.definitions().iter().enumerate() {
+        if d.is_builtin || d.name.starts_with('_') || used_definitions.contains(&def_idx) {
             continue;
         }
-        if !used.contains(d.name.as_str()) && !d.name.starts_with('_') {
-            out.push(Action {
-                title: format!("prefix unused binding '{name}' with '_'", name = d.name),
-                start: d.span.start,
-                end: d.span.end,
-                new_text: format!("_{}", d.name),
-                code: Some("mcld/unused"),
-                diagnostic: None,
-                preferred: false,
-                kind: ActionKind::Quickfix,
-                anchor: None,
-            });
+        out.push(Action {
+            title: format!("prefix unused binding '{name}' with '_'", name = d.name),
+            start: d.span.start,
+            end: d.span.end,
+            new_text: format!("_{}", d.name),
+            code: Some("mcld/unused"),
+            diagnostic: None,
+            preferred: false,
+            kind: ActionKind::Quickfix,
+            anchor: None,
+            apply_edit: true,
+            workspace_edit: None,
+            command: None,
+            definition: None,
+        });
+    }
+
+    // Used underscore bindings need a rename rather than an unused-prefix
+    // fix. Exact `_` has no prefix to strip, so offer a command carrying the
+    // rename target for clients that implement that workflow. Other names
+    // go through the same workspace-aware rename path as manual renames: the
+    // quickfix drops the prefix directly, and unsafe capture is rejected
+    // instead of falling back to a prompt.
+    for (def_idx, def) in analysis.definitions().iter().enumerate() {
+        if def.is_builtin || !def.name.starts_with('_') || !used_definitions.contains(&def_idx) {
+            continue;
         }
+        let uses = analysis.uses_of_def(def_idx);
+        let Some(usage) = uses.first().copied() else {
+            continue;
+        };
+        if def.name == "_" {
+            out.push(rename_command_action(
+                doc,
+                &def.name,
+                usage,
+                "mcld/underscore-used",
+                def.span,
+            ));
+            continue;
+        }
+
+        let replacement = def.name.trim_start_matches('_');
+        if replacement.is_empty() || crate::rename::validate_new_name(replacement).is_err() {
+            continue;
+        }
+        let position = doc.byte_offset_to_position(usage.span.start);
+        let Some(workspace_edit) = crate::rename::rename_in_workspace(
+            stdlib,
+            doc,
+            position,
+            replacement,
+            workspace,
+            open_docs,
+        ) else {
+            // In particular, do not turn an unsafe rename into a command
+            // prompt for this lint.
+            continue;
+        };
+        out.push(Action {
+            title: format!("rename '{}' to '{}'", def.name, replacement),
+            start: def.span.start,
+            end: def.span.end,
+            new_text: replacement.to_string(),
+            code: Some("mcld/underscore-prefix-used"),
+            diagnostic: None,
+            preferred: false,
+            kind: ActionKind::Quickfix,
+            anchor: Some(usage.span),
+            apply_edit: false,
+            workspace_edit: Some(workspace_edit),
+            command: None,
+            definition: Some(def.span),
+        });
     }
 
     // lambda with a single return statement -> lambda + expression.
@@ -214,6 +323,10 @@ pub fn compute_with_roots(
                                 preferred: false,
                                 kind: ActionKind::Quickfix,
                                 anchor: None,
+                                apply_edit: true,
+                                workspace_edit: None,
+                                command: None,
+                                definition: None,
                             });
                         }
                     }
@@ -251,6 +364,10 @@ pub fn compute_with_roots(
                         preferred: false,
                         kind: ActionKind::Quickfix,
                         anchor: None,
+                        apply_edit: true,
+                        workspace_edit: None,
+                        command: None,
+                        definition: None,
                     });
                 }
             }
@@ -272,6 +389,10 @@ pub fn compute_with_roots(
                 preferred: false,
                 kind: ActionKind::Quickfix,
                 anchor: None,
+                apply_edit: true,
+                workspace_edit: None,
+                command: None,
+                definition: None,
             });
         }
     }
@@ -290,6 +411,10 @@ pub fn compute_with_roots(
                     preferred: false,
                     kind: ActionKind::Quickfix,
                     anchor: None,
+                    apply_edit: true,
+                    workspace_edit: None,
+                    command: None,
+                    definition: None,
                 });
             }
         }
@@ -323,16 +448,20 @@ pub fn compute_with_roots(
             selected.push(a);
             continue;
         }
-        // Quickfix: the action fixes a diagnostic with the same code whose
-        // range overlaps the action's anchor (the edit range by default).
-        let anchor = a.anchor.unwrap_or(crate::ast::Span::new(a.start, a.end));
+        // Quickfix: prefer the diagnostic under the cursor. For a binding
+        // rename, `definition` lets a diagnostic on any resolved reference
+        // select the single action for that definition.
         let matching = ctx
             .diagnostics
             .iter()
             .find(|d| {
-                code_of(d) == a.code
-                    && a.code.is_some()
-                    && ranges_overlap(d.range, anchor.start, anchor.end, doc)
+                range_contains(d.range, ctx.cursor_byte, doc)
+                    && action_matches_diagnostic(&a, d, doc, &analysis)
+            })
+            .or_else(|| {
+                ctx.diagnostics
+                    .iter()
+                    .find(|d| action_matches_diagnostic(&a, d, doc, &analysis))
             })
             .cloned();
         if let Some(d) = matching {
@@ -359,11 +488,42 @@ pub fn compute_with_roots(
     selected
 }
 
+fn action_matches_diagnostic(
+    action: &Action,
+    diagnostic: &async_lsp::lsp_types::Diagnostic,
+    doc: &Document,
+    analysis: &crate::analysis::Analysis,
+) -> bool {
+    if action.code.is_none() || code_of(diagnostic) != action.code {
+        return false;
+    }
+    let anchor = action
+        .anchor
+        .unwrap_or(crate::ast::Span::new(action.start, action.end));
+    if ranges_overlap(diagnostic.range, anchor.start, anchor.end, doc) {
+        return true;
+    }
+    let Some(def_span) = action.definition else {
+        return false;
+    };
+    if ranges_overlap(diagnostic.range, def_span.start, def_span.end, doc) {
+        return true;
+    }
+    let byte = doc.position_to_byte(diagnostic.range.start);
+    analysis
+        .use_at(byte)
+        .and_then(|usage| usage.def_idx)
+        .and_then(|idx| analysis.definitions().get(idx))
+        .is_some_and(|definition| definition.span == def_span)
+}
+
 fn code_of(d: &async_lsp::lsp_types::Diagnostic) -> Option<&'static str> {
     match &d.code {
         Some(async_lsp::lsp_types::NumberOrString::String(s)) => match s.as_str() {
             "mcld/unknown-name" => Some("mcld/unknown-name"),
             "mcld/unused" => Some("mcld/unused"),
+            "mcld/underscore-used" => Some("mcld/underscore-used"),
+            "mcld/underscore-prefix-used" => Some("mcld/underscore-prefix-used"),
             "mcld/unused-import" => Some("mcld/unused-import"),
             "mcld/redundant-parens" => Some("mcld/redundant-parens"),
             "mcld/expression-unused" => Some("mcld/expression-unused"),
@@ -420,7 +580,12 @@ fn organize_imports_action(doc: &Document, imports: &[&Import]) -> Option<Action
             output.push(group.separator_after);
         }
     }
-    let new_text = join_import_lines(output);
+    let new_text = join_import_lines(
+        output,
+        source
+            .get(end..)
+            .is_some_and(|suffix| suffix.starts_with("\r\n")),
+    );
     if new_text == source[start..end] {
         return None;
     }
@@ -434,6 +599,10 @@ fn organize_imports_action(doc: &Document, imports: &[&Import]) -> Option<Action
         preferred: false,
         kind: ActionKind::OrganizeImports,
         anchor: None,
+        apply_edit: true,
+        workspace_edit: None,
+        command: None,
+        definition: None,
     })
 }
 
@@ -595,12 +764,21 @@ fn is_comment_only_line(doc: &Document, source: &str, line: &ImportSourceLine) -
     else {
         return false;
     };
+    let suffix = if comment.span.end <= line.content_end {
+        source.get(comment.span.end..line.content_end)
+    } else if comment.span.end == line.content_end + 1
+        && source.as_bytes().get(line.content_end) == Some(&b'\r')
+    {
+        // A CRLF comment owns the CR, while `content_end` points before it.
+        // There is no additional suffix after the comment's logical text.
+        Some("")
+    } else {
+        None
+    };
     source
         .get(line.start..comment.span.start)
         .is_some_and(|prefix| prefix.trim().is_empty())
-        && source
-            .get(comment.span.end..line.content_end)
-            .is_some_and(|suffix| suffix.trim().is_empty())
+        && suffix.is_some_and(|suffix| suffix.trim().is_empty())
 }
 
 fn import_entry_key(lines: &[String]) -> String {
@@ -628,8 +806,18 @@ fn organize_import_group(mut group: ImportGroup) -> ImportGroup {
 /// Join source lines without changing the region's final newline convention.
 /// The edit region ends before the last import line's newline; if sorting
 /// moves a line that lacked one, add a separator only between output lines.
-fn join_import_lines(lines: Vec<String>) -> String {
+/// `suffix_supplies_cr` records whether the untouched suffix starts with CRLF
+/// and can therefore supply the CR for a final commented line.
+fn join_import_lines(lines: Vec<String>, suffix_supplies_cr: bool) -> String {
     let len = lines.len();
+    // Import lines cannot contain a string literal, so a `#` on the final
+    // line unambiguously introduces its trailing comment. If that line used
+    // CRLF, its CR belongs to the comment and must survive removal of the
+    // final line feed.
+    let preserve_final_comment_cr = !suffix_supplies_cr
+        && lines
+            .last()
+            .is_some_and(|line| line.ends_with("\r\n") && line[..line.len() - 2].contains('#'));
     let mut out = String::new();
     for index in 0..len {
         let line = &lines[index];
@@ -645,7 +833,7 @@ fn join_import_lines(lines: Vec<String>) -> String {
     }
     if out.ends_with('\n') {
         out.pop();
-        if out.ends_with('\r') {
+        if out.ends_with('\r') && !preserve_final_comment_cr {
             out.pop();
         }
     }
@@ -698,6 +886,43 @@ fn range_contains(range: async_lsp::lsp_types::Range, byte: usize, doc: &Documen
 /// the cursor, or anything when the range is unknown) intersects its span.
 fn overlaps_range(start: usize, end: usize, cursor_byte: usize) -> bool {
     cursor_byte == usize::MAX || (start <= cursor_byte && cursor_byte <= end)
+}
+
+/// Build a command-only rename action for a binding whose name cannot be
+/// mechanically unwrapped (notably exact `_`). The position is a use of the
+/// resolved definition, so a client rename workflow targets the same binding
+/// even when several `_` parameters are present.
+fn rename_command_action(
+    doc: &Document,
+    name: &str,
+    usage: &crate::analysis::Use,
+    code: &'static str,
+    definition: crate::ast::Span,
+) -> Action {
+    let title = format!("rename '{name}'");
+    let arguments = vec![serde_json::json!({
+        "textDocument": { "uri": doc.url.as_str() },
+        "position": doc.byte_offset_to_position(usage.span.start),
+    })];
+    Action {
+        title: title.clone(),
+        start: usage.span.start,
+        end: usage.span.end,
+        new_text: String::new(),
+        code: Some(code),
+        diagnostic: None,
+        preferred: false,
+        kind: ActionKind::Quickfix,
+        anchor: Some(usage.span),
+        apply_edit: false,
+        workspace_edit: None,
+        command: Some(async_lsp::lsp_types::Command {
+            title,
+            command: "mcld/rename".to_string(),
+            arguments: Some(arguments),
+        }),
+        definition: Some(definition),
+    }
 }
 
 fn expr_source_text(e: &Expression, src: &str) -> Option<String> {
@@ -857,27 +1082,47 @@ pub fn to_lsp_actions(
     actions
         .into_iter()
         .map(|a| {
-            let range = doc.byte_range_to_lsp(a.start..a.end);
-            let edit = TextEdit {
-                range,
-                new_text: a.new_text,
-            };
-            let mut changes = std::collections::HashMap::new();
-            changes.insert(doc.url.clone(), vec![edit]);
-            let edit = WorkspaceEdit {
-                changes: Some(changes),
-                document_changes: None,
-                change_annotations: None,
+            let Action {
+                title,
+                start,
+                end,
+                new_text,
+                workspace_edit,
+                apply_edit,
+                command,
+                diagnostic,
+                preferred,
+                kind,
+                ..
+            } = a;
+            let edit = if let Some(edit) = workspace_edit {
+                Some(edit)
+            } else if apply_edit {
+                let mut changes = std::collections::HashMap::new();
+                changes.insert(
+                    doc.url.clone(),
+                    vec![TextEdit {
+                        range: doc.byte_range_to_lsp(start..end),
+                        new_text,
+                    }],
+                );
+                Some(WorkspaceEdit {
+                    changes: Some(changes),
+                    document_changes: None,
+                    change_annotations: None,
+                })
+            } else {
+                None
             };
             let action = CodeAction {
-                title: a.title,
-                edit: Some(edit),
-                command: None,
-                is_preferred: if a.preferred { Some(true) } else { None },
+                title,
+                edit,
+                command,
+                is_preferred: if preferred { Some(true) } else { None },
                 disabled: None,
                 data: None,
-                kind: Some(a.kind.lsp_kind()),
-                diagnostics: a.diagnostic.map(|d| vec![d]),
+                kind: Some(kind.lsp_kind()),
+                diagnostics: diagnostic.map(|d| vec![d]),
             };
             async_lsp::lsp_types::CodeActionOrCommand::CodeAction(action)
         })

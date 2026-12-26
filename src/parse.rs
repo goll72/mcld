@@ -328,6 +328,10 @@ fn collect_delimiter_diagnostics(rope: &Rope, issues: &[DelimiterIssue]) -> Vec<
 /// valid comments. Tree-sitter treats comments as extras, so recovered error
 /// nodes can include them at their boundaries; trimming them (like
 /// whitespace) keeps the highlighted range on the offending syntax.
+///
+/// Comments are checked before each whitespace step. In particular, a CRLF
+/// comment owns its `\r`; trimming all whitespace first would remove that byte
+/// and make the comment span impossible to recognize.
 fn adjust_range_for_newlines(
     rope: &Rope,
     range: std::ops::Range<usize>,
@@ -335,58 +339,69 @@ fn adjust_range_for_newlines(
 ) -> std::ops::Range<usize> {
     let mut range = range;
     loop {
-        let previous = (range.start, range.end);
-        trim_whitespace(rope, &mut range);
+        if range.start >= range.end {
+            break;
+        }
         if let Some(comment) = comments
             .iter()
             .find(|c| c.start == range.start && c.end <= range.end)
         {
             range.start = comment.end;
+            continue;
         }
         if let Some(comment) = comments
             .iter()
             .find(|c| c.end == range.end && c.start >= range.start)
         {
             range.end = comment.start;
+            continue;
         }
-        trim_whitespace(rope, &mut range);
-        if (range.start, range.end) == previous {
-            break;
+        // Trim one character at a time, returning to the comment checks after
+        // every step. This lets a trailing `\n` be removed before a comment's
+        // terminating `\r` is considered.
+        if trim_whitespace_start(rope, &mut range) || trim_whitespace_end(rope, &mut range) {
+            continue;
         }
+        break;
     }
     range
 }
 
-fn trim_whitespace(rope: &Rope, range: &mut std::ops::Range<usize>) {
-    // Walk chars from the slice bounds instead of materializing the whole
-    // document (`rope.to_string()`) and indexing by `chars().nth(byte)`.
-    while range.start < range.end {
-        let Ok(char_idx) = rope.try_byte_to_char(range.start) else {
-            break;
-        };
-        let Some(c) = rope.get_char(char_idx) else {
-            break;
-        };
-        if !c.is_whitespace() {
-            break;
-        }
-        range.start += c.len_utf8();
+fn trim_whitespace_start(rope: &Rope, range: &mut std::ops::Range<usize>) -> bool {
+    if range.start >= range.end {
+        return false;
     }
-    while range.end > range.start {
-        let Ok(char_idx) = rope.try_byte_to_char(range.end) else {
-            break;
-        };
-        if char_idx == 0 {
-            break;
-        }
-        let Some(c) = rope.get_char(char_idx - 1) else {
-            break;
-        };
-        if !c.is_whitespace() {
-            break;
-        }
-        range.end -= c.len_utf8();
+    let Ok(char_idx) = rope.try_byte_to_char(range.start) else {
+        return false;
+    };
+    let Some(c) = rope.get_char(char_idx) else {
+        return false;
+    };
+    if !c.is_whitespace() {
+        return false;
     }
+    range.start += c.len_utf8();
+    true
+}
+
+fn trim_whitespace_end(rope: &Rope, range: &mut std::ops::Range<usize>) -> bool {
+    if range.end <= range.start {
+        return false;
+    }
+    let Ok(char_idx) = rope.try_byte_to_char(range.end) else {
+        return false;
+    };
+    if char_idx == 0 {
+        return false;
+    }
+    let Some(c) = rope.get_char(char_idx - 1) else {
+        return false;
+    };
+    if !c.is_whitespace() {
+        return false;
+    }
+    range.end -= c.len_utf8();
+    true
 }
 
 // ---------------------------------------------------------------------------

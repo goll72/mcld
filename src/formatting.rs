@@ -86,7 +86,17 @@ pub fn format_with_options(source: &str, options: &FormatOptions) -> Result<Stri
     }
 
     let tokens = lex_source(source, &tree);
-    let mut comments: Vec<(usize, usize)> = crate::parse::comments(&tree, source)
+    let parsed_comments = crate::parse::comments(&tree, source);
+    // A line comment owns the `\r` in CRLF, just like Monocurl's lexer. If
+    // the last item is such a comment, keep that byte when finalizing the
+    // candidate instead of mistaking it for a line ending to discard.
+    let trailing_comment_cr = parsed_comments.last().is_some_and(|comment| {
+        comment.text.ends_with('\r')
+            && source
+                .get(comment.span.end..)
+                .is_some_and(|rest| rest.chars().all(char::is_whitespace))
+    });
+    let mut comments: Vec<(usize, usize)> = parsed_comments
         .into_iter()
         .map(|comment| (comment.span.start, comment.span.end))
         .collect();
@@ -113,7 +123,7 @@ pub fn format_with_options(source: &str, options: &FormatOptions) -> Result<Stri
     };
     let renderer = Renderer::new(options, line_ending);
     let candidate = renderer.render(&document);
-    let candidate = finish_candidate(candidate, options, line_ending);
+    let candidate = finish_candidate(candidate, options, line_ending, trailing_comment_cr);
 
     // A whitespace edit must not change the lexical content or produce a
     // recovered/invalid tree. Falling back is preferable to a destructive
@@ -346,18 +356,38 @@ fn collect_protected_ranges(node: Node, out: &mut Vec<(usize, usize)>) {
     }
 }
 
-fn finish_candidate(candidate: String, options: &FormatOptions, line_ending: &str) -> String {
+fn finish_candidate(
+    candidate: String,
+    options: &FormatOptions,
+    line_ending: &str,
+    trailing_comment_cr: bool,
+) -> String {
     let candidate = if options.trim_trailing_whitespace {
         trim_trailing_whitespace_preserving_atoms(candidate)
     } else {
         candidate
     };
-    let trimmed = candidate.trim_matches(['\n', '\r']).to_string();
+    let trimmed = if trailing_comment_cr {
+        // Do not trim the `\r` owned by a trailing comment. Renderer-added
+        // line feeds may follow it, but they are not part of the comment.
+        let mut trimmed = candidate.trim_start_matches(['\n', '\r']).to_string();
+        while trimmed.ends_with('\n') {
+            trimmed.pop();
+        }
+        trimmed
+    } else {
+        candidate.trim_matches(['\n', '\r']).to_string()
+    };
     if trimmed.is_empty() {
         return trimmed;
     }
     if options.insert_final_newline {
-        format!("{trimmed}{line_ending}")
+        if trailing_comment_cr && trimmed.ends_with('\r') && line_ending == "\r\n" {
+            // The comment already supplies the CR half of CRLF.
+            format!("{trimmed}\n")
+        } else {
+            format!("{trimmed}{line_ending}")
+        }
     } else {
         trimmed
     }
@@ -382,6 +412,9 @@ enum Doc {
     Concat(Vec<Doc>),
     Nest(usize, Box<Doc>),
     Group(Box<Doc>),
+    /// A group whose width probe is limited to its own contents. Unlike a
+    /// regular group, following commands cannot force it to break.
+    IndependentGroup(Box<Doc>),
     /// Force the contained document into break mode, independently of the
     /// surrounding group's flat/break choice.
     Break(Box<Doc>),
@@ -405,6 +438,10 @@ fn nest(count: usize, document: Doc) -> Doc {
 
 fn group(document: Doc) -> Doc {
     Doc::Group(Box::new(document))
+}
+
+fn independent_group(document: Doc) -> Doc {
+    Doc::IndependentGroup(Box::new(document))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,6 +555,26 @@ impl<'a> Renderer<'a> {
                         document: document.as_ref(),
                     });
                 }
+                Doc::IndependentGroup(document) => {
+                    // Do not include the commands following this group in the
+                    // probe. A multiline body has its own group and must not
+                    // make a short lambda argument list break as a side effect.
+                    let probe = vec![Command {
+                        indent: command.indent,
+                        mode: Mode::Flat,
+                        document: document.as_ref(),
+                    }];
+                    let mode = if self.fits(self.options.max_line_width, &probe) {
+                        Mode::Flat
+                    } else {
+                        Mode::Break
+                    };
+                    commands.push(Command {
+                        indent: command.indent,
+                        mode,
+                        document: document.as_ref(),
+                    });
+                }
                 Doc::Break(document) => commands.push(Command {
                     indent: command.indent,
                     mode: Mode::Break,
@@ -529,7 +586,14 @@ impl<'a> Renderer<'a> {
     }
 
     fn newline(&mut self, indent: usize) {
-        self.output.push_str(&self.line_ending);
+        // A line comment owns the CR in CRLF. If a raw comment (or another
+        // opaque atom) already ends in CR, reuse it instead of emitting a
+        // second CR before the line feed.
+        if self.output.ends_with('\r') && self.line_ending == "\r\n" {
+            self.output.push('\n');
+        } else {
+            self.output.push_str(&self.line_ending);
+        }
         self.pending_indent = Some(indent);
         self.column = 0;
     }
@@ -594,7 +658,7 @@ impl<'a> Renderer<'a> {
                     mode: command.mode,
                     document: document.as_ref(),
                 }),
-                Doc::Group(document) => stack.push(Command {
+                Doc::Group(document) | Doc::IndependentGroup(document) => stack.push(Command {
                     indent: command.indent,
                     mode: Mode::Flat,
                     document: document.as_ref(),
@@ -1140,6 +1204,7 @@ impl<'a> Formatter<'a> {
             "dot_statement" => self.format_dot(node),
             "assignment" => self.format_assignment(node, 0),
             "binary" => self.format_binary(node, 0),
+            "unary" => self.format_unary(node),
             "operator_call" => self.format_operator_chain(node, 0),
             "call" => self.format_call(node, 0),
             "lambda" => self.format_lambda(node),
@@ -1547,6 +1612,30 @@ impl<'a> Formatter<'a> {
         concat(docs)
     }
 
+    fn format_unary(&self, node: Node) -> Doc {
+        if self.has_comment(node) {
+            return self.raw_node(node);
+        }
+        let (Some(operator), Some(argument)) =
+            (Self::field(node, "operator"), Self::field(node, "argument"))
+        else {
+            return self.format_generic(node.start_byte(), node.end_byte(), 0);
+        };
+        let operator_text = operator.utf8_text(self.source.as_bytes()).unwrap_or("");
+        // `not` needs a space in flat mode. Unary minus must remain attached
+        // to its operand, but the revised grammar permits a soft line break.
+        let separator = if operator_text == "not" {
+            Doc::Line
+        } else {
+            Doc::SoftLine
+        };
+        group(concat([
+            raw(operator_text),
+            separator,
+            self.format_node_ctx(argument, 0),
+        ]))
+    }
+
     fn format_binary(&self, node: Node, _chain_indent: usize) -> Doc {
         if self.has_comment(node) {
             return self.raw_node(node);
@@ -1720,7 +1809,7 @@ impl<'a> Formatter<'a> {
             .filter(|child| child.kind() == "argument")
             .collect();
         let inner = self.format_argument_sequence(&args);
-        self.delimited_raw(open, inner, close, false)
+        self.delimited_raw_independent(open, inner, close)
     }
 
     fn format_operator(&self, node: Node) -> Doc {
@@ -1937,15 +2026,37 @@ impl<'a> Formatter<'a> {
     }
 
     fn delimited_raw(&self, open: Node, inner: Doc, close: Node, force_multiline: bool) -> Doc {
+        self.delimited_raw_impl(open, inner, close, force_multiline, false)
+    }
+
+    fn delimited_raw_independent(&self, open: Node, inner: Doc, close: Node) -> Doc {
+        self.delimited_raw_impl(open, inner, close, false, true)
+    }
+
+    fn delimited_raw_impl(
+        &self,
+        open: Node,
+        inner: Doc,
+        close: Node,
+        force_multiline: bool,
+        independent: bool,
+    ) -> Doc {
         let open_text = open.utf8_text(self.source.as_bytes()).unwrap_or("(");
         let close_text = close.utf8_text(self.source.as_bytes()).unwrap_or(")");
+        let make_group = |document: Doc| {
+            if independent {
+                independent_group(document)
+            } else {
+                group(document)
+            }
+        };
         if matches!(open_text, "{") && matches!(close_text, "}") {
             // Operator-call braces do not permit a newline immediately before
             // `}`. Statement groups are handled separately above.
             if matches!(inner, Doc::Nil) {
                 return concat([text(open_text), text(close_text)]);
             }
-            return group(concat([
+            return make_group(concat([
                 text(open_text),
                 nest(1, concat([Doc::SoftLine, inner])),
                 text(close_text),
@@ -1968,7 +2079,7 @@ impl<'a> Formatter<'a> {
         if force_multiline {
             Doc::Break(Box::new(document))
         } else {
-            group(document)
+            make_group(document)
         }
     }
 
@@ -2105,6 +2216,11 @@ fn break_after_operator(operator: &str) -> bool {
         "=" | ".="
             | "+"
             | "-"
+            | "*"
+            | "/"
+            | "//"
+            | "^"
+            | ".."
             | "=="
             | "!="
             | "<"

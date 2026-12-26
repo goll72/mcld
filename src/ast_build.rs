@@ -268,6 +268,7 @@ fn binary_op_from_operator(node: Node, source: &str) -> BinaryOp {
             "+" => BinaryOp::Add,
             "-" => BinaryOp::Subtract,
             "*" => BinaryOp::Multiply,
+            "^" => BinaryOp::Power,
             "/" => BinaryOp::Divide,
             "//" => BinaryOp::IntegerDivide,
             _ => BinaryOp::In,

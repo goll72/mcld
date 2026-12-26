@@ -152,6 +152,30 @@ fn syntax_error_ranges_trim_boundary_whitespace_and_comments() {
 }
 
 #[test]
+fn crlf_comments_keep_their_cr_but_do_not_pollute_error_ranges() {
+    let src = "play @ # trailing comment\r\n";
+    let mut parser = MonocurlParser::new().unwrap();
+    let tree = parser.parse(src, None);
+    let comments = mcld::parse::comments(&tree, src);
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].text, "# trailing comment\r");
+    let diags = syntax_errors(&Rope::from_str(src), &tree);
+    let play = diags
+        .iter()
+        .find(|d| d.message.contains("play can only be used"))
+        .expect("play diagnostic");
+    assert_eq!(play.range.end.line, 0);
+    assert!(play.range.end.character <= "play @".len() as u32);
+
+    let src = "let f = |a # c| a\r\n";
+    let tree = parser.parse(src, None);
+    let diags = syntax_errors(&Rope::from_str(src), &tree);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].range.end.line, 0);
+    assert_eq!(diags[0].range.end.character, "let f = |a".len() as u32);
+}
+
+#[test]
 fn mismatched_delimiters_report_the_expected_closer() {
     for (src, expected) in [
         (

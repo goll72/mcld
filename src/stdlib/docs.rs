@@ -266,7 +266,12 @@ fn parse_block(block: &[Comment]) -> Docs {
         } else {
             text.strip_prefix('#').unwrap_or(text)
         };
-        feed_line(&mut pending, rest.trim_start());
+        // The comment span owns the CR in CRLF, but it is a line ending,
+        // not documentation content. Keep Comment.text/span intact and
+        // remove only that one logical line-ending byte here.
+        let content = rest.trim_start();
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        feed_line(&mut pending, content);
     }
     let sec = std::mem::take(&mut pending.section).unwrap_or_default();
     let buf = std::mem::take(&mut pending.buf);
