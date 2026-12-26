@@ -36,6 +36,14 @@ impl SharedDoc {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// True when both handles point at the same document incarnation.
+    /// A close+reopen of the same URI creates a new `SharedDoc`, so
+    /// in-flight work captured before the reopen can detect that its
+    /// results are stale even if document version numbers coincide.
+    pub fn is_same_as(&self, other: &SharedDoc) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 pub struct State {

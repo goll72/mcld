@@ -27,7 +27,7 @@ use crate::stdlib::StdlibIndex;
 /// of end line/character when outside bounds).
 pub fn inlay_hints(stdlib: &StdlibIndex, doc: &Document, range: Range) -> Vec<InlayHint> {
     let imports = doc.imports(stdlib);
-    let analysis = doc.analysis_with_modules(stdlib, imports.clone());
+    let analysis = doc.analysis_with_modules(stdlib, &imports);
     inlay_hints_with_context(doc, &analysis, stdlib, &imports, range)
 }
 

@@ -85,6 +85,21 @@ fn over_width_lambda_arguments_still_break() {
 }
 
 #[test]
+fn near_width_block_lambda_arguments_account_for_following_brace() {
+    // The mandatory ` {` after block-lambda arguments must be charged
+    // against the width: previously this produced a 121-column line.
+    let source = "let f = |first_argument_with_a_long_name, second_argument_with_a_long_name, third_argument_with_a_long_name, fourthxxxxxxx| { return 1 }\n";
+    let formatted = assert_idempotent(source);
+    for line in formatted.lines() {
+        assert!(
+            line.chars().count() <= 120,
+            "line exceeds width ({} cols): {line}",
+            line.chars().count()
+        );
+    }
+}
+
+#[test]
 fn comments_semicolons_and_multiline_literals_are_preserved() {
     let source = "## [overview]\n## A value.\nlet x=1 # trailing\nlet y = a + # plus\n    b\nif (x) { print 1 } # between\nelse { print 2 }\nlet z=[=[\n  hello  \nworld\n]=]\n";
     let formatted = assert_idempotent(source);

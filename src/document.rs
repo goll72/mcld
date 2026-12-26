@@ -60,6 +60,9 @@ pub struct Document {
     /// one for the AST-derived import set (request handlers), one for the
     /// auto-imported set (diagnostics). Lock-free reads via ArcSwap.
     analysis_cache: ArcSwap<Vec<Arc<AnalysisEntry>>>,
+    /// Serializes analysis cache misses (single-flight): concurrent
+    /// callers for the same key compute once, then re-check and reuse.
+    analysis_compute_lock: Mutex<()>,
     /// Resolved imports for the current AST version, revalidated by a cheap
     /// path/mtime fingerprint so repeated `imports()` calls do not resolve or
     /// stat every imported module again.
@@ -72,15 +75,17 @@ pub struct Document {
 struct ImportsEntry {
     version: i32,
     fingerprint: crate::imports::ImportsFingerprint,
-    imports: Vec<crate::imports::ImportInfo>,
+    imports: Arc<[crate::imports::ImportInfo]>,
 }
 
-/// One cached analysis, keyed by version and import set.
+/// One cached analysis, keyed by version and the full import set
+/// (module names, resolved paths, and exported symbols — everything
+/// `analysis::analyze` consumes), so an imported file whose exports or
+/// resolution changed invalidates even at the same document version.
 #[derive(Debug)]
 struct AnalysisEntry {
     version: i32,
-    /// `None` = derived from the AST's own imports.
-    imports: Option<Vec<String>>,
+    imports: Vec<crate::imports::ImportInfo>,
     analysis: Arc<analysis::Analysis>,
 }
 
@@ -109,6 +114,7 @@ impl Document {
             full_rebuild: false,
             cache_stats: stats,
             analysis_cache: ArcSwap::from_pointee(Vec::new()),
+            analysis_compute_lock: Mutex::new(()),
             imports_cache: Mutex::new(None),
         }
     }
@@ -162,65 +168,94 @@ impl Document {
     /// ArcSwap for lock-free reads.
     pub fn analysis(&self, stdlib: &StdlibIndex) -> Arc<analysis::Analysis> {
         let imports = self.imports(stdlib);
-        self.analysis_with_modules(stdlib, imports)
+        self.analysis_with_modules(stdlib, &imports)
     }
 
     /// Local-only scoped analysis (no user imports resolved). Useful for
     /// features that intentionally need only local definitions and the stdlib.
     pub fn local_analysis(&self, stdlib: &StdlibIndex) -> Arc<analysis::Analysis> {
-        self.analysis_with_modules(stdlib, Vec::new())
+        self.analysis_with_modules(stdlib, &[])
     }
 
-    /// The document's resolvable imports (stdlib + user modules).
-    pub fn imports(&self, stdlib: &StdlibIndex) -> Vec<crate::imports::ImportInfo> {
+    /// The document's resolvable imports (stdlib + user modules), shared
+    /// as an `Arc` slice so hits clone nothing. The filesystem
+    /// fingerprint is computed once, outside the cache mutex; the lock
+    /// is held only to compare and clone the `Arc`.
+    pub fn imports(&self, stdlib: &StdlibIndex) -> Arc<[crate::imports::ImportInfo]> {
+        let fingerprint = crate::imports::imports_fingerprint(&self.path, &self.ast, stdlib, &[]);
         if let Ok(cache) = self.imports_cache.lock() {
-            if let Some(entry) = cache.as_ref().filter(|e| e.version == self.version) {
-                let fingerprint =
-                    crate::imports::imports_fingerprint(&self.path, &self.ast, stdlib, &[]);
-                if entry.fingerprint == fingerprint {
-                    return entry.imports.clone();
-                }
+            if let Some(entry) = cache
+                .as_ref()
+                .filter(|e| e.version == self.version && e.fingerprint == fingerprint)
+            {
+                return Arc::clone(&entry.imports);
             }
         }
-        let fingerprint = crate::imports::imports_fingerprint(&self.path, &self.ast, stdlib, &[]);
-        let imports = crate::imports::resolve_imports(&self.path, &self.ast, stdlib);
+        let imports: Arc<[crate::imports::ImportInfo]> = Arc::from(
+            crate::imports::resolve_imports(&self.path, &self.ast, stdlib),
+        );
         if let Ok(mut cache) = self.imports_cache.lock() {
             *cache = Some(ImportsEntry {
                 version: self.version,
                 fingerprint,
-                imports: imports.clone(),
+                imports: Arc::clone(&imports),
             });
         }
         imports
     }
 
+    fn cached_analysis(
+        &self,
+        imported: &[crate::imports::ImportInfo],
+    ) -> Option<Arc<analysis::Analysis>> {
+        let cached = self.analysis_cache.load();
+        cached
+            .iter()
+            .find(|e| e.version == self.version && e.imports.as_slice() == imported)
+            .map(|e| Arc::clone(&e.analysis))
+    }
+
+    /// Insert/replace one entry, retaining the other same-version entry
+    /// (the AST-derived and auto-imported sets must not evict each
+    /// other) and dropping old-version entries, which can never hit
+    /// again. The cache is bounded at two same-version sets.
+    fn store_analysis(&self, entry: Arc<AnalysisEntry>) {
+        let cached = self.analysis_cache.load();
+        let mut next = vec![entry.clone()];
+        for e in cached.iter() {
+            if e.version == self.version && e.imports != entry.imports && next.len() < 2 {
+                next.push(e.clone());
+            }
+        }
+        self.analysis_cache.store(Arc::new(next));
+    }
+
     /// Scoped analysis for a specific import set. The cache holds
     /// up to two entries — the AST-derived set (request handlers) and the
     /// auto-imported set (diagnostics) — so one keystroke triggers at most
-    /// one analysis per import set.
+    /// one analysis per import set. Misses are single-flight: concurrent
+    /// callers serialize on a compute lock and reuse the first result.
     pub fn analysis_with_modules(
         &self,
         stdlib: &StdlibIndex,
-        imported: Vec<crate::imports::ImportInfo>,
+        imported: &[crate::imports::ImportInfo],
     ) -> Arc<analysis::Analysis> {
-        let key: Vec<String> = imported.iter().map(|i| i.module.clone()).collect();
-        let cached = self.analysis_cache.load();
-        if let Some(entry) = cached
-            .iter()
-            .find(|e| e.version == self.version && e.imports.as_deref() == Some(key.as_slice()))
-        {
-            return Arc::clone(&entry.analysis);
+        if let Some(a) = self.cached_analysis(imported) {
+            return a;
         }
-        let a = Arc::new(analysis::analyze(&self.ast, stdlib, &imported));
-        let entry = Arc::new(AnalysisEntry {
+        let _guard = self
+            .analysis_compute_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(a) = self.cached_analysis(imported) {
+            return a;
+        }
+        let a = Arc::new(analysis::analyze(&self.ast, stdlib, imported));
+        self.store_analysis(Arc::new(AnalysisEntry {
             version: self.version,
-            imports: Some(key),
+            imports: imported.to_vec(),
             analysis: Arc::clone(&a),
-        });
-        let mut next = Vec::with_capacity(2);
-        next.push(entry);
-        next.extend(cached.iter().take(1).cloned()); // keep at most 2
-        self.analysis_cache.store(Arc::new(next));
+        }));
         a
     }
 
@@ -228,23 +263,14 @@ impl Document {
     /// the auto-import pass in `lints` so request handlers reuse it).
     pub fn set_analysis(
         &self,
-        imported: Vec<crate::imports::ImportInfo>,
+        imported: &[crate::imports::ImportInfo],
         a: Arc<analysis::Analysis>,
     ) {
-        let key: Vec<String> = imported.iter().map(|i| i.module.clone()).collect();
-        let entry = Arc::new(AnalysisEntry {
+        self.store_analysis(Arc::new(AnalysisEntry {
             version: self.version,
-            imports: Some(key),
+            imports: imported.to_vec(),
             analysis: a,
-        });
-        let cached = self.analysis_cache.load();
-        let mut next = vec![entry];
-        for e in cached.iter() {
-            if e.version != self.version && next.len() < 2 {
-                next.push(e.clone());
-            }
-        }
-        self.analysis_cache.store(Arc::new(next));
+        }));
     }
 
     /// Forget resolved imports and cached analyses after an imported file

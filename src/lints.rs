@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::ops::Range as StdRange;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use async_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Url};
 
@@ -65,10 +64,10 @@ pub fn compute_with_workspace(
         }
     }
 
-    let mut imports = doc.imports(stdlib);
+    let imports = doc.imports(stdlib);
     // go through the document's analysis cache (one analysis
     // per version, shared with the request handlers).
-    let mut analysis = doc.analysis_with_modules(stdlib, imports.clone());
+    let mut analysis = doc.analysis_with_modules(stdlib, &imports);
 
     // Unused explicit imports. Check against the explicit import set before
     // stdlib symbols are auto-imported below (otherwise the auto-import would
@@ -95,13 +94,15 @@ pub fn compute_with_workspace(
 
     // Auto-import stdlib modules for stdlib symbols that are referenced
     // without an explicit import (like clangd does for headers).
-    let mut changed = false;
+    let mut added: Vec<crate::imports::ImportInfo> = Vec::new();
     for u in analysis.uses() {
         let name = &u.name;
         if !analysis.is_known(name) {
             if let Some(module) = stdlib.symbol_module(name) {
-                if !imports.iter().any(|i| i.module == module) {
-                    imports.push(crate::imports::ImportInfo {
+                if !imports.iter().any(|i| i.module == module)
+                    && !added.iter().any(|i| i.module == module)
+                {
+                    added.push(crate::imports::ImportInfo {
                         module: module.to_string(),
                         symbols: stdlib
                             .module_symbols(module)
@@ -109,16 +110,23 @@ pub fn compute_with_workspace(
                             .unwrap_or_default(),
                         path: None,
                     });
-                    changed = true;
                 }
             }
         }
     }
-    if changed {
-        analysis = Arc::new(analysis::analyze(&doc.ast, stdlib, &imports));
-        // Store it back so subsequent handlers on this version reuse it.
-        doc.set_analysis(imports.clone(), Arc::clone(&analysis));
-    }
+    // Only materialize the extended set when auto-imports actually
+    // changed it; the extended analysis goes through the document cache
+    // (keyed by the full import set) so it is reused, not recomputed.
+    let extended_imports: Vec<crate::imports::ImportInfo>;
+    let imports_slice: &[crate::imports::ImportInfo] = if added.is_empty() {
+        &imports
+    } else {
+        let mut v = imports.to_vec();
+        v.extend(added);
+        extended_imports = v;
+        analysis = doc.analysis_with_modules(stdlib, &extended_imports);
+        &extended_imports
+    };
 
     // Scoped-walk diagnostics (param shadowing, arg ordering, captures)
     // plus reference-use, ref-alignment, and argument validation checks.
@@ -130,7 +138,7 @@ pub fn compute_with_workspace(
         doc,
         &analysis,
         Some(stdlib),
-        Some(&imports),
+        Some(imports_slice),
     ));
     diagnostics.extend(crate::semantic_lints::compute(&doc.ast, doc, &analysis));
 

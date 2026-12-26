@@ -130,6 +130,10 @@ pub struct Scope {
     pub span: Span,
     /// Definition indices into `Analysis::definitions`, in order.
     pub defs: Vec<usize>,
+    /// Name -> definition indices in this scope, in definition order.
+    /// Maintained incrementally so resolution and shadow checks are
+    /// O(defs with that name) instead of O(defs in scope).
+    pub by_name: HashMap<String, Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,6 +143,9 @@ pub struct Analysis {
     /// queries (built once per analysis).
     scope_order: Vec<usize>,
     definitions: Vec<Definition>,
+    /// All defined names, built once in `finalize_scopes` for O(1)
+    /// `is_known` instead of a linear scan per query.
+    def_names: HashSet<String>,
     uses: Vec<Use>,
     stdlib_names: HashSet<String>,
     /// Modules the document imports (from the AST's `import` statements).
@@ -212,12 +219,16 @@ impl Analysis {
         let mut first = true;
         while let Some(id) = cur {
             let scope = &self.scopes[id];
-            // Iterate in reverse to find the FIRST (outermost) matching definition
-            for &didx in scope.defs.iter().rev() {
+            // Same-name definitions in reverse order (latest first),
+            // via the per-scope name index.
+            let empty: &[usize] = &[];
+            let candidates = scope
+                .by_name
+                .get(name)
+                .map(|v| v.as_slice())
+                .unwrap_or(empty);
+            for &didx in candidates.iter().rev() {
                 let d = &self.definitions[didx];
-                if d.name != name {
-                    continue;
-                }
                 // If use_seq is provided, only consider definitions added before the use
                 if let Some(use_seq) = use_seq {
                     if d.seq > use_seq {
@@ -272,7 +283,14 @@ impl Analysis {
     }
 
     pub fn is_known(&self, name: &str) -> bool {
-        self.definitions.iter().any(|d| d.name == name) || self.stdlib_names.contains(name)
+        // `def_names` is built by `finalize_scopes`; fall back to a scan
+        // for hand-built analyses that never finalized.
+        let known = if self.def_names.is_empty() {
+            self.definitions.iter().any(|d| d.name == name)
+        } else {
+            self.def_names.contains(name)
+        };
+        known || self.stdlib_names.contains(name)
     }
 
     /// Is `name` resolvable at this specific use (scope + order)?
@@ -349,6 +367,9 @@ impl Analysis {
 
 struct Builder<'a> {
     analysis: Analysis,
+    /// Use span -> index into `analysis.uses`, for O(1) lookup during
+    /// lambda inference instead of a linear scan per inferred binding.
+    use_by_span: HashMap<Span, usize>,
     scope_stack: Vec<usize>,
     seq: usize,
     /// One frame per lambda currently being walked, innermost last. Each
@@ -358,18 +379,27 @@ struct Builder<'a> {
     ast: &'a Ast,
 }
 
-/// Uses recorded inside one lambda body.
+/// Uses recorded inside one lambda body, as indices into
+/// `Analysis::uses` (recorded uses are never reordered or removed).
 struct LambdaFrame {
     span: Span,
-    uses: Vec<Use>,
+    uses: Vec<usize>,
 }
 
 /// The callable shape inferred for an expression. Spans, rather than AST
-/// node IDs, remain stable across incremental AST rebuilds.
-#[derive(Debug, Clone, Copy)]
+/// node IDs, remain stable across incremental AST rebuilds. Carries the
+/// lambda's rendered signature pieces and parameters so callers don't
+/// need a second whole-AST lookup for the same lambda.
+#[derive(Debug, Clone)]
 struct InferredFunction {
     lambda_span: Span,
     return_lambda_span: Option<Span>,
+    params: Vec<ParamInfo>,
+    /// `lambda_signature` rendering of the lambda.
+    signature: String,
+    /// Braces part of `operator_call_signature` rendering (args after
+    /// the implicit target), without the binding name.
+    operator_parts: String,
 }
 
 pub fn analyze(
@@ -398,6 +428,7 @@ pub fn analyze(
             imported_user_symbols,
             ..Analysis::default()
         },
+        use_by_span: HashMap::new(),
         scope_stack: Vec::new(),
         seq: 0,
         lambda_stack: Vec::new(),
@@ -428,6 +459,11 @@ pub fn analyze(
             is_builtin: true,
         });
         b.analysis.scopes[root_scope].defs.push(idx);
+        b.analysis.scopes[root_scope]
+            .by_name
+            .entry(global.name.to_string())
+            .or_default()
+            .push(idx);
     }
     b.walk_items(&ast.items);
     b.pop_scope();
@@ -442,6 +478,7 @@ impl Analysis {
         let mut order: Vec<usize> = (0..self.scopes.len()).collect();
         order.sort_by_key(|&i| self.scopes[i].span.start);
         self.scope_order = order;
+        self.def_names = self.definitions.iter().map(|d| d.name.clone()).collect();
     }
 }
 impl Builder<'_> {
@@ -458,6 +495,7 @@ impl Builder<'_> {
             parent,
             span,
             defs: Vec::new(),
+            by_name: HashMap::new(),
         });
         self.scope_stack.push(id);
         id
@@ -539,6 +577,14 @@ impl Builder<'_> {
             is_builtin: false,
         });
         self.analysis.scopes[sid].defs.push(idx);
+        match self.analysis.scopes[sid].by_name.get_mut(name) {
+            Some(v) => v.push(idx),
+            None => {
+                self.analysis.scopes[sid]
+                    .by_name
+                    .insert(name.to_string(), vec![idx]);
+            }
+        }
     }
 
     fn record_use(&mut self, name: &str, span: Span) {
@@ -556,10 +602,12 @@ impl Builder<'_> {
             seq,
             def_idx,
         };
-        if let Some(frame) = self.lambda_stack.last_mut() {
-            frame.uses.push(u.clone());
-        }
+        let idx = self.analysis.uses.len();
+        self.use_by_span.entry(span).or_insert(idx);
         self.analysis.uses.push(u);
+        if let Some(frame) = self.lambda_stack.last_mut() {
+            frame.uses.push(idx);
+        }
     }
 
     fn diag_code(&mut self, span: Span, message: String, code: &'static str) {
@@ -575,10 +623,10 @@ impl Builder<'_> {
         let mut has_param = false;
         let mut has_any = false;
         while let Some(id) = cur {
-            let defs = self.analysis.scopes[id].defs.clone();
-            for didx in defs {
-                let d = &self.analysis.definitions[didx];
-                if d.name == name {
+            let scope = &self.analysis.scopes[id];
+            if let Some(idxs) = scope.by_name.get(name) {
+                for &didx in idxs {
+                    let d = &self.analysis.definitions[didx];
                     // Lambda arguments in the reference compiler are not
                     // checked against the prelude globals (e.g. the stdlib's
                     // `|&camera|` parameter), so ignore prelude builtins here.
@@ -591,7 +639,7 @@ impl Builder<'_> {
                     }
                 }
             }
-            cur = self.analysis.scopes[id].parent;
+            cur = scope.parent;
         }
         if has_param && kind != DefKind::Param {
             self.diag_code(
@@ -622,24 +670,65 @@ impl Builder<'_> {
         }
     }
 
-    /// Look up a lambda by its stable source span and infer what it returns.
-    /// Block bodies and other control flow remain unknown in this first
-    /// inference pass; inline lambda returns are the useful curried case.
-    fn function_at_span(&self, span: Span, depth: usize) -> Option<InferredFunction> {
+    /// Infer the callable shape of a lambda we already hold (no AST
+    /// search). Block bodies and other control flow remain unknown in
+    /// this first inference pass; inline lambda returns are the useful
+    /// curried case.
+    fn inferred_from_lambda(&self, lambda: &Lambda, depth: usize) -> Option<InferredFunction> {
         if depth > 16 {
             return None;
         }
-        let lambda = crate::cursor::lambda_with_span(self.ast, span)?;
         let return_lambda_span = match &lambda.body {
             LambdaBody::Inline(inner) => self
                 .infer_expression(inner, depth + 1)
                 .map(|function| function.lambda_span),
             LambdaBody::Block(_) => None,
         };
+        let params: Vec<ParamInfo> = lambda
+            .args
+            .iter()
+            .map(|a| ParamInfo {
+                name: a.name.clone(),
+                is_reference: a.is_reference,
+                has_default: a.default.is_some(),
+            })
+            .collect();
+        // Operator rendering skips the implicit trailing target (the
+        // first parameter), mirroring `operator_call_signature`.
+        let operator_parts = lambda
+            .args
+            .iter()
+            .skip(1)
+            .map(|a| {
+                let mut s = if a.is_reference {
+                    format!("&{}", a.name)
+                } else {
+                    a.name.clone()
+                };
+                if let Some(d) = &a.default {
+                    s.push_str(" = ");
+                    s.push_str(&crate::ast::literal_default_text(d));
+                }
+                s
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         Some(InferredFunction {
-            lambda_span: span,
+            lambda_span: lambda.span,
             return_lambda_span,
+            params,
+            signature: crate::ast::lambda_signature(lambda),
+            operator_parts,
         })
+    }
+
+    /// Look up a lambda by its stable source span and infer what it returns.
+    fn function_at_span(&self, span: Span, depth: usize) -> Option<InferredFunction> {
+        if depth > 16 {
+            return None;
+        }
+        let lambda = crate::cursor::lambda_with_span(self.ast, span)?;
+        self.inferred_from_lambda(lambda, depth)
     }
 
     /// Infer only callable shapes: direct lambdas, aliases, and ordinary
@@ -650,12 +739,12 @@ impl Builder<'_> {
             return None;
         }
         if let Some(lambda) = crate::ast::value_lambda(expr) {
-            return self.function_at_span(lambda.span, depth + 1);
+            return self.inferred_from_lambda(lambda, depth);
         }
         match crate::ast::unparen(expr) {
             Expression::Identifier(id) => {
-                let use_ = self.analysis.uses().iter().find(|u| u.span == id.span)?;
-                let definition = self.analysis.resolve_use(use_)?;
+                let idx = self.use_by_span.get(&id.span)?;
+                let definition = self.analysis.resolve_use(&self.analysis.uses[*idx])?;
                 let span = definition.lambda_span?;
                 self.function_at_span(span, depth + 1)
             }
@@ -679,37 +768,24 @@ impl Builder<'_> {
     fn define_binding(&mut self, pattern: &Pattern, value: &Expression, kind: DefKind) {
         if let Pattern::Identifier { span, name } = pattern {
             if let Some(inferred) = self.infer_expression(value, 0) {
-                if let Some(lambda) =
-                    crate::cursor::lambda_with_span(self.ast, inferred.lambda_span)
-                {
-                    self.check_shadow(name, kind, *span);
-                    let params = lambda
-                        .args
-                        .iter()
-                        .map(|a| ParamInfo {
-                            name: a.name.clone(),
-                            is_reference: a.is_reference,
-                            has_default: a.default.is_some(),
-                        })
-                        .collect();
-                    let is_operator = crate::ast::value_is_operator(value);
-                    let signature = if is_operator {
-                        crate::ast::operator_call_signature(name, lambda)
-                    } else {
-                        crate::ast::lambda_signature(lambda)
-                    };
-                    self.define_fn(
-                        name,
-                        kind,
-                        *span,
-                        signature,
-                        params,
-                        is_operator,
-                        inferred.lambda_span,
-                        inferred.return_lambda_span,
-                    );
-                    return;
-                }
+                self.check_shadow(name, kind, *span);
+                let is_operator = crate::ast::value_is_operator(value);
+                let signature = if is_operator {
+                    format!("{name}{{{}}} foo", inferred.operator_parts)
+                } else {
+                    inferred.signature.clone()
+                };
+                self.define_fn(
+                    name,
+                    kind,
+                    *span,
+                    signature,
+                    inferred.params.clone(),
+                    is_operator,
+                    inferred.lambda_span,
+                    inferred.return_lambda_span,
+                );
+                return;
             }
         }
         self.define_pattern(pattern, kind);
@@ -880,6 +956,10 @@ impl Builder<'_> {
     }
 
     fn walk_lambda(&mut self, l: &Lambda) {
+        // Definitions created from here on belong to this lambda (args
+        // and body, including nested lambdas); `check_captures` only
+        // needs to scan this slice for bound-inside names.
+        let defs_before = self.analysis.definitions.len();
         let mut saw_default = false;
         for arg in &l.args {
             if arg.default.is_some() {
@@ -894,7 +974,7 @@ impl Builder<'_> {
             }
         }
         self.push_scope(l.span);
-        for arg in l.args.clone() {
+        for arg in &l.args {
             let arg_span = arg.name_span.unwrap_or(arg.span);
             self.check_shadow(&arg.name, DefKind::Arg, arg_span);
             self.define_ref(&arg.name, DefKind::Arg, arg_span, arg.is_reference);
@@ -914,39 +994,48 @@ impl Builder<'_> {
             LambdaBody::Block(stmts) => self.walk_stmts(stmts),
         }
         let frame = self.lambda_stack.pop().expect("lambda frame pushed above");
-        self.check_captures(&frame);
+        self.check_captures(&frame, defs_before);
         self.pop_scope();
     }
 
     /// Capture check for one lambda frame: every recorded use that resolves
     /// to a mutable binding outside the lambda is an error.
-    fn check_captures(&mut self, frame: &LambdaFrame) {
+    /// `defs_before` is the definition count when the lambda walk began,
+    /// so bound-inside names only need scanning definitions created
+    /// during this lambda (any definition textually inside the lambda
+    /// span was created then).
+    fn check_captures(&mut self, frame: &LambdaFrame, defs_before: usize) {
         let lambda_span = frame.span;
-        for u in &frame.uses {
-            let bound_inside = self.analysis.definitions.iter().any(|d| {
-                !d.is_builtin
-                    && d.name == u.name
-                    && d.span.start >= lambda_span.start
-                    && d.span.end <= lambda_span.end
-            });
-            if bound_inside {
+        let bound_names: HashSet<String> = self.analysis.definitions[defs_before..]
+            .iter()
+            .filter(|d| {
+                !d.is_builtin && d.span.start >= lambda_span.start && d.span.end <= lambda_span.end
+            })
+            .map(|d| d.name.clone())
+            .collect();
+        for &uidx in &frame.uses {
+            let (name, span, scope_id) = {
+                let u = &self.analysis.uses[uidx];
+                (u.name.as_str(), u.span, u.scope_id)
+            };
+            if bound_names.contains(name) {
                 continue;
             }
-            let Some(d) = self
+            let Some(didx) = self
                 .analysis
-                .resolve_in(&u.name, u.scope_id, u.span.start)
-                .cloned()
+                .resolve_in_idx(name, scope_id, span.start, None)
             else {
                 continue;
             };
+            let d = &self.analysis.definitions[didx];
             let mutable = matches!(d.kind, DefKind::Var | DefKind::Param | DefKind::Mesh)
                 || (d.kind == DefKind::Arg && d.is_reference);
             if mutable {
                 self.diag_code(
-                    u.span,
+                    span,
                     format!(
                         "cannot capture variable '{}' as it is mutable but lambdas must be pure functions. Please change the variable type to 'let'",
-                        u.name
+                        name
                     ),
                     "mcld/lambda-capture",
                 );

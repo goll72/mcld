@@ -107,7 +107,7 @@ pub fn compute_with_roots_and_workspace(
     };
     let workspace = workspace.or(temporary_workspace.as_ref());
     let imports = doc.imports(stdlib);
-    let analysis = doc.analysis_with_modules(stdlib, imports.clone());
+    let analysis = doc.analysis_with_modules(stdlib, &imports);
     let used_definitions = analysis.used_def_indices();
     let mutated = mutated_names(&doc.ast);
 

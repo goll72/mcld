@@ -940,7 +940,7 @@ impl<'a> CompletionContext<'a> {
         let mut out = Vec::new();
         let analysis = self.doc.analysis(&self.state.stdlib);
         let imported_modules = analysis.imported_modules();
-        for import in self.doc.imports(&self.state.stdlib) {
+        for import in self.doc.imports(&self.state.stdlib).iter() {
             let crate::imports::ImportInfo { symbols, path, .. } = import;
             let Some(path) = path else {
                 continue;
@@ -970,7 +970,7 @@ impl<'a> CompletionContext<'a> {
                     filter_text: Some(name.clone()),
                     data: Some(completion_data(CompletionResolveData::UserSymbol {
                         path: path_data.clone(),
-                        name,
+                        name: name.clone(),
                     })),
                     ..Default::default()
                 });

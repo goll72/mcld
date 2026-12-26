@@ -108,12 +108,19 @@ pub fn format_with_options(source: &str, options: &FormatOptions) -> Result<Stri
         .into_iter()
         .map(|span| (span.start, span.end))
         .collect();
+    let mut line_starts = vec![0usize];
+    for (i, b) in source.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
     let formatter = Formatter {
         source,
         tokens,
         comments,
         structural,
         skip_ranges,
+        line_starts,
     };
     let document = formatter.format_node(tree.root_node());
     let line_ending = if source.contains("\r\n") {
@@ -123,12 +130,14 @@ pub fn format_with_options(source: &str, options: &FormatOptions) -> Result<Stri
     };
     let renderer = Renderer::new(options, line_ending);
     let candidate = renderer.render(&document);
-    let candidate = finish_candidate(candidate, options, line_ending, trailing_comment_cr);
+    let candidate = finish_candidate(candidate, options, line_ending, trailing_comment_cr, source);
 
     // A whitespace edit must not change the lexical content or produce a
     // recovered/invalid tree. Falling back is preferable to a destructive
-    // formatting result for unfamiliar grammar constructs.
-    if !valid_candidate(source, &candidate) {
+    // formatting result for unfamiliar grammar constructs. The original
+    // manifest reuses the initial parse; the candidate is parsed once
+    // for both the syntax check and its manifest.
+    if !valid_candidate(source, &candidate, &tree) {
         return Ok(source.to_string());
     }
     Ok(candidate)
@@ -148,17 +157,18 @@ fn has_syntax_errors(source: &str, tree: &tree_sitter::Tree) -> bool {
             .any(|d| d.severity == Some(async_lsp::lsp_types::DiagnosticSeverity::ERROR))
 }
 
-fn valid_candidate(original: &str, candidate: &str) -> bool {
+fn valid_candidate(original: &str, candidate: &str, original_tree: &tree_sitter::Tree) -> bool {
     if original == candidate {
         return true;
     }
     let Ok(tree) = parse_source(candidate) else {
-        return false;
+        return character_manifest(original) == character_manifest(candidate);
     };
     if has_syntax_errors(candidate, &tree) {
         return false;
     }
-    lexical_manifest(original) == lexical_manifest(candidate)
+    lexical_manifest_with_tree(original_tree, original)
+        == lexical_manifest_with_tree(&tree, candidate)
         && character_manifest(original) == character_manifest(candidate)
 }
 
@@ -178,8 +188,29 @@ pub fn diff_source(original: &str, formatted: &str) -> Vec<SourceEdit> {
     const MAX_DIFF_CELLS: usize = 4_000_000;
     let original_lines: Vec<&str> = original.split_inclusive('\n').collect();
     let formatted_lines: Vec<&str> = formatted.split_inclusive('\n').collect();
-    let rows = original_lines.len() + 1;
-    let columns = formatted_lines.len() + 1;
+
+    // Trim the common affix: formatting typically touches few lines, so
+    // the LCS only needs to run over the changed middle. The Equals for
+    // the affix are emitted directly, keeping reconstruction unchanged.
+    let mut prefix = 0usize;
+    while prefix < original_lines.len()
+        && prefix < formatted_lines.len()
+        && original_lines[prefix] == formatted_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < original_lines.len() - prefix
+        && suffix < formatted_lines.len() - prefix
+        && original_lines[original_lines.len() - 1 - suffix]
+            == formatted_lines[formatted_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let orig_mid = &original_lines[prefix..original_lines.len() - suffix];
+    let fmt_mid = &formatted_lines[prefix..formatted_lines.len() - suffix];
+    let rows = orig_mid.len() + 1;
+    let columns = fmt_mid.len() + 1;
     if rows.saturating_mul(columns) > MAX_DIFF_CELLS {
         return vec![SourceEdit {
             range: 0..original.len(),
@@ -187,14 +218,17 @@ pub fn diff_source(original: &str, formatted: &str) -> Vec<SourceEdit> {
         }];
     }
 
-    let mut lcs = vec![vec![0u32; columns]; rows];
-    for i in (0..original_lines.len()).rev() {
-        for j in (0..formatted_lines.len()).rev() {
-            lcs[i][j] = if original_lines[i] == formatted_lines[j] {
-                lcs[i + 1][j + 1] + 1
+    // Flat LCS matrix (one allocation) over the trimmed middle.
+    let mut lcs = vec![0u32; rows * columns];
+    let at = |lcs: &[u32], i: usize, j: usize| lcs[i * columns + j];
+    for i in (0..orig_mid.len()).rev() {
+        for j in (0..fmt_mid.len()).rev() {
+            let v = if orig_mid[i] == fmt_mid[j] {
+                at(&lcs, i + 1, j + 1) + 1
             } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
+                at(&lcs, i + 1, j).max(at(&lcs, i, j + 1))
             };
+            lcs[i * columns + j] = v;
         }
     }
 
@@ -204,18 +238,16 @@ pub fn diff_source(original: &str, formatted: &str) -> Vec<SourceEdit> {
         Delete,
         Insert,
     }
-    let mut operations = Vec::new();
+    let mut operations = Vec::with_capacity(prefix + orig_mid.len() + fmt_mid.len() + suffix);
+    operations.extend(std::iter::repeat_n(Operation::Equal, prefix));
     let (mut i, mut j) = (0usize, 0usize);
-    while i < original_lines.len() || j < formatted_lines.len() {
-        if i < original_lines.len()
-            && j < formatted_lines.len()
-            && original_lines[i] == formatted_lines[j]
-        {
+    while i < orig_mid.len() || j < fmt_mid.len() {
+        if i < orig_mid.len() && j < fmt_mid.len() && orig_mid[i] == fmt_mid[j] {
             operations.push(Operation::Equal);
             i += 1;
             j += 1;
-        } else if j < formatted_lines.len()
-            && (i == original_lines.len() || lcs[i][j + 1] > lcs[i + 1][j])
+        } else if j < fmt_mid.len()
+            && (i == orig_mid.len() || at(&lcs, i, j + 1) > at(&lcs, i + 1, j))
         {
             operations.push(Operation::Insert);
             j += 1;
@@ -224,6 +256,7 @@ pub fn diff_source(original: &str, formatted: &str) -> Vec<SourceEdit> {
             i += 1;
         }
     }
+    operations.extend(std::iter::repeat_n(Operation::Equal, suffix));
 
     let mut edits = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
@@ -310,7 +343,11 @@ pub fn diff_source(original: &str, formatted: &str) -> Vec<SourceEdit> {
     expanded
 }
 
-fn trim_trailing_whitespace_preserving_atoms(candidate: String) -> String {
+fn trim_trailing_whitespace_preserving_atoms(candidate: String, original: &str) -> String {
+    // Already-formatted input needs no candidate parse for trimming.
+    if candidate == original {
+        return candidate;
+    }
     let Ok(tree) = parse_source(&candidate) else {
         return candidate;
     };
@@ -318,6 +355,9 @@ fn trim_trailing_whitespace_preserving_atoms(candidate: String) -> String {
     collect_protected_ranges(tree.root_node(), &mut protected);
     let mut result = String::with_capacity(candidate.len());
     let mut offset = 0usize;
+    // Protected ranges are disjoint and in source order (DFS), so a
+    // single advancing pointer replaces a full scan per line.
+    let mut protected_idx = 0usize;
     for line in candidate.split_inclusive('\n') {
         let line_start = offset;
         offset += line.len();
@@ -329,9 +369,12 @@ fn trim_trailing_whitespace_preserving_atoms(candidate: String) -> String {
                     .map(|content| line_start + content.len())
             })
             .unwrap_or(offset);
-        let is_protected = protected
-            .iter()
-            .any(|(start, end)| *start < content_end && *end > line_start);
+        while protected_idx < protected.len() && protected[protected_idx].1 <= line_start {
+            protected_idx += 1;
+        }
+        let is_protected = protected_idx < protected.len()
+            && protected[protected_idx].0 < content_end
+            && protected[protected_idx].1 > line_start;
         if is_protected {
             result.push_str(line);
             continue;
@@ -361,9 +404,10 @@ fn finish_candidate(
     options: &FormatOptions,
     line_ending: &str,
     trailing_comment_cr: bool,
+    original: &str,
 ) -> String {
     let candidate = if options.trim_trailing_whitespace {
-        trim_trailing_whitespace_preserving_atoms(candidate)
+        trim_trailing_whitespace_preserving_atoms(candidate, original)
     } else {
         candidate
     };
@@ -414,7 +458,9 @@ enum Doc {
     Group(Box<Doc>),
     /// A group whose width probe is limited to its own contents. Unlike a
     /// regular group, following commands cannot force it to break.
-    IndependentGroup(Box<Doc>),
+    /// `trailing_width` is mandatory following text on the same line that
+    /// must still fit (e.g. the ` {` after block-lambda arguments).
+    IndependentGroup(Box<Doc>, usize),
     /// Force the contained document into break mode, independently of the
     /// surrounding group's flat/break choice.
     Break(Box<Doc>),
@@ -440,8 +486,8 @@ fn group(document: Doc) -> Doc {
     Doc::Group(Box::new(document))
 }
 
-fn independent_group(document: Doc) -> Doc {
-    Doc::IndependentGroup(Box::new(document))
+fn independent_group(document: Doc, trailing_width: usize) -> Doc {
+    Doc::IndependentGroup(Box::new(document), trailing_width)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,7 +496,7 @@ enum Mode {
     Break,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Command<'a> {
     indent: usize,
     mode: Mode,
@@ -538,13 +584,18 @@ impl<'a> Renderer<'a> {
                     document: document.as_ref(),
                 }),
                 Doc::Group(document) => {
-                    let mut probe = commands.clone();
-                    probe.push(Command {
-                        indent: command.indent,
-                        mode: Mode::Flat,
-                        document: document.as_ref(),
-                    });
-                    let mode = if self.fits(self.options.max_line_width, &probe) {
+                    // Probe = this group on top of the pending commands;
+                    // `fits` materializes that stack once instead of
+                    // cloning the command vec here and again inside.
+                    let mode = if self.fits_with(
+                        self.options.max_line_width,
+                        Command {
+                            indent: command.indent,
+                            mode: Mode::Flat,
+                            document: document.as_ref(),
+                        },
+                        &commands,
+                    ) {
                         Mode::Flat
                     } else {
                         Mode::Break
@@ -555,16 +606,19 @@ impl<'a> Renderer<'a> {
                         document: document.as_ref(),
                     });
                 }
-                Doc::IndependentGroup(document) => {
+                Doc::IndependentGroup(document, trailing) => {
                     // Do not include the commands following this group in the
                     // probe. A multiline body has its own group and must not
                     // make a short lambda argument list break as a side effect.
+                    // Mandatory following text (`trailing`, e.g. ` {`) is
+                    // still charged against the width.
                     let probe = vec![Command {
                         indent: command.indent,
                         mode: Mode::Flat,
                         document: document.as_ref(),
                     }];
-                    let mode = if self.fits(self.options.max_line_width, &probe) {
+                    let width = self.options.max_line_width.saturating_sub(*trailing);
+                    let mode = if self.fits_stack(width, probe) {
                         Mode::Flat
                     } else {
                         Mode::Break
@@ -601,13 +655,18 @@ impl<'a> Renderer<'a> {
     /// Whether the next flat commands fit on the current physical line.
     /// A hard/breaking line ends the probe successfully. For a multiline raw
     /// literal, only its first line participates in the current width decision.
-    fn fits(&self, width: usize, commands: &[Command]) -> bool {
+    fn fits_with(&self, width: usize, extra: Command, rest: &[Command]) -> bool {
+        let mut probe = rest.to_vec();
+        probe.push(extra);
+        self.fits_stack(width, probe)
+    }
+
+    fn fits_stack(&self, width: usize, mut stack: Vec<Command>) -> bool {
         let pending_width = self
             .pending_indent
             .map(|indent| self.options.indent.repeat(indent).chars().count())
             .unwrap_or(0);
         let mut remaining = width as isize - self.column as isize - pending_width as isize;
-        let mut stack = commands.to_vec();
         while let Some(command) = stack.pop() {
             match command.document {
                 Doc::Nil => {}
@@ -658,7 +717,7 @@ impl<'a> Renderer<'a> {
                     mode: command.mode,
                     document: document.as_ref(),
                 }),
-                Doc::Group(document) | Doc::IndependentGroup(document) => stack.push(Command {
+                Doc::Group(document) | Doc::IndependentGroup(document, _) => stack.push(Command {
                     indent: command.indent,
                     mode: Mode::Flat,
                     document: document.as_ref(),
@@ -945,10 +1004,7 @@ fn scan_quoted_string(source: &str, start: usize) -> usize {
 /// CST shape manifest used by the candidate gate. Strings and comments are
 /// opaque atomic slices; other composite nodes retain their kind and nesting
 /// so whitespace edits cannot silently change the parsed structure.
-fn lexical_manifest(source: &str) -> Vec<String> {
-    let Ok(tree) = parse_source(source) else {
-        return character_manifest(source);
-    };
+fn lexical_manifest_with_tree(tree: &tree_sitter::Tree, source: &str) -> Vec<String> {
     let mut result = Vec::new();
     collect_cst_manifest(tree.root_node(), source, &mut result);
     result
@@ -1122,6 +1178,9 @@ struct Formatter<'a> {
     /// come from actionable `fmt::skip` directives and include the directive
     /// comment itself.
     skip_ranges: Vec<(usize, usize)>,
+    /// Byte offset of each line start, precomputed once so `line_at`
+    /// is a binary search instead of rescanning the source prefix.
+    line_starts: Vec<usize>,
 }
 
 impl<'a> Formatter<'a> {
@@ -1327,7 +1386,10 @@ impl<'a> Formatter<'a> {
     }
 
     fn line_at(&self, offset: usize) -> usize {
-        self.source[..offset].matches('\n').count()
+        // Number of '\n' before `offset` == (line starts <= offset) - 1.
+        self.line_starts
+            .partition_point(|&s| s <= offset)
+            .saturating_sub(1)
     }
 
     fn format_statement_group(&self, node: Node) -> Doc {
@@ -1775,9 +1837,17 @@ impl<'a> Formatter<'a> {
         }
         let arguments = Self::field(node, "arguments");
         let body = Self::field(node, "body");
+        // A block body appends a mandatory ` {` after the arguments; the
+        // independent arguments probe must charge for it or the first
+        // line can exceed the width by exactly those two columns.
+        let trailing_width = if body.is_some_and(|b| b.kind() == "statement_group") {
+            2
+        } else {
+            0
+        };
         let mut docs = Vec::new();
         if let Some(arguments) = arguments {
-            docs.push(self.format_lambda_arguments(arguments));
+            docs.push(self.format_lambda_arguments(arguments, trailing_width));
         }
         if let Some(body) = body {
             if body.kind() == "statement_group" {
@@ -1793,7 +1863,7 @@ impl<'a> Formatter<'a> {
         concat(docs)
     }
 
-    fn format_lambda_arguments(&self, node: Node) -> Doc {
+    fn format_lambda_arguments(&self, node: Node, trailing_width: usize) -> Doc {
         let children = Self::children(node);
         let bars: Vec<Node> = children
             .iter()
@@ -1809,7 +1879,7 @@ impl<'a> Formatter<'a> {
             .filter(|child| child.kind() == "argument")
             .collect();
         let inner = self.format_argument_sequence(&args);
-        self.delimited_raw_independent(open, inner, close)
+        self.delimited_raw_independent(open, inner, close, trailing_width)
     }
 
     fn format_operator(&self, node: Node) -> Doc {
@@ -2026,11 +2096,17 @@ impl<'a> Formatter<'a> {
     }
 
     fn delimited_raw(&self, open: Node, inner: Doc, close: Node, force_multiline: bool) -> Doc {
-        self.delimited_raw_impl(open, inner, close, force_multiline, false)
+        self.delimited_raw_impl(open, inner, close, force_multiline, usize::MAX)
     }
 
-    fn delimited_raw_independent(&self, open: Node, inner: Doc, close: Node) -> Doc {
-        self.delimited_raw_impl(open, inner, close, false, true)
+    fn delimited_raw_independent(
+        &self,
+        open: Node,
+        inner: Doc,
+        close: Node,
+        trailing_width: usize,
+    ) -> Doc {
+        self.delimited_raw_impl(open, inner, close, false, trailing_width)
     }
 
     fn delimited_raw_impl(
@@ -2039,15 +2115,17 @@ impl<'a> Formatter<'a> {
         inner: Doc,
         close: Node,
         force_multiline: bool,
-        independent: bool,
+        trailing_width: usize,
     ) -> Doc {
         let open_text = open.utf8_text(self.source.as_bytes()).unwrap_or("(");
         let close_text = close.utf8_text(self.source.as_bytes()).unwrap_or(")");
         let make_group = |document: Doc| {
-            if independent {
-                independent_group(document)
-            } else {
+            // Regular groups pass trailing_width = usize::MAX sentinel
+            // via delimited_raw; independent groups carry theirs here.
+            if trailing_width == usize::MAX {
                 group(document)
+            } else {
+                independent_group(document, trailing_width)
             }
         };
         if matches!(open_text, "{") && matches!(close_text, "}") {
@@ -2090,13 +2168,16 @@ impl<'a> Formatter<'a> {
         if self.has_comment_in_range(start, end) {
             return raw(&self.source[start..end]);
         }
-        let tokens: Vec<SourceToken> = self
-            .tokens
+        // Tokens are in source order; slice the overlapping range by
+        // binary search and borrow the tokens instead of cloning
+        // their text out of a whole-document scan.
+        let lo = self.tokens.partition_point(|t| t.end <= start);
+        let hi = self.tokens.partition_point(|t| t.start < end);
+        let tokens: Vec<&SourceToken> = self.tokens[lo..hi]
             .iter()
             .filter(|token| {
                 token.start >= start && token.end <= end && token.kind != TokenKind::Semicolon
             })
-            .cloned()
             .collect();
         if tokens.is_empty() {
             return Doc::Nil;
@@ -2104,12 +2185,12 @@ impl<'a> Formatter<'a> {
         group(self.format_token_sequence(&tokens, chain_indent))
     }
 
-    fn format_token_sequence(&self, tokens: &[SourceToken], _chain_indent: usize) -> Doc {
+    fn format_token_sequence(&self, tokens: &[&SourceToken], _chain_indent: usize) -> Doc {
         let mut docs = Vec::new();
         let mut index = 0usize;
         let mut previous: Option<&SourceToken> = None;
         while index < tokens.len() {
-            let token = &tokens[index];
+            let token: &SourceToken = tokens[index];
             if token.kind == TokenKind::Comment {
                 if previous.is_some() {
                     docs.push(text(" "));
@@ -2133,7 +2214,7 @@ impl<'a> Formatter<'a> {
                     docs.push(text(" "));
                 }
                 docs.push(document);
-                previous = tokens.get(close);
+                previous = tokens.get(close).copied();
                 index = close + 1;
                 continue;
             }
@@ -2318,7 +2399,7 @@ fn needs_space(previous: &SourceToken, current: &SourceToken) -> bool {
     true
 }
 
-fn matching_delimiter(tokens: &[SourceToken], open_index: usize) -> Option<usize> {
+fn matching_delimiter(tokens: &[&SourceToken], open_index: usize) -> Option<usize> {
     let open = tokens.get(open_index)?;
     let expected = match open.text.as_str() {
         "(" => ")",

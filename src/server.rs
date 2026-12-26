@@ -53,7 +53,16 @@ struct LiveDocumentState {
     playback: Option<live::Playback>,
 }
 
-type SemanticTokensCache = HashMap<lsp_types::Url, Vec<(String, Vec<lsp_types::SemanticToken>)>>;
+/// One recorded full semantic-token stream, reusable while the document
+/// version and resolved import set stay the same.
+struct CachedSemanticTokens {
+    result_id: String,
+    tokens: Arc<Vec<lsp_types::SemanticToken>>,
+    doc_version: i32,
+    imports: Arc<[crate::imports::ImportInfo]>,
+}
+
+type SemanticTokensCache = HashMap<lsp_types::Url, Vec<CachedSemanticTokens>>;
 
 /// State shared between request handlers and the live-bridge tasks.
 struct Shared {
@@ -77,6 +86,12 @@ struct Shared {
     watch_registration: AtomicBool,
     /// Monotonic counter for semantic-token `resultId` values.
     next_tokens_id: AtomicU64,
+    /// Generation of the latest workspace-refresh request; superseded
+    /// refresh tasks bail out instead of re-linting every document.
+    workspace_refresh_generation: AtomicU64,
+    /// Content hash cache for live-bridge merging, keyed by
+    /// `(url, document version)`, so one edit is hashed once per cycle.
+    live_hash_cache: Mutex<HashMap<(lsp_types::Url, i32), String>>,
     /// Recent full semantic-token streams per URI (bounded) for delta diffs.
     semantic_tokens_cache: Mutex<SemanticTokensCache>,
 }
@@ -240,7 +255,9 @@ impl Shared {
     fn record_semantic_tokens(
         &self,
         url: &lsp_types::Url,
-        tokens: Vec<lsp_types::SemanticToken>,
+        tokens: Arc<Vec<lsp_types::SemanticToken>>,
+        doc_version: i32,
+        imports: Arc<[crate::imports::ImportInfo]>,
     ) -> String {
         const MAX_CACHED_VERSIONS: usize = 4;
         let result_id = self
@@ -249,7 +266,12 @@ impl Shared {
             .to_string();
         let mut cache = lock(&self.semantic_tokens_cache);
         let entries = cache.entry(url.clone()).or_default();
-        entries.push((result_id.clone(), tokens));
+        entries.push(CachedSemanticTokens {
+            result_id: result_id.clone(),
+            tokens,
+            doc_version,
+            imports,
+        });
         if entries.len() > MAX_CACHED_VERSIONS {
             let excess = entries.len() - MAX_CACHED_VERSIONS;
             entries.drain(0..excess);
@@ -261,30 +283,64 @@ impl Shared {
         &self,
         url: &lsp_types::Url,
         previous_result_id: &str,
-    ) -> Option<Vec<lsp_types::SemanticToken>> {
+    ) -> Option<Arc<Vec<lsp_types::SemanticToken>>> {
         let cache = lock(&self.semantic_tokens_cache);
         cache
             .get(url)?
             .iter()
-            .find(|(id, _)| id == previous_result_id)
-            .map(|(_, tokens)| tokens.clone())
+            .find(|e| e.result_id == previous_result_id)
+            .map(|e| Arc::clone(&e.tokens))
+    }
+
+    /// Reuse the most recent token stream when the document version and
+    /// resolved import set are unchanged — the common case for repeat
+    /// full/delta/range requests (e.g. viewport changes) between edits.
+    /// Returns the cached entry's `result_id` alongside the tokens so
+    /// callers can answer without recomputing or re-registering.
+    fn cached_semantic_tokens(
+        &self,
+        url: &lsp_types::Url,
+        doc_version: i32,
+        imports: &[crate::imports::ImportInfo],
+    ) -> Option<(String, Arc<Vec<lsp_types::SemanticToken>>)> {
+        let cache = lock(&self.semantic_tokens_cache);
+        cache.get(url)?.iter().rev().find_map(|e| {
+            if e.doc_version == doc_version && e.imports.as_ref() == imports {
+                Some((e.result_id.clone(), Arc::clone(&e.tokens)))
+            } else {
+                None
+            }
+        })
     }
 
     async fn publish_diagnostics(&self, url: lsp_types::Url, expected_version: Option<i32>) {
         let Some(shared_doc) = self.docs.get(&url) else {
             return;
         };
-        // Keep the read guard through notification. If an edit wins the race,
-        // this task simply leaves publication to the task for the new version.
-        let doc = shared_doc.read();
-        if expected_version.is_some_and(|version| doc.version != version) {
+        // Compute the owned diagnostics under the read guard, then drop
+        // it before notifying: an edit racing publication leaves the new
+        // version's task to publish, and writers are not blocked across
+        // the client notification. Identity + version are re-checked
+        // immediately before notifying (no awaits in between).
+        let (doc_version, diagnostics, client_version) = {
+            let doc = shared_doc.read();
+            if expected_version.is_some_and(|version| doc.version != version) {
+                return;
+            }
+            let doc_version = doc.version;
+            let path = doc.path.clone();
+            let text = doc.text();
+            let client_version = lock(&self.client_versions).get(&url).copied();
+            let diagnostics = self.merge_live_diagnostics(&url, doc_version, &path, &text, &doc);
+            (doc_version, diagnostics, client_version)
+        };
+        if !self
+            .docs
+            .get(&url)
+            .is_some_and(|cur| cur.is_same_as(&shared_doc) && cur.read().version == doc_version)
+        {
             return;
         }
-        let doc_version = doc.version;
-        let path = doc.path.clone();
-        let text = doc.text();
-        let client_version = lock(&self.client_versions).get(&url).copied();
-        let diagnostics = self.merge_live_diagnostics(&url, doc_version, &path, &text, &doc);
 
         let params = lsp_types::PublishDiagnosticsParams {
             uri: url,
@@ -294,6 +350,34 @@ impl Shared {
         let _ = self
             .client
             .notify::<notification::PublishDiagnostics>(params);
+    }
+
+    /// Store local diagnostics unless the document was closed (and
+    /// possibly reopened) since `shared` was captured. Entries are
+    /// keyed by document version, so a same-incarnation edit between
+    /// compute and store can only leave a dead old-version entry;
+    /// a different incarnation must never be served, and version
+    /// numbers alone cannot distinguish them after a reopen.
+    fn store_local_diagnostics(
+        &self,
+        url: lsp_types::Url,
+        shared: &SharedDoc,
+        doc_version: i32,
+        diagnostics: Vec<lsp_types::Diagnostic>,
+    ) {
+        if self
+            .docs
+            .get(&url)
+            .is_some_and(|cur| cur.is_same_as(shared))
+        {
+            lock(&self.local_diagnostics).insert(
+                url,
+                CachedLocalDiagnostics {
+                    doc_version,
+                    diagnostics,
+                },
+            );
+        }
     }
 
     /// Apply an app notification, dropping stale updates whose content hash
@@ -335,7 +419,21 @@ impl Shared {
         for (uri, shared_doc) in candidates {
             let matches = {
                 let doc = shared_doc.read();
-                live::content_hash(&doc.text()) == sync.content_hash
+                let key = (uri.clone(), doc.version);
+                let hash = {
+                    let mut cache = lock(&self.live_hash_cache);
+                    // Drop stale entries for this url so only the latest
+                    // version's hash is retained.
+                    cache.retain(|(u, _), _| *u != uri);
+                    if let Some(cached) = cache.get(&key) {
+                        cached.clone()
+                    } else {
+                        let hash = live::content_hash(&doc.text());
+                        cache.insert(key, hash.clone());
+                        hash
+                    }
+                };
+                hash == sync.content_hash
             };
             if matches {
                 matching.push(uri);
@@ -498,16 +596,28 @@ fn refresh_workspace_paths(
     if paths.is_empty() {
         return;
     }
+    // Coalesce bursts: only the newest refresh task re-lints; superseded
+    // tasks still invalidate their own paths below, then bail out.
+    let generation = server
+        .workspace_refresh_generation
+        .fetch_add(1, Ordering::Relaxed)
+        + 1;
     tokio::spawn(async move {
         {
             let workspace = state.read().await.workspace.clone();
             let invalidated = paths.clone();
             let _ = tokio::task::spawn_blocking(move || workspace.invalidate(&invalidated)).await;
         }
+        if server.workspace_refresh_generation.load(Ordering::Relaxed) != generation {
+            return;
+        }
         // Imported files may have changed, appeared, moved, or disappeared:
         // forget cached import metadata and re-lint every open document.
         let st = state.read().await;
         for (url, shared_doc) in docs.entries() {
+            if server.workspace_refresh_generation.load(Ordering::Relaxed) != generation {
+                return;
+            }
             let doc_version = {
                 let mut doc = shared_doc.write();
                 doc.invalidate_imports();
@@ -522,13 +632,7 @@ fn refresh_workspace_paths(
                 }
                 compute_diagnostics(&st, &docs, &doc)
             };
-            lock(&server.local_diagnostics).insert(
-                url.clone(),
-                CachedLocalDiagnostics {
-                    doc_version,
-                    diagnostics,
-                },
-            );
+            server.store_local_diagnostics(url.clone(), &shared_doc, doc_version, diagnostics);
             server.publish_diagnostics(url, Some(doc_version)).await;
         }
     });
@@ -633,7 +737,7 @@ fn semantic_tokens_for<'a>(st: &'a State, doc: &'a Document) -> Vec<lsp_types::S
     // Include resolved imports so identifiers exported by user modules can be
     // classified by their declaration metadata, not just as plain variables.
     let imports = doc.imports(&st.stdlib);
-    let analysis = doc.analysis_with_modules(&st.stdlib, imports.clone());
+    let analysis = doc.analysis_with_modules(&st.stdlib, imports.as_ref());
     tracing::debug!(
         doc_version = doc.version,
         definitions = analysis.definitions().len(),
@@ -771,6 +875,8 @@ impl Backend {
             live_tx: Mutex::new(None),
             watch_registration: AtomicBool::new(false),
             next_tokens_id: AtomicU64::new(1),
+            workspace_refresh_generation: AtomicU64::new(0),
+            live_hash_cache: Mutex::new(HashMap::new()),
             semantic_tokens_cache: Mutex::new(HashMap::new()),
         });
         Self {
@@ -1117,7 +1223,7 @@ impl LanguageServer for Backend {
         let document = Document::new(url.clone(), path.clone(), &text)
             .with_position_encoding(position_encoding);
         let doc_version = document.version;
-        docs.insert(url.clone(), document);
+        let opened_shared = docs.insert(url.clone(), document);
         lock(&server.client_versions).insert(url.clone(), client_version);
         server.send_live(live::BridgeCommand::DidOpen {
             path,
@@ -1125,9 +1231,9 @@ impl LanguageServer for Backend {
         });
         tokio::spawn(async move {
             let st = state.read().await;
-            let Some(doc_shared) = docs.get(&url) else {
-                return;
-            };
+            // Use the incarnation captured at didOpen, not a re-fetch:
+            // after close+reopen a re-fetch would find the new document.
+            let doc_shared = opened_shared;
             {
                 let doc = doc_shared.read();
                 if doc.version != doc_version {
@@ -1152,13 +1258,7 @@ impl LanguageServer for Backend {
                         .join(","),
                     "publishDiagnostics"
                 );
-                lock(&server.local_diagnostics).insert(
-                    url.clone(),
-                    CachedLocalDiagnostics {
-                        doc_version,
-                        diagnostics,
-                    },
-                );
+                server.store_local_diagnostics(url.clone(), &doc_shared, doc_version, diagnostics);
             }
             drop(st);
             server.publish_diagnostics(url, Some(doc_version)).await;
@@ -1194,7 +1294,7 @@ impl LanguageServer for Backend {
         // Apply and reparse synchronously. A notification handler cannot
         // await, and deferring this work lets the next request (notably a
         // semantic-token delta) observe the previous document version.
-        let changed_version = {
+        let changed = {
             let Some(doc_shared) = docs.get(&url) else {
                 tracing::warn!(uri = %url, "didChange for an unknown document");
                 return ControlFlow::Continue(());
@@ -1233,10 +1333,10 @@ impl LanguageServer for Backend {
                     path: doc.path.clone(),
                     text: doc.text(),
                 });
-                Some(doc.version)
+                Some((doc.version, doc_shared.clone()))
             }
         };
-        let Some(doc_version) = changed_version else {
+        let Some((doc_version, changed_shared)) = changed else {
             return ControlFlow::Continue(());
         };
 
@@ -1246,9 +1346,8 @@ impl LanguageServer for Backend {
         tokio::spawn(async move {
             // Lock order is always state -> document (see crate::state::Docs).
             let st = state.read().await;
-            let Some(doc_shared) = docs.get(&url) else {
-                return;
-            };
+            // Captured incarnation, not a re-fetch by URL.
+            let doc_shared = changed_shared;
             {
                 let doc = doc_shared.read();
                 if doc.version != doc_version {
@@ -1273,13 +1372,9 @@ impl LanguageServer for Backend {
                         .join(","),
                     "publishDiagnostics"
                 );
-                lock(&server.local_diagnostics).insert(
-                    url.clone(),
-                    CachedLocalDiagnostics {
-                        doc_version: doc.version,
-                        diagnostics,
-                    },
-                );
+                let version = doc.version;
+                drop(doc);
+                server.store_local_diagnostics(url.clone(), &doc_shared, version, diagnostics);
             }
             drop(st);
             server.publish_diagnostics(url, Some(doc_version)).await;
@@ -1752,8 +1847,23 @@ impl LanguageServer for Backend {
             };
             let doc = shared.read();
             tracing::debug!(uri = %uri, doc_version = doc.version, "semanticTokens/full: document known");
-            let tokens = semantic_tokens_for(&st, &doc);
-            let result_id = server.record_semantic_tokens(&uri, tokens.clone());
+            let imports = doc.imports(&st.stdlib);
+            let doc_version = doc.version;
+            let tokens = if let Some((result_id, cached)) =
+                server.cached_semantic_tokens(&uri, doc_version, &imports)
+            {
+                tracing::debug!(uri = %uri, "semanticTokens/full: cache hit");
+                return Ok(Some(lsp_types::SemanticTokensResult::Tokens(
+                    lsp_types::SemanticTokens {
+                        result_id: Some(result_id),
+                        data: (*cached).clone(),
+                    },
+                )));
+            } else {
+                semantic_tokens_for(&st, &doc)
+            };
+            let result_id =
+                server.record_semantic_tokens(&uri, tokens.clone().into(), doc_version, imports);
             tracing::debug!(
                 uri = %uri,
                 doc_version = doc.version,
@@ -1785,9 +1895,19 @@ impl LanguageServer for Backend {
                 return Ok(None);
             };
             let doc = shared.read();
-            let tokens = semantic_tokens_for(&st, &doc);
+            let imports = doc.imports(&st.stdlib);
+            let doc_version = doc.version;
+            let tokens = if let Some((_result_id, cached)) =
+                server.cached_semantic_tokens(&uri, doc_version, &imports)
+            {
+                tracing::debug!(uri = %uri, "semanticTokens/full/delta: cache hit");
+                (*cached).clone()
+            } else {
+                semantic_tokens_for(&st, &doc)
+            };
             let previous = server.previous_semantic_tokens(&uri, &previous_result_id);
-            let result_id = server.record_semantic_tokens(&uri, tokens.clone());
+            let result_id =
+                server.record_semantic_tokens(&uri, tokens.clone().into(), doc_version, imports);
             if let Some(prev) = previous {
                 let edits = compute_semantic_token_edits(&prev, &tokens);
                 return Ok(Some(lsp_types::SemanticTokensFullDeltaResult::TokensDelta(
@@ -1812,6 +1932,7 @@ impl LanguageServer for Backend {
     ) -> BoxFuture<'static, Result<Option<lsp_types::SemanticTokensRangeResult>, Self::Error>> {
         let state = self.state.clone();
         let docs = self.docs.clone();
+        let server = self.shared.clone();
         let uri = params.text_document.uri;
         let range = params.range;
         tracing::info!(uri = %uri, range = ?range, "semanticTokens/range request");
@@ -1827,7 +1948,16 @@ impl LanguageServer for Backend {
                 doc_version = doc.version,
                 "semanticTokens/range: document known"
             );
-            let all_tokens = semantic_tokens_for(&st, &doc);
+            let imports = doc.imports(&st.stdlib);
+            let doc_version = doc.version;
+            let all_tokens = if let Some((_result_id, cached)) =
+                server.cached_semantic_tokens(&uri, doc_version, &imports)
+            {
+                tracing::debug!(uri = %uri, "semanticTokens/range: cache hit");
+                (*cached).clone()
+            } else {
+                semantic_tokens_for(&st, &doc)
+            };
             let filtered = crate::semantic_tokens::filter_range(
                 &all_tokens,
                 range.start.line,

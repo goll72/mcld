@@ -629,7 +629,12 @@ fn build_lambda(lambda: Node, source: &str) -> Lambda {
 /// ranges are disjoint.
 struct GroupCache {
     cache: HashMap<(u16, std::ops::Range<usize>), CachedItem>,
-    pool: HashMap<(u16, std::ops::Range<usize>), CachedItem>,
+    /// Snapshot entries rekeyed once at build start to post-edit
+    /// coordinates and indexed by text hash, so a lookup is one hash-map
+    /// probe instead of a linear scan mapped through every edit.
+    pool: HashMap<(u16, std::ops::Range<usize>, u64), Vec<CachedItem>>,
+    /// This build's edits, for rebasing spans on hits (pool keys are
+    /// already post-edit, so lookups don't need them).
     edits: Vec<tree_sitter::InputEdit>,
     // Nested-statement hit/miss counters, merged into `BuildStats` when
     // the build finishes.
@@ -660,74 +665,87 @@ fn text_hash(source: &str, node: Node) -> u64 {
     h
 }
 
-/// Find the pool entry for `node`: same kind and pre-edit range (mapped
-/// through the edits) AND the same source text. The text check is what
+/// Pop the pool entry for `node` (pool keys are post-edit
+/// `(kind, range, text_hash)`; see `GroupCache`). The text hash is what
 /// makes hits content-correct: tree-sitter reuses nested nodes with an
-/// unchanged shape, updating only the leaf text, so `has_changes` alone
-/// cannot see a content change.
+/// unchanged shape, updating only the leaf text, so range/kind alone
+/// cannot see a content change. Callers pass in the node's hash so a
+/// miss reuses it instead of re-hashing the same text.
 fn take_from_pool(
-    pool: &HashMap<(u16, std::ops::Range<usize>), CachedItem>,
-    source: &str,
+    pool: &mut HashMap<(u16, std::ops::Range<usize>, u64), Vec<CachedItem>>,
     node: Node,
-    edits: &[tree_sitter::InputEdit],
-) -> Option<(u16, std::ops::Range<usize>)> {
-    let key = (node.kind_id(), node.byte_range());
-    let hash = text_hash(source, node);
-    pool.iter().find_map(|(k, cached)| {
-        if k.0 == key.0
-            && cached.kind_id == key.0
-            && cached.text_hash == hash
-            && map_range_through_edits(edits, &cached.byte_range) == key.1
-        {
-            Some(k.clone())
-        } else {
-            None
-        }
-    })
+    hash: u64,
+) -> Option<CachedItem> {
+    let key = (node.kind_id(), node.byte_range(), hash);
+    let bucket = pool.get_mut(&key)?;
+    let item = bucket.pop()?;
+    if bucket.is_empty() {
+        pool.remove(&key);
+    }
+    Some(item)
 }
 
 fn statements_from_group(group: Node, source: &str) -> Vec<Statement> {
     let mut out = Vec::new();
     // Incremental path: only when a cache is installed (build_with_cache).
-    let Some(mut gc) = GROUP_CACHE.with(|c| c.borrow_mut().take()) else {
+    // The cache is borrowed only briefly per child — never across the
+    // recursive `statement_from_node` call — so nested groups at any
+    // depth reuse entries, not just depth-1 groups.
+    if GROUP_CACHE.with(|c| c.borrow().is_none()) {
         for c in node_children(group) {
             if let Some(st) = statement_from_node(c, source) {
                 out.push(st);
             }
         }
         return out;
-    };
+    }
     for c in node_children(group) {
         let key = (c.kind_id(), c.byte_range());
-        let hit = take_from_pool(&gc.pool, source, c, &gc.edits).and_then(|fk| gc.pool.remove(&fk));
-        match hit {
-            Some(mut cached) => {
-                // Only statement entries can match a nested node's key
-                // (byte ranges are disjoint across nesting levels); item
-                // entries are pruned.
-                if let CachedNode::Stmt(s) = &mut cached.node {
-                    shift_stmt(s, &gc.edits);
-                    out.push(s.clone());
-                    gc.cache.insert(key, cached);
-                    gc.hits += 1;
-                }
+        let hash = text_hash(source, c);
+        // Pop + rebase + reinsert in one brief borrow (shifting does not
+        // recurse into the builder, so holding the borrow is safe here).
+        let hit_stmt = GROUP_CACHE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let gc = borrow.as_mut()?;
+            let mut cached = take_from_pool(&mut gc.pool, c, hash)?;
+            // Only statement entries can match a nested node's key
+            // (byte ranges are disjoint across nesting levels); item
+            // entries are pruned.
+            if !matches!(cached.node, CachedNode::Stmt(_)) {
+                return None;
             }
+            shift_cached(&mut cached, &gc.edits);
+            debug_assert_eq!(cached.byte_range, key.1);
+            let stmt = match &cached.node {
+                CachedNode::Stmt(s) => s.clone(),
+                CachedNode::Item(_) => unreachable!(),
+            };
+            gc.cache.insert(key.clone(), cached);
+            gc.hits += 1;
+            Some(stmt)
+        });
+        match hit_stmt {
+            Some(st) => out.push(st),
             None => {
                 if let Some(st) = statement_from_node(c, source) {
-                    gc.misses += 1;
                     let entry = CachedItem {
                         kind_id: key.0,
                         byte_range: key.1.clone(),
                         node: CachedNode::Stmt(st.clone()),
-                        text_hash: text_hash(source, c),
+                        text_hash: hash,
                     };
-                    gc.cache.insert(key, entry);
+                    GROUP_CACHE.with(|c| {
+                        let mut borrow = c.borrow_mut();
+                        if let Some(gc) = borrow.as_mut() {
+                            gc.cache.insert(key, entry);
+                            gc.misses += 1;
+                        }
+                    });
                     out.push(st);
                 }
             }
         }
     }
-    GROUP_CACHE.with(|c| *c.borrow_mut() = Some(gc));
     out
 }
 
@@ -968,8 +986,20 @@ fn top_level_item(child: Node, source: &str) -> Option<AstItem> {
 }
 
 pub fn build(tree: &Tree, source: &str) -> Ast {
-    let mut stats = BuildStats::default();
-    build_with_cache(tree, source, &mut HashMap::new(), &[], &mut stats)
+    // Direct non-caching build (disk modules, doc examples, stdlib):
+    // no pool, no hashing, no cache bookkeeping for a cache that would
+    // be discarded immediately. Nested groups take the fallback path
+    // in `statements_from_group` while no cache is installed.
+    debug_assert!(
+        GROUP_CACHE.with(|c| c.borrow().is_none()),
+        "build must not be called re-entrantly from build_with_cache"
+    );
+    Ast {
+        items: node_children(tree.root_node())
+            .into_iter()
+            .filter_map(|c| top_level_item(c, source))
+            .collect(),
+    }
 }
 
 /// A cached AST node (top-level item or nested statement, plus the
@@ -988,8 +1018,11 @@ pub struct CachedItem {
     pub text_hash: u64,
 }
 
-/// Rebase a cached node's spans from pre-edit to post-edit coordinates.
+/// Rebase a cached node's spans from pre-edit to post-edit coordinates,
+/// including its own `byte_range`, so the entry's key, stored range, and
+/// inner spans all stay in the same (post-edit) coordinate generation.
 pub fn shift_cached(cached: &mut CachedItem, edits: &[tree_sitter::InputEdit]) {
+    cached.byte_range = map_range_through_edits(edits, &cached.byte_range.clone());
     match &mut cached.node {
         CachedNode::Item(it) => shift_item(it, edits),
         CachedNode::Stmt(s) => shift_stmt(s, edits),
@@ -1009,7 +1042,9 @@ pub struct BuildStats {
 pub fn map_offset_through_edits(edits: &[tree_sitter::InputEdit], mut off: usize) -> usize {
     for e in edits {
         if off < e.start_byte {
-            return off;
+            // Before this edit in evolving coordinates; a later edit in
+            // the same sequential batch may still be before/after it.
+            continue;
         } else if off <= e.old_end_byte {
             off = e.start_byte;
         } else {
@@ -1299,14 +1334,15 @@ pub fn shift_item(item: &mut AstItem, edits: &[tree_sitter::InputEdit]) {
 /// direct children of the root across incremental reparses — tree-sitter
 /// re-creates those wrapper nodes even when their subtrees are reused
 /// (descendant ids mostly survive). Keying on id therefore misses almost
-/// always. Instead, cache entries are stored under their *pre-edit*
-/// `(kind_id, byte_range)`; a hit requires matching kind, `!has_changes()`,
-/// and the stored range mapped through `edits` equaling the node's actual
-/// (post-edit) range. Lookup searches a snapshot of the cache taken before
-/// the build (so entries inserted during this build can never alias a
-/// different item), each snapshot entry is consumed at most once, and
-/// hits are re-stored under their post-edit key with rebased spans.
-/// Unconsumed old entries are dropped (pruning).
+/// always. Instead, cache entries are stored under their *current-build*
+/// `(kind_id, byte_range)` with `CachedItem::byte_range` in the same
+/// coordinates; at build start the snapshot pool is rekeyed once through
+/// `edits` and indexed by `(kind, post-edit range, text_hash)`, so a hit
+/// is a single hash-map probe requiring matching kind, range, and source
+/// text. Each snapshot entry is consumed at most once (so entries
+/// inserted during this build can never alias a different item), hits are
+/// re-stored under their post-edit key with rebased spans (including
+/// `byte_range`), and unconsumed old entries are dropped (pruning).
 pub fn build_with_cache(
     tree: &Tree,
     source: &str,
@@ -1317,15 +1353,24 @@ pub fn build_with_cache(
     let root = tree.root_node();
     let children: Vec<_> = node_children(root);
     // Work against a snapshot; rebuild `cache` from scratch below.
-    let mut pool: HashMap<(u16, std::ops::Range<usize>), CachedItem> = std::mem::take(cache);
+    // Rekey the snapshot once through this build's edits.
+    let snapshot = std::mem::take(cache);
+    let mut pool: HashMap<(u16, std::ops::Range<usize>, u64), Vec<CachedItem>> =
+        HashMap::with_capacity(snapshot.len());
+    for item in snapshot.into_values() {
+        let range = map_range_through_edits(edits, &item.byte_range);
+        pool.entry((item.kind_id, range, item.text_hash))
+            .or_default()
+            .push(item);
+    }
     let mut items = Vec::with_capacity(children.len());
     // Install the nested-statement cache for this build; nested
     // groups (slides, blocks, lambda bodies, …) share the same snapshot,
     // consume-once rules as the top level.
     let previous = GROUP_CACHE.with(|c| {
         c.replace(Some(GroupCache {
-            cache: std::mem::take(cache),
-            pool: std::mem::take(&mut pool),
+            cache: HashMap::new(),
+            pool,
             edits: edits.to_vec(),
             hits: 0,
             misses: 0,
@@ -1338,16 +1383,17 @@ pub fn build_with_cache(
     let result = (|| {
         for child in &children {
             let key = (child.kind_id(), child.byte_range());
+            let hash = text_hash(source, *child);
             let hit = GROUP_CACHE.with(|c| {
                 let mut borrow = c.borrow_mut();
                 let gc = borrow.as_mut().expect("group cache installed above");
-                take_from_pool(&gc.pool, source, *child, &gc.edits)
-                    .and_then(|fk| gc.pool.remove(&fk))
+                take_from_pool(&mut gc.pool, *child, hash)
             });
             match hit {
                 Some(mut cached) => {
                     stats.hits += 1;
                     shift_cached(&mut cached, edits);
+                    debug_assert_eq!(cached.byte_range, key.1);
                     if let CachedNode::Item(it) = &cached.node {
                         items.push(it.clone());
                     }
@@ -1366,7 +1412,7 @@ pub fn build_with_cache(
                             kind_id: key.0,
                             byte_range: key.1.clone(),
                             node: CachedNode::Item(it.clone()),
-                            text_hash: text_hash(source, *child),
+                            text_hash: hash,
                         };
                         GROUP_CACHE.with(|c| {
                             c.borrow_mut()

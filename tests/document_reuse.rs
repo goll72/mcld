@@ -79,6 +79,45 @@ fn spans_shift_after_insert_before() {
 }
 
 #[test]
+fn moved_node_still_hits_on_second_sequential_insert() {
+    // Regression: after a hit shifted a cached node, its stored
+    // byte_range must move with it; a second insert-before must still hit.
+    let mut doc = make_doc("let a = 1\nlet b = 2\nlet c = 3\n");
+    apply(&mut doc, 0, 0, "let z1 = 9\n");
+    let stats1 = doc.cache_stats();
+    assert!(stats1.hits >= 2, "first insert: {stats1:?}");
+    apply(&mut doc, 0, 0, "let z2 = 9\n");
+    let stats2 = doc.cache_stats();
+    assert!(
+        stats2.hits >= stats1.hits,
+        "second insert must still hit moved nodes, got hits={} misses={} (first: hits={})",
+        stats2.hits,
+        stats2.misses,
+        stats1.hits
+    );
+    assert_matches_fresh(&doc);
+}
+
+#[test]
+fn deeply_nested_statement_hit_after_inner_edit() {
+    // slide -> if -> let: the inner `let` is at depth 2 and must be
+    // reused when only the `if` condition changes.
+    let mut doc =
+        make_doc("slide \"s\"\n  if true\n    let inner = 42\n  print inner\nlet other = 1\n");
+    let text = doc.text();
+    let pos = text.find("true").unwrap();
+    apply(&mut doc, pos, pos + 4, "false");
+    let stats = doc.cache_stats();
+    assert!(
+        stats.hits >= 2,
+        "depth-2 nested statement should hit, got hits={} misses={}",
+        stats.hits,
+        stats.misses
+    );
+    assert_matches_fresh(&doc);
+}
+
+#[test]
 fn delete_all_and_retype_matches_fresh() {
     let mut doc = make_doc("let a = 1\nlet b = 2\nlet c = 3\n");
     // Delete everything, then type unrelated text of similar size.
@@ -237,6 +276,36 @@ fn analysis_computed_once_per_change() {
     assert!(
         after <= before + 1,
         "diagnostics reuse the analysis cache: {before} -> {after}"
+    );
+
+    // The analysis key includes the full import set (paths and exported
+    // symbols), not just module names: same version + same module with
+    // different exports must not return the stale analysis, and
+    // alternating sets reuse both entries instead of evicting.
+    use mcld::imports::ImportInfo;
+    let doc2 = make_doc("print helper\n");
+    let with_helper = vec![ImportInfo {
+        module: "foo".to_string(),
+        symbols: vec!["helper".to_string()],
+        path: Some(PathBuf::from("/tmp/foo.mcl")),
+    }];
+    let without_helper = vec![ImportInfo {
+        module: "foo".to_string(),
+        symbols: Vec::new(),
+        path: Some(PathBuf::from("/tmp/foo.mcl")),
+    }];
+    let before = ANALYZE_CALLS.load(Ordering::SeqCst);
+    let a = doc2.analysis_with_modules(&stdlib, &with_helper);
+    assert!(a.is_known("helper"));
+    let b = doc2.analysis_with_modules(&stdlib, &without_helper);
+    assert!(!b.is_known("helper"));
+    let _ = doc2.analysis_with_modules(&stdlib, &with_helper);
+    let _ = doc2.analysis_with_modules(&stdlib, &without_helper);
+    let after = ANALYZE_CALLS.load(Ordering::SeqCst);
+    assert_eq!(
+        after,
+        before + 2,
+        "alternating import sets must not thrash the analysis cache"
     );
 }
 

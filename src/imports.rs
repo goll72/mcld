@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 /// One resolvable import: the module name as written, the names it exports
 /// and (for user modules) where it lives.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportInfo {
     pub module: String,
     pub symbols: Vec<String>,
